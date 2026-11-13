@@ -442,3 +442,8 @@ STRINGTABLE
   26289 "Yukon Daylight Time"
   26290 "(UTC-07:00) Yukon"
 }
+
+#ifdef LANGUAGE_FI_FI
+#pragma code_page(65001)
+    #include "lang/fi-FI.rc"
+#endif
