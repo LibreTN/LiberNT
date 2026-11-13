@@ -835,3 +835,8 @@ END
 /////////////////////////////////////////////////////////////////////////////
 #endif    // not APSTUDIO_INVOKED
 
+
+#ifdef LANGUAGE_FI_FI
+#pragma code_page(65001)
+    #include "lang/fi-FI.rc"
+#endif
