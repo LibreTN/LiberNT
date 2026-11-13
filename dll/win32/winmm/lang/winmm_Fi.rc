@@ -1,0 +1,124 @@
+/*
+ * PROJECT:     ReactOS multimedia library
+ * LICENSE:     LGPL-2.1-or-later (https://spdx.org/licenses/LGPL-2.1-or-later)
+ * PURPOSE:     Finnish resource file, the strings of winmm.rc
+ * TRANSLATOR:  Copyright 2026 Lauri Ojansivu <x@xet7.org>
+ */
+
+
+LANGUAGE LANG_FINNISH, SUBLANG_DEFAULT
+
+STRINGTABLE
+BEGIN
+
+/* MMSYS errors */
+MMSYSERR_NOERROR, 		"Määritetty komento suoritettiin."
+MMSYSERR_ERROR, 		"Määrittämätön ulkoinen virhe."
+MMSYSERR_BADDEVICEID, 		"Käytetty laitetunnus on järjestelmän sallitun alueen ulkopuolella."
+MMSYSERR_NOTENABLED, 		"Ajuria ei otettu käyttöön."
+MMSYSERR_ALLOCATED, 		"Määritetty laite on jo käytössä. Odota, kunnes se vapautuu, ja yritä sitten uudelleen."
+MMSYSERR_INVALHANDLE, 		"Määritetty laitekahva on virheellinen."
+MMSYSERR_NODRIVER, 		"Järjestelmään ei ole asennettu ajuria!"
+MMSYSERR_NOMEM, 		"Muisti ei riitä tähän tehtävään. Lopeta yksi tai useampi sovellus vapauttaaksesi muistia ja yritä sitten uudelleen."
+MMSYSERR_NOTSUPPORTED, 		"Tätä toimintoa ei tueta. Selvitä Capabilities-toiminnolla, mitä toimintoja ja viestejä ajuri tukee."
+MMSYSERR_BADERRNUM, 		"Määritettyä virhenumeroa ei ole määritelty järjestelmässä."
+MMSYSERR_INVALFLAG, 		"Järjestelmätoiminnolle välitettiin virheellinen lippu."
+MMSYSERR_INVALPARAM, 		"Järjestelmätoiminnolle välitettiin virheellinen parametri."
+
+/* WAVE errors */
+WAVERR_BADFORMAT, 		"Määritettyä muotoa ei tueta tai sitä ei voi muuntaa. Selvitä tuetut muodot Capabilities-toiminnolla."
+WAVERR_STILLPLAYING, 		"Toimintoa ei voi suorittaa mediatietojen toiston aikana. Nollaa laite tai odota, kunnes toisto päättyy."
+WAVERR_UNPREPARED, 		"Wave-otsaketta ei valmisteltu. Valmistele otsake Prepare-toiminnolla ja yritä sitten uudelleen."
+WAVERR_SYNC, 			"Laitetta ei voi avata ilman WAVE_ALLOWSYNC-lippua. Käytä lippua ja yritä sitten uudelleen."
+
+/* MIDI errors */
+MIDIERR_UNPREPARED, 		"MIDI-otsaketta ei valmisteltu. Valmistele otsake Prepare-toiminnolla ja yritä sitten uudelleen."
+MIDIERR_STILLPLAYING, 		"Toimintoa ei voi suorittaa mediatietojen toiston aikana. Nollaa laite tai odota, kunnes toisto päättyy."
+MIDIERR_NOMAP, 			"MIDI-määritystä ei löytynyt. Ajurissa voi olla ongelma, tai MIDIMAP.CFG-tiedosto voi olla vioittunut tai puuttua."
+MIDIERR_NOTREADY, 		"Portti lähettää tietoja laitteeseen. Odota, kunnes tiedot on lähetetty, ja yritä sitten uudelleen."
+MIDIERR_NODEVICE, 		"Nykyinen MIDI Mapper -asetus viittaa MIDI-laitteeseen, jota ei ole asennettu järjestelmään."
+MIDIERR_INVALIDSETUP, 		"Nykyinen MIDI-asetus on vahingoittunut. Kopioi alkuperäinen MIDIMAP.CFG-tiedosto Windowsin SYSTEM-hakemistoon ja yritä sitten uudelleen."
+
+/* MCI errors */
+MCIERR_INVALID_DEVICE_ID, 	"Virheellinen MCI-laitetunnus. Käytä tunnusta, joka palautettiin MCI-laitetta avattaessa."
+MCIERR_UNRECOGNIZED_KEYWORD, 	"Ajuri ei tunnista määritettyä komennon parametria."
+MCIERR_UNRECOGNIZED_COMMAND,	"Ajuri ei tunnista määritettyä komentoa."
+MCIERR_HARDWARE, 		"Medialaitteessa on ongelma. Varmista, että se toimii oikein, tai ota yhteyttä laitteen valmistajaan."
+MCIERR_INVALID_DEVICE_NAME, 	"Määritetty laite ei ole auki, tai MCI ei tunnista sitä."
+MCIERR_OUT_OF_MEMORY, 		"Muisti ei riitä tähän tehtävään. Lopeta yksi tai useampi sovellus vapauttaaksesi muistia ja yritä sitten uudelleen."
+MCIERR_DEVICE_OPEN, 		"Tämä sovellus käyttää jo laitteen nimeä aliaksena. Käytä yksilöllistä aliasta."
+MCIERR_CANNOT_LOAD_DRIVER, 	"Määritetyn laiteajurin lataamisessa on tunnistamaton ongelma."
+MCIERR_MISSING_COMMAND_STRING, 	"Komentoa ei määritetty."
+MCIERR_PARAM_OVERFLOW, 		"Tulosmerkkijono oli liian suuri paluupuskuriin. Suurenna puskuria."
+MCIERR_MISSING_STRING_ARGUMENT, "Määritetty komento vaatii merkkijonoparametrin. Anna se."
+MCIERR_BAD_INTEGER, 		"Määritetty kokonaisluku on virheellinen tälle komennolle."
+MCIERR_PARSER_INTERNAL, 	"Laiteajuri palautti virheellisen paluutyypin. Kysy laitteen valmistajalta uutta ajuria."
+MCIERR_DRIVER_INTERNAL, 	"Laiteajurissa on ongelma. Kysy laitteen valmistajalta uutta ajuria."
+MCIERR_MISSING_PARAMETER, 	"Määritetty komento vaatii parametrin. Anna se."
+MCIERR_UNSUPPORTED_FUNCTION, 	"Käyttämäsi MCI-laite ei tue määritettyä komentoa."
+MCIERR_FILE_NOT_FOUND, 		"Määritettyä tiedostoa ei löydy. Varmista, että polku ja tiedostonimi ovat oikein."
+MCIERR_DEVICE_NOT_READY, 	"Laiteajuri ei ole valmis."
+MCIERR_INTERNAL, 		"MCI:n alustuksessa tapahtui virhe. Yritä käynnistää Windows uudelleen."
+MCIERR_DRIVER, 			"Laiteajurissa on ongelma. Ajuri on suljettu. Virhettä ei voi lukea."
+MCIERR_CANNOT_USE_ALL, 		"Laitenimeä 'all' ei voi käyttää määritetyn komennon kanssa."
+MCIERR_MULTIPLE, 		"Virheitä tapahtui useammassa kuin yhdessä laitteessa. Määritä kukin komento ja laite erikseen selvittääksesi, mitkä laitteet aiheuttivat virheen."
+MCIERR_EXTENSION_NOT_FOUND, 	"Laitteen tyyppiä ei voi päätellä annetusta tiedostotunnisteesta."
+MCIERR_OUTOFRANGE, 		"Määritetty parametri on määritetyn komennon sallitun alueen ulkopuolella."
+MCIERR_FLAGS_NOT_COMPATIBLE, 	"Määritettyjä parametreja ei voi käyttää yhdessä."
+MCIERR_FILE_NOT_SAVED, 		"Määritettyä tiedostoa ei voi tallentaa. Varmista, että levytilaa on riittävästi tai että verkkoyhteys on yhä olemassa."
+MCIERR_DEVICE_TYPE_REQUIRED, 	"Määritettyä laitetta ei löydy. Varmista, että se on asennettu ja että laitteen nimi on kirjoitettu oikein."
+MCIERR_DEVICE_LOCKED, 		"Määritettyä laitetta suljetaan parhaillaan. Odota muutama sekunti ja yritä sitten uudelleen."
+MCIERR_DUPLICATE_ALIAS, 	"Määritetty alias on jo käytössä tässä sovelluksessa. Käytä yksilöllistä aliasta."
+MCIERR_BAD_CONSTANT, 		"Määritetty parametri on virheellinen tälle komennolle."
+MCIERR_MUST_USE_SHAREABLE, 	"Laiteajuri on jo käytössä. Jaa se käyttämällä 'shareable'-parametria jokaisessa 'open'-komennossa."
+MCIERR_MISSING_DEVICE_NAME, 	"Määritetty komento vaatii aliaksen, tiedoston, ajurin tai laitteen nimen. Anna jokin niistä."
+MCIERR_BAD_TIME_FORMAT, 	"Aikamuodolle määritetty arvo on virheellinen. Katso kelvolliset muodot MCI:n ohjeista."
+MCIERR_NO_CLOSING_QUOTE, 	"Parametrin arvosta puuttuu loppulainausmerkki. Lisää se."
+MCIERR_DUPLICATE_FLAGS, 	"Parametri tai arvo määritettiin kahdesti. Määritä se vain kerran."
+MCIERR_INVALID_FILE, 		"Määritettyä tiedostoa ei voi toistaa määritetyllä MCI-laitteella. Tiedosto voi olla vioittunut tai väärässä muodossa."
+MCIERR_NULL_PARAMETER_BLOCK, 	"MCI:lle välitettiin tyhjä parametrilohko."
+MCIERR_UNNAMED_RESOURCE, 	"Nimeämätöntä tiedostoa ei voi tallentaa. Anna tiedostonimi."
+MCIERR_NEW_REQUIRES_ALIAS, 	"Kun käytät 'new'-parametria, sinun on määritettävä alias."
+MCIERR_NOTIFY_ON_AUTO_OPEN, 	"'notify'-lippua ei voi käyttää automaattisesti avattujen laitteiden kanssa."
+MCIERR_NO_ELEMENT_ALLOWED, 	"Tiedostonimeä ei voi käyttää määritetyn laitteen kanssa."
+MCIERR_NONAPPLICABLE_FUNCTION, 	"Komentoja ei voi suorittaa määritetyssä järjestyksessä. Korjaa komentojen järjestys ja yritä sitten uudelleen."
+MCIERR_ILLEGAL_FOR_AUTO_OPEN, 	"Määritettyä komentoa ei voi suorittaa automaattisesti avatulle laitteelle. Odota, kunnes laite on suljettu, ja yritä sitten uudelleen."
+MCIERR_FILENAME_REQUIRED, 	"Tiedostonimi on virheellinen. Varmista, että tiedostonimessä on enintään 8 merkkiä, piste ja tunniste."
+MCIERR_EXTRA_CHARACTERS, 	"Lainausmerkkeihin suljetun merkkijonon jälkeen ei voi olla ylimääräisiä merkkejä."
+MCIERR_DEVICE_NOT_INSTALLED, 	"Määritettyä laitetta ei ole asennettu järjestelmään. Asenna laite Ohjauspaneelin Ajurit-toiminnolla."
+MCIERR_GET_CD, 			"Määritettyä tiedostoa tai MCI-laitetta ei voi käyttää. Yritä vaihtaa hakemistoa tai käynnistää tietokone uudelleen."
+MCIERR_SET_CD, 			"Määritettyä tiedostoa tai MCI-laitetta ei voi käyttää, koska sovellus ei voi vaihtaa hakemistoa."
+MCIERR_SET_DRIVE, 		"Määritettyä tiedostoa tai MCI-laitetta ei voi käyttää, koska sovellus ei voi vaihtaa asemaa."
+MCIERR_DEVICE_LENGTH, 		"Määritä laitteen tai ajurin nimi, jossa on alle 79 merkkiä."
+MCIERR_DEVICE_ORD_LENGTH, 	"Määritä laitteen tai ajurin nimi, jossa on alle 69 merkkiä."
+MCIERR_NO_INTEGER, 		"Määritetty komento vaatii kokonaislukuparametrin. Anna se."
+MCIERR_WAVE_OUTPUTSINUSE, 	"Kaikki wave-laitteet, jotka voivat toistaa nykyisen muotoisia tiedostoja, ovat käytössä. Odota, kunnes jokin wave-laite vapautuu, ja yritä sitten uudelleen."
+MCIERR_WAVE_SETOUTPUTINUSE, 	"Nykyistä wave-laitetta ei voi asettaa toistolaitteeksi, koska se on käytössä. Odota, kunnes laite vapautuu, ja yritä sitten uudelleen."
+MCIERR_WAVE_INPUTSINUSE, 	"Kaikki wave-laitteet, jotka voivat tallentaa nykyisen muotoisia tiedostoja, ovat käytössä. Odota, kunnes jokin wave-laite vapautuu, ja yritä sitten uudelleen."
+MCIERR_WAVE_SETINPUTINUSE, 	"Nykyistä wave-laitetta ei voi asettaa tallennuslaitteeksi, koska se on käytössä. Odota, kunnes laite vapautuu, ja yritä sitten uudelleen."
+MCIERR_WAVE_OUTPUTUNSPECIFIED,	"Mitä tahansa yhteensopivaa aaltomuodon toistolaitetta voidaan käyttää."
+MCIERR_WAVE_INPUTUNSPECIFIED, 	"Mitä tahansa yhteensopivaa aaltomuodon tallennuslaitetta voidaan käyttää."
+MCIERR_WAVE_OUTPUTSUNSUITABLE, 	"Asennettuna ei ole wave-laitetta, joka voi toistaa nykyisen muotoisia tiedostoja. Asenna wave-laite Ajurit-toiminnolla."
+MCIERR_WAVE_SETOUTPUTUNSUITABLE,"Laite, jolla yrität toistaa, ei tunnista nykyistä tiedostomuotoa."
+MCIERR_WAVE_INPUTSUNSUITABLE, 	"Asennettuna ei ole wave-laitetta, joka voi tallentaa nykyisen muotoisia tiedostoja. Asenna wave-laite Ajurit-toiminnolla."
+MCIERR_WAVE_SETINPUTUNSUITABLE, "Laite, jolta yrität tallentaa, ei tunnista nykyistä tiedostomuotoa."
+MCIERR_NO_WINDOW, 		"Näyttöikkunaa ei ole."
+MCIERR_CREATEWINDOW, 		"Ikkunaa ei voitu luoda tai käyttää."
+MCIERR_FILE_READ, 		"Määritettyä tiedostoa ei voi lukea. Varmista, että tiedosto on yhä olemassa, tai tarkista levy tai verkkoyhteys."
+MCIERR_FILE_WRITE, 		"Määritettyyn tiedostoon ei voi kirjoittaa. Varmista, että levytilaa on riittävästi tai että verkkoyhteys on yhä olemassa."
+MCIERR_SEQ_DIV_INCOMPATIBLE, 	"Aikamuodot ""song pointer"" ja SMPTE ovat toisensa poissulkevia. Niitä ei voi käyttää yhdessä."
+MCIERR_SEQ_NOMIDIPRESENT, 	"Järjestelmään ei ole asennettu MIDI-laitteita. Asenna MIDI-ajuri Ohjauspaneelin Ajurit-toiminnolla."
+MCIERR_SEQ_PORT_INUSE, 		"Määritetty MIDI-portti on jo käytössä. Odota, kunnes se vapautuu, ja yritä sitten uudelleen."
+MCIERR_SEQ_PORT_MAPNODEVICE, 	"Nykyinen MIDI Mapper -asetus viittaa MIDI-laitteeseen, jota ei ole asennettu järjestelmään."
+MCIERR_SEQ_PORT_MISCERROR, 	"Määritetyssä portissa tapahtui virhe."
+MCIERR_SEQ_PORT_NONEXISTENT, 	"Määritettyä MIDI-laitetta ei ole asennettu järjestelmään. Asenna MIDI-laite Ohjauspaneelin Ajurit-toiminnolla."
+MCIERR_SEQ_PORTUNSPECIFIED, 	"Järjestelmälle ei ole määritetty nykyistä MIDI-porttia."
+MCIERR_SEQ_TIMER, 		"Muut sovellukset käyttävät kaikkia multimediaajastimia. Lopeta jokin näistä sovelluksista ja yritä sitten uudelleen."
+
+/* mixer UI */
+IDS_MAPPER_NAME,		"Wine-äänimäärittäjä"
+IDS_VOLUME,			"Äänenvoimakkuus"
+IDS_MASTER_VOLUME,		"Päääänenvoimakkuus"
+IDS_MUTE,			"Mykistä"
+
+END

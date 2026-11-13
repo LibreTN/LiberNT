@@ -125,6 +125,11 @@ FONT 8, "Ms Shell Dlg"
     AUTOCHECKBOX    "Rumble", IDC_WGI_RUMBLE, 260, 30, 40, 10
 }
 
+#ifdef LANGUAGE_FI_FI
+#pragma code_page(65001)
+    #include "lang/fi-FI.rc"
+#endif
+
 LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
 
 /* @makedep: joy.manifest */

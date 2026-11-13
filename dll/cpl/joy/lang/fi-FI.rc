@@ -1,0 +1,108 @@
+/*
+ * PROJECT:     ReactOS Game Controllers Control Panel
+ * LICENSE:     LGPL-2.1-or-later (https://spdx.org/licenses/LGPL-2.1-or-later)
+ * PURPOSE:     Finnish resource file, the resources of joy.rc
+ * TRANSLATOR:  Copyright 2026 Lauri Ojansivu <x@xet7.org>
+ */
+
+LANGUAGE LANG_FINNISH, SUBLANG_DEFAULT
+
+STRINGTABLE
+BEGIN
+    IDS_CPL_NAME        "Peliohjaimet"
+    IDS_CPL_INFO        "Testaa ja määritä peliohjaimia."
+END
+
+IDD_LIST DIALOG 0, 0, 320, 300
+STYLE WS_CAPTION | WS_CHILD | WS_DISABLED
+CAPTION "Joysticks"
+FONT 8, "Ms Shell Dlg"
+{
+    PUSHBUTTON      "&Poista käytöstä", IDC_BUTTON_DI_DISABLE, 200, 20, 60, 15
+    PUSHBUTTON      "&Palauta", IDC_BUTTON_DI_RESET, 200, 40, 60, 15
+    PUSHBUTTON      "&Ohita", IDC_BUTTON_XI_OVERRIDE, 200, 90, 60, 15
+    PUSHBUTTON      "&Ota käyttöön", IDC_BUTTON_ENABLE, 200, 160, 60, 15
+    LTEXT           "Kytketty (DirectInput-laitteet)", IDC_STATIC, 10, 10, 180, 10
+    LISTBOX         IDC_DI_ENABLED_LIST, 10, 20, 180, 60, WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY
+    LTEXT           "Kytketty (XInput-laitteet)", IDC_STATIC, 10, 80, 180, 10
+    LISTBOX         IDC_XI_ENABLED_LIST, 10, 90, 180, 60, WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY
+    LTEXT           "Poistettu käytöstä", IDC_STATIC, 10, 150, 180, 10
+    LISTBOX         IDC_DISABLED_LIST, 10, 160, 180, 60, WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY
+
+    GROUPBOX        "Lisäasetukset (tulevat voimaan uudelleenkäynnistyksen jälkeen)", IDC_ADVANCED, 10, 220, 300, 70
+    AUTOCHECKBOX    "Ota SDL käyttöön", IDC_ENABLE_SDL, 20, 235, 100, 10
+    AUTOCHECKBOX    "Poista hidraw käytöstä", IDC_DISABLE_HIDRAW, 20, 245, 100, 10
+}
+
+IDD_TEST_DI DIALOG 0, 0, 320, 300
+STYLE WS_CAPTION | WS_CHILD | WS_DISABLED
+CAPTION "DInput"
+FONT 8, "Ms Shell Dlg"
+{
+    COMBOBOX        IDC_DI_DEVICES, 15, 10, 291, 60, CBS_DROPDOWNLIST | CBS_HASSTRINGS
+    GROUPBOX        "Akselit", IDC_DI_AXES, 15, 30, 214, 60
+    GROUPBOX        "POV-ohjaimet", IDC_DI_POVS, 246, 30, 60, 60
+    GROUPBOX        "Painikkeet", IDC_DI_BUTTONS, 15, 100, 291, 86
+    LTEXT           "Voimapalautetehoste", IDC_STATIC, 15, 196, 291, 10
+    LISTBOX         IDC_DI_EFFECTS, 15, 206, 291, 54, WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY
+    LTEXT           "Toista valittu tehoste pitämällä mitä tahansa ohjaimen painiketta painettuna. Tehosteen suuntaa voi muuttaa ohjaimen akselilla.",
+                    IDC_STATIC, 15, 260, 291, 25
+}
+
+IDD_TEST_XI DIALOG 0, 0, 320, 300
+STYLE WS_CAPTION | WS_CHILD | WS_DISABLED
+CAPTION "XInput"
+FONT 8, "Ms Shell Dlg"
+{
+    GROUPBOX        "Käyttäjä #0", IDC_XI_USER_0, 15,  10, 291, 60
+    GROUPBOX        "Käyttäjä #1", IDC_XI_USER_1, 15,  80, 291, 60
+    GROUPBOX        "Käyttäjä #2", IDC_XI_USER_2, 15, 150, 291, 60
+    GROUPBOX        "Käyttäjä #3", IDC_XI_USER_3, 15, 220, 291, 60
+
+#ifndef __REACTOS__
+    LTEXT           "Paikassa #0 ei havaittu käyttäjää. Varmista, että " \
+                    "peliohjain on kytketty eikä sitä ole ohitettu " \
+                    "DInputille Joysticks-välilehdellä.",
+                    IDC_XI_NO_USER_0,         15, 10, 291, 60
+    LTEXT           "Paikassa #1 ei havaittu käyttäjää. Varmista, että " \
+                    "peliohjain on kytketty eikä sitä ole ohitettu " \
+                    "DInputille Joysticks-välilehdellä.",
+                    IDC_XI_NO_USER_1,         15,  80, 291, 60
+    LTEXT           "Paikassa #2 ei havaittu käyttäjää. Varmista, että " \
+                    "peliohjain on kytketty eikä sitä ole ohitettu " \
+                    "DInputille Joysticks-välilehdellä.",
+                    IDC_XI_NO_USER_2,         15, 150, 291, 60
+    LTEXT           "Paikassa #3 ei havaittu käyttäjää. Varmista, että " \
+                    "peliohjain on kytketty eikä sitä ole ohitettu " \
+                    "DInputille Joysticks-välilehdellä.",
+                    IDC_XI_NO_USER_3,         15, 220, 291, 60
+#else
+    LTEXT           "Paikassa #0 ei havaittu käyttäjää. Varmista, että peliohjain on kytketty eikä sitä ole ohitettu DInputille Joysticks-välilehdellä.",
+                    IDC_XI_NO_USER_0,         15, 10, 291, 60
+    LTEXT           "Paikassa #1 ei havaittu käyttäjää. Varmista, että peliohjain on kytketty eikä sitä ole ohitettu DInputille Joysticks-välilehdellä.",
+                    IDC_XI_NO_USER_1,         15,  80, 291, 60
+    LTEXT           "Paikassa #2 ei havaittu käyttäjää. Varmista, että peliohjain on kytketty eikä sitä ole ohitettu DInputille Joysticks-välilehdellä.",
+                    IDC_XI_NO_USER_2,         15, 150, 291, 60
+    LTEXT           "Paikassa #3 ei havaittu käyttäjää. Varmista, että peliohjain on kytketty eikä sitä ole ohitettu DInputille Joysticks-välilehdellä.",
+                    IDC_XI_NO_USER_3,         15, 220, 291, 60
+#endif
+
+    AUTOCHECKBOX    "Värinä", IDC_XI_RUMBLE_0, 260,  10, 40, 10
+    AUTOCHECKBOX    "Värinä", IDC_XI_RUMBLE_1, 260,  80, 40, 10
+    AUTOCHECKBOX    "Värinä", IDC_XI_RUMBLE_2, 260, 150, 40, 10
+    AUTOCHECKBOX    "Värinä", IDC_XI_RUMBLE_3, 260, 220, 40, 10
+}
+
+IDD_TEST_WGI DIALOG 0, 0, 320, 300
+STYLE WS_CAPTION | WS_CHILD | WS_DISABLED
+CAPTION "Windows.Gaming.Input"
+FONT 8, "Ms Shell Dlg"
+{
+    COMBOBOX        IDC_WGI_DEVICES, 15, 10, 150, 60, CBS_DROPDOWNLIST | CBS_HASSTRINGS
+    COMBOBOX        IDC_WGI_INTERFACE, 175, 10, 131, 60, CBS_DROPDOWNLIST | CBS_HASSTRINGS
+    GROUPBOX        "Akselit", IDC_WGI_AXES, 15, 30, 214, 60
+    GROUPBOX        "POV-ohjaimet", IDC_WGI_POVS, 246, 30, 60, 60
+    GROUPBOX        "Painikkeet", IDC_WGI_BUTTONS, 15, 100, 291, 86
+    GROUPBOX        "", IDC_WGI_GAMEPAD, 15, 30, 291, 60
+    AUTOCHECKBOX    "Värinä", IDC_WGI_RUMBLE, 260, 30, 40, 10
+}

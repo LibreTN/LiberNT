@@ -138,3 +138,8 @@ IDS_MASTER_VOLUME,		"Master Volume"
 IDS_MUTE,			"Mute"
 
 END
+
+#ifdef LANGUAGE_FI_FI
+#pragma code_page(65001)
+    #include "lang/winmm_Fi.rc"
+#endif
