@@ -1,0 +1,96 @@
+/*
+ * PROJECT:     ReactOS console host
+ * LICENSE:     LGPL-2.1-or-later (https://spdx.org/licenses/LGPL-2.1-or-later)
+ * PURPOSE:     Finnish resource file, the resources of conhost.rc
+ * TRANSLATOR:  Copyright 2026 Lauri Ojansivu <x@xet7.org>
+ */
+
+LANGUAGE LANG_FINNISH, SUBLANG_DEFAULT
+
+STRINGTABLE
+BEGIN
+    IDS_EDIT,               "&Muokkaa"
+    IDS_DEFAULT,            "&Oletusasetukset"
+    IDS_PROPERTIES,         "&Ominaisuudet"
+    IDS_MARK,               "&Merkitse"
+    IDS_COPY,               "&Kopioi"
+    IDS_PASTE,              "L&iitä"
+    IDS_SELECTALL,          "&Valitse kaikki"
+    IDS_SCROLL,             "&Vieritä"
+    IDS_SEARCH,             "&Etsi"
+    IDS_FNT_DISPLAY,        "Jokainen merkki on %1!u! kuvapistettä leveä ja %2!u! kuvapistettä korkea"
+    IDS_FNT_PREVIEW,        "Tämä on testi"
+    IDS_DLG_TIT_DEFAULT,    "Asetukset - oletusasetukset"
+    IDS_DLG_TIT_CURRENT,    "Asetukset - nykyiset asetukset"
+    IDS_DLG_TIT_ERROR,      "Määritysvirhe"
+    IDS_DLG_ERR_SBWINSIZE,  "Näyttöpuskurin koon on oltava vähintään ikkunan kokoinen."
+END
+
+IDD_OPTION DIALOG 36, 24, 140, 109
+STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Asetukset"
+FONT 8, "MS Shell Dlg"
+{
+        GROUPBOX "Kohdistimen koko", -1, 5, 5, 70, 54, BS_GROUPBOX
+	AUTORADIOBUTTON "&Pieni", IDC_OPT_CURSOR_SMALL, 9, 18, 50, 10, WS_TABSTOP
+	AUTORADIOBUTTON "&Keskikokoinen", IDC_OPT_CURSOR_MEDIUM, 9, 30, 50, 10, WS_TABSTOP
+	AUTORADIOBUTTON "&Suuri", IDC_OPT_CURSOR_LARGE, 9, 42, 50, 10, WS_TABSTOP
+
+        GROUPBOX "Komentohistoria", -1, 80, 5, 120, 54, BS_GROUPBOX
+        LTEXT "&Puskurin koko:", -1, 84, 20, 70, 10
+        EDITTEXT IDC_OPT_HIST_SIZE, 154, 18, 40, 12, WS_TABSTOP|WS_BORDER|ES_NUMBER
+        CONTROL "", IDC_OPT_HIST_SIZE_UD, "msctls_updown32", UDS_SETBUDDYINT|UDS_ALIGNRIGHT|UDS_AUTOBUDDY|UDS_ARROWKEYS|UDS_NOTHOUSANDS, 0, 0, 0, 0
+        AUTOCHECKBOX "Poista &kaksoiskappaleet", IDC_OPT_HIST_NODOUBLE, 84, 36, 100, 10, WS_TABSTOP|BS_MULTILINE
+
+        GROUPBOX "Ponnahdusvalikko", -1, 5, 61, 70, 42, BS_GROUPBOX
+        AUTOCHECKBOX "&Ctrl", IDC_OPT_CONF_CTRL, 9, 74, 60, 10, WS_TABSTOP
+        AUTOCHECKBOX "&Vaihto", IDC_OPT_CONF_SHIFT, 9, 86, 60, 10, WS_TABSTOP
+
+        GROUPBOX "Konsoli", -1, 80, 61, 120, 42, BS_GROUPBOX
+        AUTOCHECKBOX "&Pikamuokkaustila", IDC_OPT_QUICK_EDIT, 84, 74, 100, 10, WS_TABSTOP
+        AUTOCHECKBOX "&Lisäystila", IDC_OPT_INSERT_MODE, 84, 86, 100, 10, WS_TABSTOP
+}
+
+IDD_FONT DIALOG 36, 24, 140, 109
+STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Fontti"
+FONT 8, "MS Shell Dlg"
+{
+	LTEXT "&Fontti", -1, 5, 5, 50, 8
+	LISTBOX IDC_FNT_LIST_FONT, 5, 18, 90, 42, LBS_SORT|WS_VSCROLL
+	LTEXT "&Väri", -1, 100, 5, 50, 8
+	CONTROL "", IDC_FNT_COLOR_FG, "WineConColorPreview", 0L, 100, 18, 48, 16
+	CONTROL "", IDC_FNT_COLOR_BK, "WineConColorPreview", 0L, 100, 40, 48, 16
+	LTEXT "&Koko", -1, 158, 5, 40, 8
+	LISTBOX IDC_FNT_LIST_SIZE, 158, 18, 40, 60, WS_VSCROLL
+	CONTROL "", IDC_FNT_PREVIEW, "WineConFontPreview", 0L, 5, 60, 109, 40
+	LTEXT "", IDC_FNT_FONT_INFO, 128, 73, 80, 27
+}
+
+IDD_CONFIG DIALOG 36, 24, 140, 109
+STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Määritykset"
+FONT 8, "MS Shell Dlg"
+{
+	GROUPBOX "Puskurialue", -1, 10, 11, 100, 42, BS_GROUPBOX
+	LTEXT "&Leveys:", -1, 14, 25, 54, 9
+	EDITTEXT IDC_CNF_SB_WIDTH, 68, 23, 36, 12, WS_TABSTOP|WS_BORDER|ES_NUMBER
+	CONTROL "", IDC_CNF_SB_WIDTH_UD, "msctls_updown32", UDS_SETBUDDYINT|UDS_ALIGNRIGHT|UDS_AUTOBUDDY|UDS_ARROWKEYS|UDS_NOTHOUSANDS, 0, 0, 0, 0
+	LTEXT "&Korkeus:", -1, 14, 39, 54, 9
+	EDITTEXT IDC_CNF_SB_HEIGHT, 68, 37, 36, 12, WS_TABSTOP|WS_BORDER|ES_NUMBER
+	CONTROL "", IDC_CNF_SB_HEIGHT_UD, "msctls_updown32", UDS_SETBUDDYINT|UDS_ALIGNRIGHT|UDS_AUTOBUDDY|UDS_ARROWKEYS|UDS_NOTHOUSANDS, 0, 0, 0, 0
+
+	GROUPBOX "Ikkunan koko", -1, 10, 55, 100, 42
+	LTEXT "L&eveys:", -1, 14, 69, 54, 9
+	EDITTEXT IDC_CNF_WIN_WIDTH, 68, 67, 36, 12, WS_TABSTOP|WS_BORDER|ES_NUMBER
+	CONTROL "", IDC_CNF_WIN_WIDTH_UD, "msctls_updown32", UDS_SETBUDDYINT|UDS_ALIGNRIGHT|UDS_AUTOBUDDY|UDS_ARROWKEYS|UDS_NOTHOUSANDS, 0, 0, 0, 0
+	LTEXT "K&orkeus:", -1, 14, 83, 54, 9
+	EDITTEXT IDC_CNF_WIN_HEIGHT, 68, 81, 36, 12, WS_TABSTOP|WS_BORDER|ES_NUMBER
+	CONTROL "", IDC_CNF_WIN_HEIGHT_UD, "msctls_updown32", UDS_SETBUDDYINT|UDS_ALIGNRIGHT|UDS_AUTOBUDDY|UDS_ARROWKEYS|UDS_NOTHOUSANDS, 0, 0, 0, 0
+
+	GROUPBOX "Ohjelman päättyessä", -1, 115, 11, 85, 42, BS_GROUPBOX
+	AUTOCHECKBOX "&Sulje konsoli", IDC_CNF_CLOSE_EXIT, 119, 25, 75, 20, WS_TABSTOP
+
+	GROUPBOX "Muokkaus", -1, 115, 55, 85, 42
+	COMBOBOX IDC_CNF_EDITION_MODE, 119, 69, 75, 60, CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP
+}

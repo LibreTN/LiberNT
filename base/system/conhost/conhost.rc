@@ -114,6 +114,11 @@ FONT 8, "MS Shell Dlg"
 	COMBOBOX IDC_CNF_EDITION_MODE, 119, 69, 75, 60, CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP
 }
 
+#ifdef LANGUAGE_FI_FI
+#pragma code_page(65001)
+    #include "lang/fi-FI.rc"
+#endif
+
 LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
 
 /* @makedep: conhost.manifest */
