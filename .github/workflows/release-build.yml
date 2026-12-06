@@ -61,7 +61,7 @@ on:
         type: string
         default: ''
       ref:
-        description: 'Upstream LiberNT/LiberNT branch, tag or commit (empty = its default branch, main-nt10); "all" only'
+        description: 'Upstream LiberNT/LiberNT branch, tag or commit (empty = master); "all" only'
         required: false
         type: string
         default: ''
@@ -124,6 +124,8 @@ jobs:
             # shellcheck disable=SC1090
             . "./LiberNT-$TAG-source.env"
             REF="$UPSTREAM_COMMIT"; PATCHES_REF="$PATCHES_COMMIT"
+          else
+            REF="${REF:-master}"
           fi
 
           git clone --quiet "https://github.com/$PATCHES_REPO.git" patches
