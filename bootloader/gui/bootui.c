@@ -18,6 +18,8 @@
 #define BOOTUI_ACCENT 0x7AAAF0
 #define BOOTUI_PANEL 0x101A2B
 #define BOOTUI_GLYPH_ARENA (512 * 1024)
+#define BOOTUI_PANE_GAP 24
+#define BOOTUI_PANE_PADDING 20
 
 typedef struct
 {
@@ -635,7 +637,7 @@ BootUiDialog(PCSTR Message, PCHAR Edit, ULONG Length)
     }
     UiKeepFirmwareScreen = FALSE;
     UiProgressBar.Show = FALSE;
-    Timer = MachSetInputTimer(300);
+    Timer = !Edit && MachSetInputTimer(300);
     while (Timer && !MachInputTimerExpired())
     {
         if (MachConsKbHit())
@@ -648,7 +650,7 @@ BootUiDialog(PCSTR Message, PCHAR Edit, ULONG Length)
     }
     MachSetInputTimer(0);
     Timer = FALSE;
-    while (MachConsKbHit())
+    while (!Edit && MachConsKbHit())
         MachConsGetCh();
     BootUiReadPointer(&Previous);
     Lines = BootUiParagraph(Message, 0, 0, Width - 48, 0, 0);
@@ -682,14 +684,14 @@ BootUiDialog(PCSTR Message, PCHAR Edit, ULONG Length)
         if (Edit)
         {
             BootUiRect(Left + 40 + ButtonWidth, ButtonY, ButtonWidth, 40, 6, BOOTUI_TEXT, Accept ? 40 : 14);
-            BootUiText(Left + 56 + ButtonWidth, ButtonY + 8, "Save", Size,
+            BootUiText(Left + 56 + ButtonWidth, ButtonY + 8, "Start", Size,
                        BOOTUI_TEXT, ButtonWidth - 32, MAXULONG);
         }
         if (Remaining > 0)
         {
             CHAR Countdown[80];
             RtlStringCbPrintfA(Countdown, sizeof(Countdown), "%s in %ld seconds",
-                               Accept ? "Save" : (Edit ? "Cancel" : "Back"), Remaining);
+                               Accept ? "Start" : (Edit ? "Cancel" : "Back"), Remaining);
             BootUiCentered(ButtonY - LineHeight - 4, Countdown, Size, BOOTUI_ACCENT);
         }
         else if (Lines > Visible)
@@ -788,32 +790,9 @@ BootUiDialog(PCSTR Message, PCHAR Edit, ULONG Length)
                 --Offset;
             if (Key == KEY_DOWN && Offset + Visible < Lines)
                 ++Offset;
-            if (!Edit)
-                continue;
-            if (Key == KEY_LEFT && Cursor)
-                --Cursor;
-            if (Key == KEY_RIGHT && Edit[Cursor])
-                ++Cursor;
-            if (Key == KEY_HOME)
-                Cursor = 0;
-            if (Key == KEY_END)
-                Cursor = (ULONG)strlen(Edit);
-            if (Key == KEY_DELETE && Edit[Cursor])
-                memmove(Edit + Cursor, Edit + Cursor + 1, strlen(Edit + Cursor));
         }
-        else if (Edit)
-        {
-            if (Key == KEY_BACKSPACE && Cursor)
-            {
-                --Cursor;
-                memmove(Edit + Cursor, Edit + Cursor + 1, strlen(Edit + Cursor));
-            }
-            else if (Key >= 32 && Key < 127 && strlen(Edit) + 1 < Length)
-            {
-                memmove(Edit + Cursor + 1, Edit + Cursor, strlen(Edit + Cursor) + 1);
-                Edit[Cursor++] = (CHAR)Key;
-            }
-        }
+        if (Edit)
+            BmUiEditKey(Edit, Length, &Cursor, Key, Extended);
     }
 }
 
@@ -898,6 +877,8 @@ BootUiRenderMenu(PUI_MENU_INFO Menu, LONG TimeOut, BOOLEAN CanEscape, BOOTUI_MEN
     ULONG RowHeight = BootUiFontSize + 30;
     ULONG Width = min(BootUiWidth - 64, max(440, BootUiWidth * 2 / 5));
     ULONG Left = (BootUiWidth - Width) / 2, Top, TextWidth, Icon, Size;
+    ULONG PaneLeft = 0, PaneWidth = 0, PaneHeight, Lines;
+    PCSTR Description = NULL;
     CHAR Status[320];
     for (I = 0; I < Menu->MenuItemCount; ++I)
     {
@@ -917,9 +898,23 @@ BootUiRenderMenu(PUI_MENU_INFO Menu, LONG TimeOut, BOOLEAN CanEscape, BOOTUI_MEN
         First = Count - Visible;
     Top = (BootUiHeight - Visible * RowHeight) / 2;
     Size = max(14, BootUiFontSize - 5);
+    if (UiMenuDescriptions)
+    {
+        PaneWidth = min(440, max(300, BootUiWidth * 3 / 10));
+        if (Width + BOOTUI_PANE_GAP + PaneWidth + 64 <= BootUiWidth)
+        {
+            Left = (BootUiWidth - Width - BOOTUI_PANE_GAP - PaneWidth) / 2;
+            PaneLeft = Left + Width + BOOTUI_PANE_GAP;
+            Description = UiMenuDescriptions[Menu->SelectedMenuItem];
+        }
+        else
+            PaneWidth = 0;
+    }
     if (Layout && Layout->Valid && Layout->TabletMode == BootUiTabletMode)
     {
         BootUiSetClip(0, 0, 0, 0);
+        if (PaneWidth != 0 && Layout->Rank != Rank)
+            BootUiInvalidate(PaneLeft, Top, PaneLeft + PaneWidth, BootUiHeight - 110 - Size);
         if (Layout->Rank != Rank && Total > Visible)
             BootUiInvalidate(Left, Top, Left + Width, Top + Visible * RowHeight + 12 + 2 * Size);
         else if (Layout->Rank != Rank)
@@ -1003,6 +998,19 @@ BootUiRenderMenu(PUI_MENU_INFO Menu, LONG TimeOut, BOOLEAN CanEscape, BOOTUI_MEN
         BootUiText(Left + TextInset, Y + (RowHeight - BootUiFontSize) / 2 - 2,
                    Item, BootUiFontSize, I == Menu->SelectedMenuItem ? BOOTUI_TEXT : 0xC6D1D5,
                    Width - TextInset - 20, MAXULONG);
+    }
+    if (Description)
+    {
+        Lines = BootUiParagraph(Description, 0, 0, PaneWidth - 2 * BOOTUI_PANE_PADDING, 0, 0);
+        PaneHeight = 2 * BOOTUI_PANE_PADDING + BootUiFontSize + 14 + Lines * (max(14, BootUiFontSize - 2) + 8);
+        PaneHeight = max(PaneHeight, Visible * RowHeight - 6);
+        BootUiRect(PaneLeft, Top + 3, PaneWidth, PaneHeight, 14, 0xFFFFFF, 20);
+        BootUiText(PaneLeft + BOOTUI_PANE_PADDING, Top + 3 + BOOTUI_PANE_PADDING,
+                   Menu->MenuItemList[Menu->SelectedMenuItem], BootUiFontSize, BOOTUI_TEXT,
+                   PaneWidth - 2 * BOOTUI_PANE_PADDING, MAXULONG);
+        BootUiParagraph(Description, PaneLeft + BOOTUI_PANE_PADDING,
+                        Top + 3 + BOOTUI_PANE_PADDING + BootUiFontSize + 14,
+                        PaneWidth - 2 * BOOTUI_PANE_PADDING, Lines, 0);
     }
     if (Total > Visible)
     {
@@ -1162,7 +1170,8 @@ BootUiDisplayMenu(PCSTR Header, PCSTR Footer, PCSTR Items[], ULONG Count,
             if (UiKeepFirmwareScreen)
             {
                 UiKeepFirmwareScreen = FALSE;
-                continue;
+                if (!Extended || Key != KEY_F10)
+                    continue;
             }
             if (Filter && Extended && Filter(Key, Menu.SelectedMenuItem, Context))
             {

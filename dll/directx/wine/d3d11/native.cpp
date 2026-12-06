@@ -235,7 +235,7 @@ struct NativeRemovedEvent
 class NativeD3D10Device;
 
 class NativeDevice final : public ID3D11Device5, public IDXGIDevice4, public ID3D11Multithread,
-        public IWineDXGISwapChainFactory, public NativeAllocation
+        public IWineDXGISwapChainFactory, public ID3D11VideoDevice1, public NativeAllocation
 {
 public:
     NativeD3D10Device *d3d10 = NULL;
@@ -260,6 +260,7 @@ public:
     ID3D11BlendState *default_blend_state = NULL;
     ID3D11DepthStencilState *default_depth_stencil_state = NULL;
     ID3D11RasterizerState *default_rasterizer_state = NULL;
+    ID3D11SamplerState *default_sampler_state = NULL;
     void HoldDefaultStates();
     IDXGIAdapter *adapter = NULL;
     D3DKMT_HANDLE km_adapter = 0;
@@ -284,6 +285,12 @@ public:
     D3DWDDM2_0DDI_CORELAYER_DEVICECALLBACKS wddm20_callbacks = {};
     DXGI1_4_DDI_BASE_FUNCTIONS wddm20_dxgi = {};
     PFND3D10DDI_RETRIEVESUBOBJECT retrieve_subobject = NULL;
+    D3DWDDM2_1DDI_VIDEODEVICEFUNCS video_functions = {};
+    bool video = false;
+    bool video2_0 = false;
+    bool video2_1 = false;
+    bool video_decoding = false;
+    bool video_processing = false;
     void *driver_device_storage = NULL;
     bool wddm20 = false;
     bool ddi11_1 = false;
@@ -295,6 +302,15 @@ public:
     NativePrivateData private_data;
     NativeContext *context = NULL;
     D3D_FEATURE_LEVEL feature_level = D3D_FEATURE_LEVEL_11_0;
+    UINT ComputeUavSlots() const
+    {
+        return feature_level >= D3D_FEATURE_LEVEL_11_1 ? D3D11_1_UAV_SLOT_COUNT
+                : feature_level >= D3D_FEATURE_LEVEL_11_0 ? D3D11_PS_CS_UAV_REGISTER_COUNT : 1;
+    }
+    UINT OutputUavSlots() const
+    {
+        return feature_level >= D3D_FEATURE_LEVEL_11_1 ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
+    }
     UINT maximum_frame_latency = 3;
     volatile LONG pending_releases = 0;
     UINT threading_caps = 0;
@@ -384,7 +400,7 @@ public:
     bool MapOnDefaultBuffers() const
     {
         return wddm20 && !ddi11_1 && feature_level >= D3D_FEATURE_LEVEL_11_0
-                && functions.pfnResourceMap && functions.pfnResourceUnmap;
+                && functions.pfnStagingResourceMap && functions.pfnStagingResourceUnmap;
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override;
@@ -436,6 +452,46 @@ public:
     void SetResourcePriority(const D3D10DDI_HRESOURCE &resource, UINT priority);
     HRESULT STDMETHODCALLTYPE EnqueueSetEvent(HANDLE event) override;
     HRESULT STDMETHODCALLTYPE CreateBuffer(const D3D11_BUFFER_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, ID3D11Buffer **ppBuffer) override;
+    HRESULT CreateBufferObject(const D3D11_BUFFER_DESC &desc, const D3D11_SUBRESOURCE_DATA *initial, ID3D11Buffer **out);
+    void RetrieveVideoFunctions();
+    HRESULT STDMETHODCALLTYPE CreateVideoDecoder(const D3D11_VIDEO_DECODER_DESC *desc,
+            const D3D11_VIDEO_DECODER_CONFIG *config, ID3D11VideoDecoder **out) override;
+    HRESULT STDMETHODCALLTYPE CreateVideoProcessor(ID3D11VideoProcessorEnumerator *enumerator, UINT rate_index,
+            ID3D11VideoProcessor **out) override;
+    /* TODO: authenticated channels and crypto sessions through the 11.1 video DDI */
+    HRESULT STDMETHODCALLTYPE CreateAuthenticatedChannel(D3D11_AUTHENTICATED_CHANNEL_TYPE, ID3D11AuthenticatedChannel **out) override
+    { if (out) *out = NULL; return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateCryptoSession(const GUID *, const GUID *, const GUID *, ID3D11CryptoSession **out) override
+    { if (out) *out = NULL; return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateVideoDecoderOutputView(ID3D11Resource *resource,
+            const D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC *desc, ID3D11VideoDecoderOutputView **out) override;
+    HRESULT STDMETHODCALLTYPE CreateVideoProcessorInputView(ID3D11Resource *resource, ID3D11VideoProcessorEnumerator *enumerator,
+            const D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC *desc, ID3D11VideoProcessorInputView **out) override;
+    HRESULT STDMETHODCALLTYPE CreateVideoProcessorOutputView(ID3D11Resource *resource, ID3D11VideoProcessorEnumerator *enumerator,
+            const D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC *desc, ID3D11VideoProcessorOutputView **out) override;
+    HRESULT STDMETHODCALLTYPE CreateVideoProcessorEnumerator(const D3D11_VIDEO_PROCESSOR_CONTENT_DESC *desc,
+            ID3D11VideoProcessorEnumerator **out) override;
+    UINT STDMETHODCALLTYPE GetVideoDecoderProfileCount() override;
+    HRESULT STDMETHODCALLTYPE GetVideoDecoderProfile(UINT index, GUID *profile) override;
+    HRESULT STDMETHODCALLTYPE CheckVideoDecoderFormat(const GUID *profile, DXGI_FORMAT format, BOOL *supported) override;
+    HRESULT STDMETHODCALLTYPE GetVideoDecoderConfigCount(const D3D11_VIDEO_DECODER_DESC *desc, UINT *count) override;
+    HRESULT STDMETHODCALLTYPE GetVideoDecoderConfig(const D3D11_VIDEO_DECODER_DESC *desc, UINT index,
+            D3D11_VIDEO_DECODER_CONFIG *config) override;
+    HRESULT STDMETHODCALLTYPE GetContentProtectionCaps(const GUID *, const GUID *, D3D11_VIDEO_CONTENT_PROTECTION_CAPS *) override
+    { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CheckCryptoKeyExchange(const GUID *, const GUID *, UINT, GUID *) override
+    { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetCryptoSessionPrivateDataSize(const GUID *crypto_type, const GUID *profile,
+            const GUID *key_exchange_type, UINT *input_size, UINT *output_size) override;
+    HRESULT STDMETHODCALLTYPE GetVideoDecoderCaps(const GUID *profile, UINT width, UINT height,
+            const DXGI_RATIONAL *framerate, UINT bitrate, const GUID *crypto_type, UINT *caps) override;
+    HRESULT STDMETHODCALLTYPE CheckVideoDecoderDownsampling(const D3D11_VIDEO_DECODER_DESC *input_desc,
+            DXGI_COLOR_SPACE_TYPE input_space, const D3D11_VIDEO_DECODER_CONFIG *input_config,
+            const DXGI_RATIONAL *framerate, const D3D11_VIDEO_SAMPLE_DESC *output_desc, BOOL *supported,
+            BOOL *real_time) override;
+    HRESULT STDMETHODCALLTYPE RecommendVideoDecoderDownsampleParameters(const D3D11_VIDEO_DECODER_DESC *input_desc,
+            DXGI_COLOR_SPACE_TYPE input_space, const D3D11_VIDEO_DECODER_CONFIG *input_config,
+            const DXGI_RATIONAL *framerate, D3D11_VIDEO_SAMPLE_DESC *output_desc) override;
     HRESULT STDMETHODCALLTYPE CreateTexture1D(const D3D11_TEXTURE1D_DESC *, const D3D11_SUBRESOURCE_DATA *, ID3D11Texture1D **) override;
     HRESULT STDMETHODCALLTYPE CreateTexture2D(const D3D11_TEXTURE2D_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, ID3D11Texture2D **ppTexture2D) override;
     HRESULT STDMETHODCALLTYPE CreateTexture3D(const D3D11_TEXTURE3D_DESC *, const D3D11_SUBRESOURCE_DATA *, ID3D11Texture3D **) override;
@@ -568,58 +624,85 @@ public:
 };
 
 class NativeContext final : public ID3D11DeviceContext4, public ID3D11Multithread,
-        public ID3D11VideoContext, public NativeAllocation
+        public ID3D11VideoContext2, public NativeAllocation
 {
 public:
     NativeAnnotation annotation;
     BOOL hardware_protection = FALSE;
-    HRESULT STDMETHODCALLTYPE GetDecoderBuffer(ID3D11VideoDecoder *, D3D11_VIDEO_DECODER_BUFFER_TYPE, UINT *, void **) override { return E_INVALIDARG; }
-    HRESULT STDMETHODCALLTYPE ReleaseDecoderBuffer(ID3D11VideoDecoder *, D3D11_VIDEO_DECODER_BUFFER_TYPE) override { return E_INVALIDARG; }
-    HRESULT STDMETHODCALLTYPE DecoderBeginFrame(ID3D11VideoDecoder *, ID3D11VideoDecoderOutputView *, UINT, const void *) override { return E_INVALIDARG; }
-    HRESULT STDMETHODCALLTYPE DecoderEndFrame(ID3D11VideoDecoder *) override { return E_INVALIDARG; }
-    HRESULT STDMETHODCALLTYPE SubmitDecoderBuffers(ID3D11VideoDecoder *, UINT, const D3D11_VIDEO_DECODER_BUFFER_DESC *) override { return E_INVALIDARG; }
-    HRESULT STDMETHODCALLTYPE DecoderExtension(ID3D11VideoDecoder *, const D3D11_VIDEO_DECODER_EXTENSION *) override { return E_INVALIDARG; }
-    void STDMETHODCALLTYPE VideoProcessorSetOutputTargetRect(ID3D11VideoProcessor *, BOOL, const RECT *) override {}
-    void STDMETHODCALLTYPE VideoProcessorSetOutputBackgroundColor(ID3D11VideoProcessor *, BOOL, const D3D11_VIDEO_COLOR *) override {}
-    void STDMETHODCALLTYPE VideoProcessorSetOutputColorSpace(ID3D11VideoProcessor *, const D3D11_VIDEO_PROCESSOR_COLOR_SPACE *) override {}
-    void STDMETHODCALLTYPE VideoProcessorSetOutputAlphaFillMode(ID3D11VideoProcessor *, D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE, UINT) override {}
-    void STDMETHODCALLTYPE VideoProcessorSetOutputConstriction(ID3D11VideoProcessor *, BOOL, SIZE) override {}
-    void STDMETHODCALLTYPE VideoProcessorSetOutputStereoMode(ID3D11VideoProcessor *, BOOL) override {}
-    HRESULT STDMETHODCALLTYPE VideoProcessorSetOutputExtension(ID3D11VideoProcessor *, const GUID *, UINT, void *) override { return E_INVALIDARG; }
-    void STDMETHODCALLTYPE VideoProcessorGetOutputTargetRect(ID3D11VideoProcessor *, BOOL *, RECT *) override {}
-    void STDMETHODCALLTYPE VideoProcessorGetOutputBackgroundColor(ID3D11VideoProcessor *, BOOL *, D3D11_VIDEO_COLOR *) override {}
-    void STDMETHODCALLTYPE VideoProcessorGetOutputColorSpace(ID3D11VideoProcessor *, D3D11_VIDEO_PROCESSOR_COLOR_SPACE *) override {}
-    void STDMETHODCALLTYPE VideoProcessorGetOutputAlphaFillMode(ID3D11VideoProcessor *, D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE *, UINT *) override {}
-    void STDMETHODCALLTYPE VideoProcessorGetOutputConstriction(ID3D11VideoProcessor *, BOOL *, SIZE *) override {}
-    void STDMETHODCALLTYPE VideoProcessorGetOutputStereoMode(ID3D11VideoProcessor *, BOOL *) override {}
-    HRESULT STDMETHODCALLTYPE VideoProcessorGetOutputExtension(ID3D11VideoProcessor *, const GUID *, UINT, void *) override { return E_INVALIDARG; }
-    void STDMETHODCALLTYPE VideoProcessorSetStreamFrameFormat(ID3D11VideoProcessor *, UINT, D3D11_VIDEO_FRAME_FORMAT) override {}
-    void STDMETHODCALLTYPE VideoProcessorSetStreamColorSpace(ID3D11VideoProcessor *, UINT, const D3D11_VIDEO_PROCESSOR_COLOR_SPACE *) override {}
-    void STDMETHODCALLTYPE VideoProcessorSetStreamOutputRate(ID3D11VideoProcessor *, UINT, D3D11_VIDEO_PROCESSOR_OUTPUT_RATE, BOOL, const DXGI_RATIONAL *) override {}
-    void STDMETHODCALLTYPE VideoProcessorSetStreamSourceRect(ID3D11VideoProcessor *, UINT, BOOL, const RECT *) override {}
-    void STDMETHODCALLTYPE VideoProcessorSetStreamDestRect(ID3D11VideoProcessor *, UINT, BOOL, const RECT *) override {}
-    void STDMETHODCALLTYPE VideoProcessorSetStreamAlpha(ID3D11VideoProcessor *, UINT, BOOL, float) override {}
-    void STDMETHODCALLTYPE VideoProcessorSetStreamPalette(ID3D11VideoProcessor *, UINT, UINT, const UINT *) override {}
-    void STDMETHODCALLTYPE VideoProcessorSetStreamPixelAspectRatio(ID3D11VideoProcessor *, UINT, BOOL, const DXGI_RATIONAL *, const DXGI_RATIONAL *) override {}
-    void STDMETHODCALLTYPE VideoProcessorSetStreamLumaKey(ID3D11VideoProcessor *, UINT, BOOL, float, float) override {}
-    void STDMETHODCALLTYPE VideoProcessorSetStreamStereoFormat(ID3D11VideoProcessor *, UINT, BOOL, D3D11_VIDEO_PROCESSOR_STEREO_FORMAT, BOOL, BOOL, D3D11_VIDEO_PROCESSOR_STEREO_FLIP_MODE, int) override {}
-    void STDMETHODCALLTYPE VideoProcessorSetStreamAutoProcessingMode(ID3D11VideoProcessor *, UINT, BOOL) override {}
-    void STDMETHODCALLTYPE VideoProcessorSetStreamFilter(ID3D11VideoProcessor *, UINT, D3D11_VIDEO_PROCESSOR_FILTER, BOOL, int) override {}
-    HRESULT STDMETHODCALLTYPE VideoProcessorSetStreamExtension(ID3D11VideoProcessor *, UINT, const GUID *, UINT, void *) override { return E_INVALIDARG; }
-    void STDMETHODCALLTYPE VideoProcessorGetStreamFrameFormat(ID3D11VideoProcessor *, UINT, D3D11_VIDEO_FRAME_FORMAT *) override {}
-    void STDMETHODCALLTYPE VideoProcessorGetStreamColorSpace(ID3D11VideoProcessor *, UINT, D3D11_VIDEO_PROCESSOR_COLOR_SPACE *) override {}
-    void STDMETHODCALLTYPE VideoProcessorGetStreamOutputRate(ID3D11VideoProcessor *, UINT, D3D11_VIDEO_PROCESSOR_OUTPUT_RATE *, BOOL *, DXGI_RATIONAL *) override {}
-    void STDMETHODCALLTYPE VideoProcessorGetStreamSourceRect(ID3D11VideoProcessor *, UINT, BOOL *, RECT *) override {}
-    void STDMETHODCALLTYPE VideoProcessorGetStreamDestRect(ID3D11VideoProcessor *, UINT, BOOL *, RECT *) override {}
-    void STDMETHODCALLTYPE VideoProcessorGetStreamAlpha(ID3D11VideoProcessor *, UINT, BOOL *, float *) override {}
-    void STDMETHODCALLTYPE VideoProcessorGetStreamPalette(ID3D11VideoProcessor *, UINT, UINT, UINT *) override {}
-    void STDMETHODCALLTYPE VideoProcessorGetStreamPixelAspectRatio(ID3D11VideoProcessor *, UINT, BOOL *, DXGI_RATIONAL *, DXGI_RATIONAL *) override {}
-    void STDMETHODCALLTYPE VideoProcessorGetStreamLumaKey(ID3D11VideoProcessor *, UINT, BOOL *, float *, float *) override {}
-    void STDMETHODCALLTYPE VideoProcessorGetStreamStereoFormat(ID3D11VideoProcessor *, UINT, BOOL *, D3D11_VIDEO_PROCESSOR_STEREO_FORMAT *, BOOL *, BOOL *, D3D11_VIDEO_PROCESSOR_STEREO_FLIP_MODE *, int *) override {}
-    void STDMETHODCALLTYPE VideoProcessorGetStreamAutoProcessingMode(ID3D11VideoProcessor *, UINT, BOOL *) override {}
-    void STDMETHODCALLTYPE VideoProcessorGetStreamFilter(ID3D11VideoProcessor *, UINT, D3D11_VIDEO_PROCESSOR_FILTER, BOOL *, int *) override {}
-    HRESULT STDMETHODCALLTYPE VideoProcessorGetStreamExtension(ID3D11VideoProcessor *, UINT, const GUID *, UINT, void *) override { return E_INVALIDARG; }
-    HRESULT STDMETHODCALLTYPE VideoProcessorBlt(ID3D11VideoProcessor *, ID3D11VideoProcessorOutputView *, UINT, UINT, const D3D11_VIDEO_PROCESSOR_STREAM *) override { return E_INVALIDARG; }
+    HRESULT STDMETHODCALLTYPE GetDecoderBuffer(ID3D11VideoDecoder *, D3D11_VIDEO_DECODER_BUFFER_TYPE, UINT *, void **) override;
+    HRESULT STDMETHODCALLTYPE ReleaseDecoderBuffer(ID3D11VideoDecoder *, D3D11_VIDEO_DECODER_BUFFER_TYPE) override;
+    HRESULT STDMETHODCALLTYPE DecoderBeginFrame(ID3D11VideoDecoder *, ID3D11VideoDecoderOutputView *, UINT, const void *) override;
+    HRESULT STDMETHODCALLTYPE DecoderEndFrame(ID3D11VideoDecoder *) override;
+    HRESULT STDMETHODCALLTYPE SubmitDecoderBuffers(ID3D11VideoDecoder *, UINT, const D3D11_VIDEO_DECODER_BUFFER_DESC *) override;
+    HRESULT STDMETHODCALLTYPE DecoderExtension(ID3D11VideoDecoder *, const D3D11_VIDEO_DECODER_EXTENSION *) override;
+    HRESULT STDMETHODCALLTYPE SubmitDecoderBuffers1(ID3D11VideoDecoder *, UINT, const D3D11_VIDEO_DECODER_BUFFER_DESC1 *) override;
+    /* TODO: crypto sessions through the 2.0 video DDI */
+    HRESULT STDMETHODCALLTYPE GetDataForNewHardwareKey(ID3D11CryptoSession *, UINT, const void *, UINT64 *) override
+    { return E_INVALIDARG; }
+    HRESULT STDMETHODCALLTYPE CheckCryptoSessionStatus(ID3D11CryptoSession *, D3D11_CRYPTO_SESSION_STATUS *) override
+    { return E_INVALIDARG; }
+    HRESULT STDMETHODCALLTYPE DecoderEnableDownsampling(ID3D11VideoDecoder *, DXGI_COLOR_SPACE_TYPE,
+            const D3D11_VIDEO_SAMPLE_DESC *, UINT) override;
+    HRESULT STDMETHODCALLTYPE DecoderUpdateDownsampling(ID3D11VideoDecoder *, const D3D11_VIDEO_SAMPLE_DESC *) override;
+    void STDMETHODCALLTYPE VideoProcessorSetOutputColorSpace1(ID3D11VideoProcessor *, DXGI_COLOR_SPACE_TYPE) override;
+    void STDMETHODCALLTYPE VideoProcessorSetOutputShaderUsage(ID3D11VideoProcessor *, BOOL) override;
+    void STDMETHODCALLTYPE VideoProcessorGetOutputColorSpace1(ID3D11VideoProcessor *, DXGI_COLOR_SPACE_TYPE *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetOutputShaderUsage(ID3D11VideoProcessor *, BOOL *) override;
+    void STDMETHODCALLTYPE VideoProcessorSetStreamColorSpace1(ID3D11VideoProcessor *, UINT, DXGI_COLOR_SPACE_TYPE) override;
+    void STDMETHODCALLTYPE VideoProcessorSetStreamMirror(ID3D11VideoProcessor *, UINT, BOOL, BOOL, BOOL) override;
+    void STDMETHODCALLTYPE VideoProcessorGetStreamColorSpace1(ID3D11VideoProcessor *, UINT, DXGI_COLOR_SPACE_TYPE *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetStreamMirror(ID3D11VideoProcessor *, UINT, BOOL *, BOOL *, BOOL *) override;
+    HRESULT STDMETHODCALLTYPE VideoProcessorGetBehaviorHints(ID3D11VideoProcessor *, UINT, UINT, DXGI_FORMAT, UINT,
+            const D3D11_VIDEO_PROCESSOR_STREAM_BEHAVIOR_HINT *, UINT *) override;
+    void STDMETHODCALLTYPE VideoProcessorSetOutputHDRMetaData(ID3D11VideoProcessor *, DXGI_HDR_METADATA_TYPE, UINT,
+            const void *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetOutputHDRMetaData(ID3D11VideoProcessor *, DXGI_HDR_METADATA_TYPE *, UINT,
+            void *) override;
+    void STDMETHODCALLTYPE VideoProcessorSetStreamHDRMetaData(ID3D11VideoProcessor *, UINT, DXGI_HDR_METADATA_TYPE, UINT,
+            const void *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetStreamHDRMetaData(ID3D11VideoProcessor *, UINT, DXGI_HDR_METADATA_TYPE *,
+            UINT, void *) override;
+    void STDMETHODCALLTYPE VideoProcessorSetOutputTargetRect(ID3D11VideoProcessor *, BOOL, const RECT *) override;
+    void STDMETHODCALLTYPE VideoProcessorSetOutputBackgroundColor(ID3D11VideoProcessor *, BOOL, const D3D11_VIDEO_COLOR *) override;
+    void STDMETHODCALLTYPE VideoProcessorSetOutputColorSpace(ID3D11VideoProcessor *, const D3D11_VIDEO_PROCESSOR_COLOR_SPACE *) override;
+    void STDMETHODCALLTYPE VideoProcessorSetOutputAlphaFillMode(ID3D11VideoProcessor *, D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE, UINT) override;
+    void STDMETHODCALLTYPE VideoProcessorSetOutputConstriction(ID3D11VideoProcessor *, BOOL, SIZE) override;
+    void STDMETHODCALLTYPE VideoProcessorSetOutputStereoMode(ID3D11VideoProcessor *, BOOL) override;
+    HRESULT STDMETHODCALLTYPE VideoProcessorSetOutputExtension(ID3D11VideoProcessor *, const GUID *, UINT, void *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetOutputTargetRect(ID3D11VideoProcessor *, BOOL *, RECT *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetOutputBackgroundColor(ID3D11VideoProcessor *, BOOL *, D3D11_VIDEO_COLOR *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetOutputColorSpace(ID3D11VideoProcessor *, D3D11_VIDEO_PROCESSOR_COLOR_SPACE *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetOutputAlphaFillMode(ID3D11VideoProcessor *, D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE *, UINT *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetOutputConstriction(ID3D11VideoProcessor *, BOOL *, SIZE *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetOutputStereoMode(ID3D11VideoProcessor *, BOOL *) override;
+    HRESULT STDMETHODCALLTYPE VideoProcessorGetOutputExtension(ID3D11VideoProcessor *, const GUID *, UINT, void *) override;
+    void STDMETHODCALLTYPE VideoProcessorSetStreamFrameFormat(ID3D11VideoProcessor *, UINT, D3D11_VIDEO_FRAME_FORMAT) override;
+    void STDMETHODCALLTYPE VideoProcessorSetStreamColorSpace(ID3D11VideoProcessor *, UINT, const D3D11_VIDEO_PROCESSOR_COLOR_SPACE *) override;
+    void STDMETHODCALLTYPE VideoProcessorSetStreamOutputRate(ID3D11VideoProcessor *, UINT, D3D11_VIDEO_PROCESSOR_OUTPUT_RATE, BOOL, const DXGI_RATIONAL *) override;
+    void STDMETHODCALLTYPE VideoProcessorSetStreamSourceRect(ID3D11VideoProcessor *, UINT, BOOL, const RECT *) override;
+    void STDMETHODCALLTYPE VideoProcessorSetStreamDestRect(ID3D11VideoProcessor *, UINT, BOOL, const RECT *) override;
+    void STDMETHODCALLTYPE VideoProcessorSetStreamAlpha(ID3D11VideoProcessor *, UINT, BOOL, float) override;
+    void STDMETHODCALLTYPE VideoProcessorSetStreamPalette(ID3D11VideoProcessor *, UINT, UINT, const UINT *) override;
+    void STDMETHODCALLTYPE VideoProcessorSetStreamPixelAspectRatio(ID3D11VideoProcessor *, UINT, BOOL, const DXGI_RATIONAL *, const DXGI_RATIONAL *) override;
+    void STDMETHODCALLTYPE VideoProcessorSetStreamLumaKey(ID3D11VideoProcessor *, UINT, BOOL, float, float) override;
+    void STDMETHODCALLTYPE VideoProcessorSetStreamStereoFormat(ID3D11VideoProcessor *, UINT, BOOL, D3D11_VIDEO_PROCESSOR_STEREO_FORMAT, BOOL, BOOL, D3D11_VIDEO_PROCESSOR_STEREO_FLIP_MODE, int) override;
+    void STDMETHODCALLTYPE VideoProcessorSetStreamAutoProcessingMode(ID3D11VideoProcessor *, UINT, BOOL) override;
+    void STDMETHODCALLTYPE VideoProcessorSetStreamFilter(ID3D11VideoProcessor *, UINT, D3D11_VIDEO_PROCESSOR_FILTER, BOOL, int) override;
+    HRESULT STDMETHODCALLTYPE VideoProcessorSetStreamExtension(ID3D11VideoProcessor *, UINT, const GUID *, UINT, void *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetStreamFrameFormat(ID3D11VideoProcessor *, UINT, D3D11_VIDEO_FRAME_FORMAT *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetStreamColorSpace(ID3D11VideoProcessor *, UINT, D3D11_VIDEO_PROCESSOR_COLOR_SPACE *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetStreamOutputRate(ID3D11VideoProcessor *, UINT, D3D11_VIDEO_PROCESSOR_OUTPUT_RATE *, BOOL *, DXGI_RATIONAL *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetStreamSourceRect(ID3D11VideoProcessor *, UINT, BOOL *, RECT *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetStreamDestRect(ID3D11VideoProcessor *, UINT, BOOL *, RECT *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetStreamAlpha(ID3D11VideoProcessor *, UINT, BOOL *, float *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetStreamPalette(ID3D11VideoProcessor *, UINT, UINT, UINT *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetStreamPixelAspectRatio(ID3D11VideoProcessor *, UINT, BOOL *, DXGI_RATIONAL *, DXGI_RATIONAL *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetStreamLumaKey(ID3D11VideoProcessor *, UINT, BOOL *, float *, float *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetStreamStereoFormat(ID3D11VideoProcessor *, UINT, BOOL *, D3D11_VIDEO_PROCESSOR_STEREO_FORMAT *, BOOL *, BOOL *, D3D11_VIDEO_PROCESSOR_STEREO_FLIP_MODE *, int *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetStreamAutoProcessingMode(ID3D11VideoProcessor *, UINT, BOOL *) override;
+    void STDMETHODCALLTYPE VideoProcessorGetStreamFilter(ID3D11VideoProcessor *, UINT, D3D11_VIDEO_PROCESSOR_FILTER, BOOL *, int *) override;
+    HRESULT STDMETHODCALLTYPE VideoProcessorGetStreamExtension(ID3D11VideoProcessor *, UINT, const GUID *, UINT, void *) override;
+    HRESULT STDMETHODCALLTYPE VideoProcessorBlt(ID3D11VideoProcessor *, ID3D11VideoProcessorOutputView *, UINT, UINT, const D3D11_VIDEO_PROCESSOR_STREAM *) override;
     HRESULT STDMETHODCALLTYPE NegotiateCryptoSessionKeyExchange(ID3D11CryptoSession *, UINT, void *) override { return E_INVALIDARG; }
     void STDMETHODCALLTYPE EncryptionBlt(ID3D11CryptoSession *, ID3D11Texture2D *, ID3D11Texture2D *, UINT, void *) override {}
     void STDMETHODCALLTYPE DecryptionBlt(ID3D11CryptoSession *, ID3D11Texture2D *, ID3D11Texture2D *, D3D11_ENCRYPTED_BLOCK_INFO *, UINT, const void *, UINT, void *) override {}
@@ -629,8 +712,8 @@ public:
     HRESULT STDMETHODCALLTYPE NegotiateAuthenticatedChannelKeyExchange(ID3D11AuthenticatedChannel *, UINT, void *) override { return E_INVALIDARG; }
     HRESULT STDMETHODCALLTYPE QueryAuthenticatedChannel(ID3D11AuthenticatedChannel *, UINT, const void *, UINT, void *) override { return E_INVALIDARG; }
     HRESULT STDMETHODCALLTYPE ConfigureAuthenticatedChannel(ID3D11AuthenticatedChannel *, UINT, const void *, D3D11_AUTHENTICATED_CONFIGURE_OUTPUT *) override { return E_INVALIDARG; }
-    void STDMETHODCALLTYPE VideoProcessorSetStreamRotation(ID3D11VideoProcessor *, UINT, BOOL, D3D11_VIDEO_PROCESSOR_ROTATION) override {}
-    void STDMETHODCALLTYPE VideoProcessorGetStreamRotation(ID3D11VideoProcessor *, UINT, BOOL *, D3D11_VIDEO_PROCESSOR_ROTATION *) override {}
+    void STDMETHODCALLTYPE VideoProcessorSetStreamRotation(ID3D11VideoProcessor *, UINT, BOOL, D3D11_VIDEO_PROCESSOR_ROTATION) override;
+    void STDMETHODCALLTYPE VideoProcessorGetStreamRotation(ID3D11VideoProcessor *, UINT, BOOL *, D3D11_VIDEO_PROCESSOR_ROTATION *) override;
     NativeDevice *device;
     LONG references = 0;
     bool deferred = false;
@@ -673,9 +756,11 @@ public:
     ID3D11ShaderResourceView *shader_resources[6][128] = {};
     ID3D11SamplerState *samplers[6][16] = {};
     ID3D11Buffer *constant_buffers[6][14] = {};
+    UINT constant_first[6][14] = {}, constant_counts[6][14] = {};
+    bool constant_ranged[6][14] = {};
     ID3D11RenderTargetView *render_targets[8] = {};
     ID3D11DepthStencilView *depth_view = NULL;
-    ID3D11UnorderedAccessView *compute_uavs[8] = {}, *pixel_uavs[8] = {};
+    ID3D11UnorderedAccessView *compute_uavs[D3D11_1_UAV_SLOT_COUNT] = {}, *pixel_uavs[D3D11_1_UAV_SLOT_COUNT] = {};
     UINT render_target_count = 0, driver_uav_end = 0, driver_target_count = 0;
     ID3D11Buffer *stream_outputs[4] = {};
     void RefreshStreamOutput();
@@ -698,7 +783,9 @@ public:
     D3D11_VIEWPORT viewports[16] = {};
     D3D11_RECT scissors[16] = {};
     UINT viewport_count = 0, scissor_count = 0;
-    void SetConstantBuffers(UINT stage, UINT start, UINT count, ID3D11Buffer *const *buffers);
+    void SetConstantBuffers(UINT stage, UINT start, UINT count, ID3D11Buffer *const *buffers,
+            const UINT *first = NULL, const UINT *constants = NULL);
+    void RestoreConstantBuffers(NativeContext *destination, UINT stage, UINT start, UINT count);
     void SetSamplers(UINT stage, UINT start, UINT count, ID3D11SamplerState *const *states);
     void SetShaderResources(UINT stage, UINT start, UINT count, ID3D11ShaderResourceView *const *views);
     UINT CountBindings(const void *object) const;
@@ -1244,7 +1331,7 @@ public:
     }
     HRESULT CreateSharedHandle(const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *out)
     {
-        if (!out) return E_INVALIDARG;
+        if (!out) return DXGI_ERROR_INVALID_CALL;
         *out = NULL;
         if (!(desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE)) return E_INVALIDARG;
         NativeLock guard(device);
@@ -1982,6 +2069,13 @@ struct NativeViewRange
     UINT mip = 0, mips = 1, first = 0, count = 1;
 };
 
+template<class Interface, UINT capacity> static UINT NativeSlotEnd(Interface *const (&slots)[capacity])
+{
+    UINT end = capacity;
+    while (end && !slots[end - 1]) --end;
+    return end;
+}
+
 static NativeViewRange NativeRange(ID3D11ShaderResourceView *object)
 {
     NativeViewRange range;
@@ -2096,6 +2190,7 @@ public:
     UINT data_size = 0;
     bool created = false;
     bool ended = false;
+    bool active = false;
     UINT8 pending_polls = 0;
     bool is_predicate = false;
     bool is_counter = false;
@@ -2443,6 +2538,7 @@ HRESULT NativeDevice::Initialize(IDXGIAdapter *selected_adapter, UINT creation_f
     if (ddi11_1) NativeDdi11_1BridgeFunctions(this);
     if (wddm20) NativeWddm20InstallFunctions(this);
     if (ddi11_1) NativeDdi11_1InstallViewFunctions(this);
+    RetrieveVideoFunctions();
     if (!functions.pfnDestroyDevice || !functions.pfnCalcPrivateResourceSize
             || !functions.pfnCreateResource || !functions.pfnDestroyResource
             || !functions.pfnCalcPrivateRenderTargetViewSize || !functions.pfnCreateRenderTargetView
@@ -2602,6 +2698,10 @@ HRESULT STDMETHODCALLTYPE NativeDevice::QueryInterface(REFIID iid, void **out)
         *out = static_cast<IWineDXGISwapChainFactory *>(this);
     else if (IsEqualGUID(iid, IID_ID3D11Multithread))
         *out = static_cast<ID3D11Multithread *>(this);
+    else if (video && IsEqualGUID(iid, IID_ID3D11VideoDevice))
+        *out = static_cast<ID3D11VideoDevice1 *>(this);
+    else if (video && video2_0 && IsEqualGUID(iid, IID_ID3D11VideoDevice1))
+        *out = static_cast<ID3D11VideoDevice1 *>(this);
     else if (on12 && (IsEqualGUID(iid, IID_ID3D11On12Device) || IsEqualGUID(iid, IID_ID3D11On12Device1)))
         *out = on12;
     else if (IsEqualGUID(iid, NativeDevicePrivateGuid))
@@ -2646,6 +2746,7 @@ void NativeDevice::MaybeDestroy()
     NativeDropDefault(default_blend_state);
     NativeDropDefault(default_depth_stencil_state);
     NativeDropDefault(default_rasterizer_state);
+    NativeDropDefault(default_sampler_state);
 }
 
 ULONG STDMETHODCALLTYPE NativeDevice::Release()
@@ -2671,7 +2772,11 @@ HRESULT STDMETHODCALLTYPE NativeContext::QueryInterface(REFIID iid, void **out)
     else if (IsEqualGUID(iid, IID_ID3DUserDefinedAnnotation))
         *out = static_cast<ID3DUserDefinedAnnotation *>(&annotation);
     else if (IsEqualGUID(iid, IID_ID3D11VideoContext) && !deferred)
-        *out = static_cast<ID3D11VideoContext *>(this);
+        *out = static_cast<ID3D11VideoContext2 *>(this);
+    else if (IsEqualGUID(iid, IID_ID3D11VideoContext1) && !deferred && device->video2_0)
+        *out = static_cast<ID3D11VideoContext2 *>(this);
+    else if (IsEqualGUID(iid, IID_ID3D11VideoContext2) && !deferred && device->video2_1)
+        *out = static_cast<ID3D11VideoContext2 *>(this);
     else return E_NOINTERFACE;
     AddRef();
     return S_OK;
@@ -2868,6 +2973,8 @@ public:
     bool offered = false;
     bool created = false;
     bool mapped = false;
+    NativeBuffer *map_shadow = NULL;
+    bool map_shadow_write = false;
     DXGI_USAGE usage = 0;
     NativeTextureResource dxgi_resource;
     ID3D11Resource *tile_pool = NULL;
@@ -2881,6 +2988,7 @@ public:
     ~NativeBuffer()
     {
         NativeLock guard(device);
+        if (map_shadow) map_shadow->Release();
         if (created) device->functions.pfnDestroyResource(device->driver_device, handle);
         NativeReleaseSharedState(device, runtime_handle, registered, keyed_mutex);
         HeapFree(GetProcessHeap(), 0, handle.pDrvPrivate);
@@ -2941,7 +3049,7 @@ HRESULT STDMETHODCALLTYPE NativeTextureResource::GetSharedHandle(HANDLE *out)
 HRESULT STDMETHODCALLTYPE NativeTextureResource::CreateSharedHandle(const SECURITY_ATTRIBUTES *attributes, DWORD access,
         const WCHAR *name, HANDLE *out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out) return DXGI_ERROR_INVALID_CALL;
     *out = NULL;
     D3D11_RESOURCE_DIMENSION dimension;
     texture->GetType(&dimension);
@@ -3415,6 +3523,12 @@ HRESULT STDMETHODCALLTYPE NativeDevice::CreateBuffer(const D3D11_BUFFER_DESC *de
         normalized.StructureByteStride = 0;
     }
     if (!out) return S_FALSE;
+    return CreateBufferObject(normalized, initial, out);
+}
+
+HRESULT NativeDevice::CreateBufferObject(const D3D11_BUFFER_DESC &normalized,
+        const D3D11_SUBRESOURCE_DATA *initial, ID3D11Buffer **out)
+{
     NativeLock guard(this);
     NativeBuffer *buffer = new NativeBuffer(this);
     if (!buffer) return E_OUTOFMEMORY;
@@ -3431,7 +3545,8 @@ HRESULT STDMETHODCALLTYPE NativeDevice::CreateBuffer(const D3D11_BUFFER_DESC *de
     args.Usage = normalized.Usage;
     args.BindFlags = normalized.BindFlags & ~D3D11_BIND_UNORDERED_ACCESS;
     if (normalized.BindFlags & D3D11_BIND_UNORDERED_ACCESS) args.BindFlags |= 0x100;
-    args.MapFlags = normalized.CPUAccessFlags >> 16;
+    /* The DDI never maps a DEFAULT resource; its CPU access goes through a staging copy. */
+    args.MapFlags = normalized.Usage == D3D11_USAGE_DEFAULT ? 0 : normalized.CPUAccessFlags >> 16;
     args.MiscFlags = NativeDriverMiscFlags(normalized.MiscFlags);
     args.Format = DXGI_FORMAT_UNKNOWN;
     args.SampleDesc.Count = 1;
@@ -3457,6 +3572,39 @@ HRESULT STDMETHODCALLTYPE NativeDevice::CreateBuffer(const D3D11_BUFFER_DESC *de
     return S_OK;
 }
 
+static HRESULT MapDefaultBuffer(NativeDevice *device, NativeBuffer *buffer, D3D11_MAP type, UINT flags,
+        D3D11_MAPPED_SUBRESOURCE *mapped)
+{
+    if (!device->functions.pfnStagingResourceMap || !device->functions.pfnStagingResourceUnmap) return E_NOTIMPL;
+    NativeLock guard(device);
+    if (!buffer->map_shadow)
+    {
+        D3D11_BUFFER_DESC desc = {};
+        desc.ByteWidth = buffer->desc.ByteWidth;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+        ID3D11Buffer *shadow = NULL;
+        HRESULT hr = device->CreateBuffer(&desc, NULL, &shadow);
+        if (FAILED(hr)) return hr;
+        buffer->map_shadow = static_cast<NativeBuffer *>(shadow);
+    }
+    device->BeginCall();
+    device->context->CopyResource(buffer->map_shadow, buffer);
+    if (FAILED(device->operation_error)) return device->operation_error;
+    device->BeginCall();
+    D3D10DDI_MAPPED_SUBRESOURCE result = {};
+    device->functions.pfnStagingResourceMap(device->driver_device, buffer->map_shadow->handle, 0,
+            type == D3D11_MAP_READ ? D3D10_DDI_MAP_READ : D3D10_DDI_MAP_READWRITE, flags, &result);
+    if (FAILED(device->operation_error)) return device->operation_error;
+    if (!result.pData) return E_FAIL;
+    mapped->pData = result.pData;
+    mapped->RowPitch = result.RowPitch;
+    mapped->DepthPitch = result.DepthPitch;
+    buffer->map_shadow_write = type != D3D11_MAP_READ;
+    buffer->mapped = true;
+    return S_OK;
+}
+
 static HRESULT MapBuffer(NativeDevice *device, NativeBuffer *buffer, UINT subresource,
         D3D11_MAP type, UINT flags, D3D11_MAPPED_SUBRESOURCE *mapped)
 {
@@ -3467,9 +3615,9 @@ static HRESULT MapBuffer(NativeDevice *device, NativeBuffer *buffer, UINT subres
     bool constant = !!(buffer->desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER);
     if (type >= D3D11_MAP_WRITE_DISCARD && buffer->desc.Usage != D3D11_USAGE_DYNAMIC) return E_INVALIDARG;
     if (type == D3D11_MAP_WRITE_NO_OVERWRITE && constant) return E_INVALIDARG;
+    if (buffer->desc.Usage == D3D11_USAGE_DEFAULT) return MapDefaultBuffer(device, buffer, type, flags, mapped);
     PFND3D10DDI_RESOURCEMAP map;
     if (buffer->desc.Usage == D3D11_USAGE_STAGING) map = device->functions.pfnStagingResourceMap;
-    else if (buffer->desc.Usage == D3D11_USAGE_DEFAULT) map = device->functions.pfnResourceMap;
     else if (type == D3D11_MAP_WRITE_DISCARD) map = constant
             ? device->functions.pfnDynamicConstantBufferMapDiscard : device->functions.pfnDynamicIABufferMapDiscard;
     else if (type == D3D11_MAP_WRITE_NO_OVERWRITE) map = device->functions.pfnDynamicIABufferMapNoOverwrite;
@@ -3818,11 +3966,17 @@ HRESULT NativeDevice::CreateTexture(const D3D11_TEXTURE2D_DESC *input,
     if ((input->MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE)
             && !(input->MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))) return E_INVALIDARG;
     if ((input->MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))
-            && (input->Usage != D3D11_USAGE_DEFAULT || input->CPUAccessFlags || input->SampleDesc.Count != 1)) return E_INVALIDARG;
+            && (input->Usage != D3D11_USAGE_DEFAULT || input->CPUAccessFlags)) return E_INVALIDARG;
     UINT maximum_mips = 1;
     for (UINT dimension = max(input->Width, input->Height); dimension > 1; dimension >>= 1) ++maximum_mips;
     UINT mip_count = input->MipLevels ? input->MipLevels : maximum_mips;
     if (mip_count > maximum_mips || (input->SampleDesc.Count > 1 && (mip_count != 1 || initial))) return E_INVALIDARG;
+    if (mip_count > 1)
+    {
+        UINT support = 0;
+        if (FAILED(CheckFormatSupport(input->Format, &support)) || !(support & D3D11_FORMAT_SUPPORT_MIP))
+            return E_INVALIDARG;
+    }
     if (input->SampleDesc.Count == 1)
     {
         if (input->SampleDesc.Quality) return E_INVALIDARG;
@@ -3877,6 +4031,7 @@ HRESULT NativeDevice::CreateTexture(const D3D11_TEXTURE2D_DESC *input,
     args.MapFlags = input->CPUAccessFlags >> 16;
     args.MiscFlags = NativeDriverMiscFlags(input->MiscFlags);
     if (present && !primary) args.MiscFlags |= D3D10_DDI_RESOURCE_MISC_SHARED;
+    if (primary && wddm20 && !ddi11_1) args.MiscFlags |= D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE;
     args.Format = input->Format;
     args.SampleDesc = input->SampleDesc;
     args.MipLevels = mip_count;
@@ -4003,6 +4158,11 @@ HRESULT NativeDevice::OpenSharedResourceData(D3DKMT_OPENRESOURCE &open, const Na
     }
 }
 
+static bool NativeSharedHandleInvalid(NTSTATUS status)
+{
+    return status == STATUS_INVALID_HANDLE || status == STATUS_INVALID_PARAMETER || status == STATUS_OBJECT_TYPE_MISMATCH;
+}
+
 HRESULT NativeDevice::OpenSharedTexture(HANDLE nt_handle, D3DKMT_HANDLE global, REFIID iid, void **out)
 {
     if (!functions.pfnCalcPrivateOpenedResourceSize || !functions.pfnOpenResource) return E_NOTIMPL;
@@ -4017,13 +4177,17 @@ HRESULT NativeDevice::OpenSharedTexture(HANDLE nt_handle, D3DKMT_HANDLE global, 
         nt_query.hDevice = km_device;
         nt_query.hNtHandle = nt_handle;
         NTSTATUS status = D3DKMTQueryResourceInfoFromNtHandle(&nt_query);
-        hr = status == STATUS_INVALID_HANDLE ? E_INVALIDARG : StatusToHresult(status);
+        hr = NativeSharedHandleInvalid(status) ? E_INVALIDARG : StatusToHresult(status);
         query.PrivateRuntimeDataSize = nt_query.PrivateRuntimeDataSize;
         query.TotalPrivateDriverDataSize = nt_query.TotalPrivateDriverDataSize;
         query.ResourcePrivateDriverDataSize = nt_query.ResourcePrivateDriverDataSize;
         query.NumAllocations = nt_query.NumAllocations;
     }
-    else hr = StatusToHresult(D3DKMTQueryResourceInfo(&query));
+    else
+    {
+        NTSTATUS status = D3DKMTQueryResourceInfo(&query);
+        hr = NativeSharedHandleInvalid(status) ? E_INVALIDARG : StatusToHresult(status);
+    }
     if (FAILED(hr)) return hr;
     if ((query.PrivateRuntimeDataSize != sizeof(NativeSharedTextureData)
             && query.PrivateRuntimeDataSize != sizeof(NativeSharedResourceData)
@@ -4111,7 +4275,8 @@ HRESULT NativeDevice::OpenSharedTexture(HANDLE nt_handle, D3DKMT_HANDLE global, 
                 || !data.desc.Height || data.desc.Width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
                 || data.desc.Height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
                 || !data.desc.MipLevels || !data.desc.ArraySize
-                || data.desc.SampleDesc.Count != 1
+                || !data.desc.SampleDesc.Count || data.desc.SampleDesc.Count > D3D11_MAX_MULTISAMPLE_SAMPLE_COUNT
+                || (data.desc.SampleDesc.Count > 1 && data.desc.MipLevels != 1)
                 || !(data.desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)))
             hr = DXGI_ERROR_UNSUPPORTED;
         else if (!(texture = new NativeTexture2D(this)))
@@ -4481,6 +4646,90 @@ static UINT NativeListedFormatSupport(DXGI_FORMAT format, D3D_FEATURE_LEVEL leve
     return support;
 }
 
+static UINT NativeProcessVaBits(D3DKMT_HANDLE adapter, UINT resource_bits)
+{
+    D3DKMT_WDDM_2_0_CAPS caps = {};
+    D3DKMT_QUERY_GPUMMU_CAPS mmu = {};
+    D3DKMT_QUERYADAPTERINFO query = {};
+    query.hAdapter = adapter;
+    query.Type = KMTQAITYPE_WDDM_2_0_CAPS;
+    query.pPrivateDriverData = &caps;
+    query.PrivateDriverDataSize = sizeof(caps);
+    if (adapter && NT_SUCCESS(D3DKMTQueryAdapterInfo(&query)) && caps.IoMmuSupported && !caps.GpuMmuSupported)
+    {
+        SYSTEM_INFO info;
+        UINT bits = 0;
+        GetSystemInfo(&info);
+        for (ULONG_PTR highest = reinterpret_cast<ULONG_PTR>(info.lpMaximumApplicationAddress); highest; highest >>= 1)
+            ++bits;
+        return bits;
+    }
+    query.Type = KMTQAITYPE_QUERY_GPUMMU_CAPS;
+    query.pPrivateDriverData = &mmu;
+    query.PrivateDriverDataSize = sizeof(mmu);
+    if (adapter && NT_SUCCESS(D3DKMTQueryAdapterInfo(&query)) && mmu.Caps.VirtualAddressBitCount)
+        return mmu.Caps.VirtualAddressBitCount;
+    return resource_bits;
+}
+
+static bool NativeVideoFormat(DXGI_FORMAT format)
+{
+    return (format >= DXGI_FORMAT_AYUV && format <= DXGI_FORMAT_A8P8) || (format >= DXGI_FORMAT_P208 && format <= DXGI_FORMAT_V408);
+}
+
+static bool NativeLogicOpFormat(DXGI_FORMAT format)
+{
+    switch (format)
+    {
+        case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32_UINT:
+        case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R32G32_UINT:
+        case DXGI_FORMAT_R10G10B10A2_UINT: case DXGI_FORMAT_R8G8B8A8_UINT:
+        case DXGI_FORMAT_R16G16_UINT: case DXGI_FORMAT_R32_UINT:
+        case DXGI_FORMAT_R8G8_UINT: case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R8_UINT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool NativeTiledFormat(DXGI_FORMAT format)
+{
+    if (format > DXGI_FORMAT_B4G4R4A4_UNORM || (format >= DXGI_FORMAT_AYUV && format <= DXGI_FORMAT_A8P8))
+        return false;
+    switch (format)
+    {
+        case DXGI_FORMAT_R32G32B32_TYPELESS: case DXGI_FORMAT_R32G32B32_FLOAT:
+        case DXGI_FORMAT_R32G32B32_UINT: case DXGI_FORMAT_R32G32B32_SINT:
+        case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+        case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+        case DXGI_FORMAT_R1_UNORM: case DXGI_FORMAT_R8G8_B8G8_UNORM: case DXGI_FORMAT_G8R8_G8B8_UNORM:
+            return false;
+        default:
+            return true;
+    }
+}
+
+static bool NativeShareableFormat(DXGI_FORMAT format)
+{
+    return (format >= DXGI_FORMAT_R32G32B32A32_TYPELESS && format <= DXGI_FORMAT_R32G32B32A32_SINT)
+            || (format >= DXGI_FORMAT_R16G16B16A16_TYPELESS && format <= DXGI_FORMAT_R16G16B16A16_SINT)
+            || (format >= DXGI_FORMAT_R10G10B10A2_TYPELESS && format <= DXGI_FORMAT_R32_SINT)
+            || (format >= DXGI_FORMAT_R8G8_TYPELESS && format <= DXGI_FORMAT_A8_UNORM)
+            || (format >= DXGI_FORMAT_BC1_TYPELESS && format <= DXGI_FORMAT_BC3_UNORM_SRGB)
+            || (format >= DXGI_FORMAT_B8G8R8A8_UNORM && format <= DXGI_FORMAT_B8G8R8X8_UNORM_SRGB)
+            || (format >= DXGI_FORMAT_AYUV && format <= DXGI_FORMAT_NV12)
+            || (format >= DXGI_FORMAT_420_OPAQUE && format <= DXGI_FORMAT_Y216);
+}
+
+static bool NativeDisplayableFormat(DXGI_FORMAT format)
+{
+    return format == DXGI_FORMAT_R16G16B16A16_FLOAT || format == DXGI_FORMAT_R10G10B10A2_UNORM
+            || format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM
+            || format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_YUY2;
+}
+
 static bool NativeIntegerFormat(DXGI_FORMAT format)
 {
     switch (format)
@@ -4528,6 +4777,12 @@ HRESULT STDMETHODCALLTYPE NativeDevice::CheckFormatSupport(DXGI_FORMAT format, U
     if (!support) return E_INVALIDARG;
     *support = 0;
     if (static_cast<UINT>(format) > DXGI_FORMAT_A4B4G4R4_UNORM) return E_FAIL;
+    if (format == DXGI_FORMAT_UNKNOWN)
+    {
+        if (feature_level < D3D_FEATURE_LEVEL_10_0) return E_FAIL;
+        *support = D3D11_FORMAT_SUPPORT_BUFFER | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE;
+        return S_OK;
+    }
     if (!functions.pfnCheckFormatSupport) return E_NOTIMPL;
     NativeLock guard(this);
     BeginCall();
@@ -4609,6 +4864,35 @@ static bool NativeFeatureData(void *data, UINT size, SIZE_T expected)
     return data && size == expected;
 }
 
+/* The D3D11.1 and later DDIs bind constant buffer ranges; the 11.0 DDI cannot */
+static PFND3D11_1DDI_SETCONSTANTBUFFERS NativeRangedConstantBuffers(NativeDevice *device, UINT stage)
+{
+    if (device->ddi11_1)
+    {
+        const D3D11_1DDI_DEVICEFUNCS &f = device->ddi11_1_functions;
+        return stage == 0 ? f.pfnVsSetConstantBuffers : stage == 1 ? f.pfnPsSetConstantBuffers
+                : stage == 2 ? f.pfnGsSetConstantBuffers : stage == 3 ? f.pfnHsSetConstantBuffers
+                : stage == 4 ? f.pfnDsSetConstantBuffers : f.pfnCsSetConstantBuffers;
+    }
+    if (device->wddm20)
+    {
+        const D3DWDDM2_0DDI_DEVICEFUNCS &f = device->wddm20_functions;
+        return stage == 0 ? f.pfnVsSetConstantBuffers : stage == 1 ? f.pfnPsSetConstantBuffers
+                : stage == 2 ? f.pfnGsSetConstantBuffers : stage == 3 ? f.pfnHsSetConstantBuffers
+                : stage == 4 ? f.pfnDsSetConstantBuffers : f.pfnCsSetConstantBuffers;
+    }
+    return NULL;
+}
+
+static PFND3D11_1DDI_CLEARVIEW NativeClearViewFunction(NativeDevice *device)
+{
+    if (device->ddi11_1)
+        return device->ddi11_1_functions.pfnClearView;
+    if (device->wddm20)
+        return device->wddm20_functions.pfnClearView;
+    return NULL;
+}
+
 HRESULT STDMETHODCALLTYPE NativeDevice::CheckFeatureSupport(D3D11_FEATURE feature, void *data, UINT size)
 {
     switch (feature)
@@ -4639,22 +4923,44 @@ HRESULT STDMETHODCALLTYPE NativeDevice::CheckFeatureSupport(D3D11_FEATURE featur
         {
             if (!NativeFeatureData(data, size, sizeof(D3D11_FEATURE_DATA_FORMAT_SUPPORT2))) return E_INVALIDARG;
             D3D11_FEATURE_DATA_FORMAT_SUPPORT2 *caps = static_cast<D3D11_FEATURE_DATA_FORMAT_SUPPORT2 *>(data);
+            DXGI_FORMAT format = caps->InFormat;
             caps->OutFormatSupport2 = 0;
-            UINT support = 0;
-            if (SUCCEEDED(CheckFormatSupport(caps->InFormat, &support))
-                    && (support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW))
-                caps->OutFormatSupport2 |= D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE;
-            bool integer32 = caps->InFormat == DXGI_FORMAT_R32_UINT || caps->InFormat == DXGI_FORMAT_R32_SINT;
+            UINT support = 0, ddi_support = 0, second = 0;
+            if (format == DXGI_FORMAT_UNKNOWN || FAILED(CheckFormatSupport(format, &support)) || !support) return E_FAIL;
+            {
+                NativeLock guard(this);
+                BeginCall();
+                functions.pfnCheckFormatSupport(driver_device, format, &ddi_support);
+                if (FAILED(operation_error)) return operation_error;
+            }
+            if (support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW)
+            {
+                second |= D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+                if ((ddi_support & D3DWDDM2_0DDI_FORMAT_SUPPORT_UAV_READS) && !NativeVideoFormat(format))
+                    second |= D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD;
+            }
+            bool integer32 = format == DXGI_FORMAT_R32_UINT || format == DXGI_FORMAT_R32_SINT;
             if (feature_level >= D3D_FEATURE_LEVEL_11_0 && integer32)
-                caps->OutFormatSupport2 |= D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_ADD
+                second |= D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_ADD
                         | D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_BITWISE_OPS
                         | D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_COMPARE_STORE_OR_COMPARE_EXCHANGE
                         | D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX
                         | D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX;
-            if (feature_level >= D3D_FEATURE_LEVEL_11_0 && (integer32 || caps->InFormat == DXGI_FORMAT_R32_FLOAT))
-                caps->OutFormatSupport2 |= D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE
-                        | D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD;
-            return S_OK;
+            if (feature_level >= D3D_FEATURE_LEVEL_11_0 && (integer32 || format == DXGI_FORMAT_R32_FLOAT))
+                second |= D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE | D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD;
+            if (options_caps.OutputMergerLogicOp && NativeLogicOpFormat(format)
+                    && (support & D3D11_FORMAT_SUPPORT_RENDER_TARGET))
+                second |= D3D11_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP;
+            if (TiledResourcesTier() != D3D11_TILED_RESOURCES_NOT_SUPPORTED && NativeTiledFormat(format))
+                second |= D3D11_FORMAT_SUPPORT2_TILED;
+            if (ddi_support & D3D11_1DDI_FORMAT_SUPPORT_MULTIPLANE_OVERLAY)
+                second |= D3D11_FORMAT_SUPPORT2_MULTIPLANE_OVERLAY;
+            if (NativeShareableFormat(format))
+                second |= D3D11_FORMAT_SUPPORT2_SHAREABLE;
+            if (NativeDisplayableFormat(format))
+                second |= D3D11_FORMAT_SUPPORT2_DISPLAYABLE;
+            caps->OutFormatSupport2 = second;
+            return second ? S_OK : E_FAIL;
         }
         case D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS:
         {
@@ -4671,6 +4977,9 @@ HRESULT STDMETHODCALLTYPE NativeDevice::CheckFeatureSupport(D3D11_FEATURE featur
             D3D11_FEATURE_DATA_D3D11_OPTIONS *caps = static_cast<D3D11_FEATURE_DATA_D3D11_OPTIONS *>(data);
             ZeroMemory(caps, sizeof(*caps));
             caps->OutputMergerLogicOp = !!options_caps.OutputMergerLogicOp;
+            caps->ConstantBufferOffsetting = NativeRangedConstantBuffers(this, 0) != NULL;
+            caps->ClearView = NativeClearViewFunction(this) != NULL;
+            /* TODO: the other D3D11.1 DDI options (discard, copy flags, partial constant buffer updates, NO_OVERWRITE maps, forced sample counts, SAD4, extended doubles) once the runtime forwards them */
             return S_OK;
         }
         case D3D11_FEATURE_ARCHITECTURE_INFO:
@@ -4757,7 +5066,8 @@ HRESULT STDMETHODCALLTYPE NativeDevice::CheckFeatureSupport(D3D11_FEATURE featur
             D3D11_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT *caps =
                     static_cast<D3D11_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT *>(data);
             caps->MaxGPUVirtualAddressBitsPerResource = gpuva_caps.MaxGPUVirtualAddressBitsPerResource;
-            caps->MaxGPUVirtualAddressBitsPerProcess = gpuva_caps.MaxGPUVirtualAddressBitsPerResource;
+            caps->MaxGPUVirtualAddressBitsPerProcess = NativeProcessVaBits(km_adapter,
+                    gpuva_caps.MaxGPUVirtualAddressBitsPerResource);
             return S_OK;
         }
         case D3D11_FEATURE_SHADER_CACHE:
@@ -4825,8 +5135,15 @@ void STDMETHODCALLTYPE NativeContext::Unmap(ID3D11Resource *resource, UINT subre
     if (NativeBuffer *buffer = GetNativeBuffer(resource, device))
     {
         if (subresource || !buffer->mapped) return;
+        if (buffer->desc.Usage == D3D11_USAGE_DEFAULT)
+        {
+            NativeLock guard(device);
+            device->functions.pfnStagingResourceUnmap(device->driver_device, buffer->map_shadow->handle, 0);
+            buffer->mapped = false;
+            if (buffer->map_shadow_write) device->context->CopyResource(buffer, buffer->map_shadow);
+            return;
+        }
         PFND3D10DDI_RESOURCEUNMAP unmap = buffer->desc.Usage == D3D11_USAGE_STAGING ? device->functions.pfnStagingResourceUnmap
-                : buffer->desc.Usage == D3D11_USAGE_DEFAULT ? device->functions.pfnResourceUnmap
                 : (buffer->desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER) ? device->functions.pfnDynamicConstantBufferUnmap
                 : device->functions.pfnDynamicIABufferUnmap;
         if (!unmap) { Unimplemented("Unmap"); return; }
@@ -5124,48 +5441,50 @@ void STDMETHODCALLTYPE NativeContext::DiscardView(ID3D11View *)
 {
 }
 
-static bool NativeWholeConstantBufferRange(const UINT *first, const UINT *count)
-{
-    return !first && !count;
-}
-
 void STDMETHODCALLTYPE NativeContext::VSSetConstantBuffers1(UINT start, UINT count,
         ID3D11Buffer *const *buffers, const UINT *first, const UINT *constants)
 {
-    if (NativeWholeConstantBufferRange(first, constants)) VSSetConstantBuffers(start, count, buffers);
+    if (StateCallIgnored()) return;
+    SetConstantBuffers(0, start, count, buffers, first, constants);
 }
 
 void STDMETHODCALLTYPE NativeContext::HSSetConstantBuffers1(UINT start, UINT count,
         ID3D11Buffer *const *buffers, const UINT *first, const UINT *constants)
 {
-    if (NativeWholeConstantBufferRange(first, constants)) HSSetConstantBuffers(start, count, buffers);
+    if (StateCallIgnored()) return;
+    SetConstantBuffers(3, start, count, buffers, first, constants);
 }
 
 void STDMETHODCALLTYPE NativeContext::DSSetConstantBuffers1(UINT start, UINT count,
         ID3D11Buffer *const *buffers, const UINT *first, const UINT *constants)
 {
-    if (NativeWholeConstantBufferRange(first, constants)) DSSetConstantBuffers(start, count, buffers);
+    if (StateCallIgnored()) return;
+    SetConstantBuffers(4, start, count, buffers, first, constants);
 }
 
 void STDMETHODCALLTYPE NativeContext::GSSetConstantBuffers1(UINT start, UINT count,
         ID3D11Buffer *const *buffers, const UINT *first, const UINT *constants)
 {
-    if (NativeWholeConstantBufferRange(first, constants)) GSSetConstantBuffers(start, count, buffers);
+    if (StateCallIgnored()) return;
+    SetConstantBuffers(2, start, count, buffers, first, constants);
 }
 
 void STDMETHODCALLTYPE NativeContext::PSSetConstantBuffers1(UINT start, UINT count,
         ID3D11Buffer *const *buffers, const UINT *first, const UINT *constants)
 {
-    if (NativeWholeConstantBufferRange(first, constants)) PSSetConstantBuffers(start, count, buffers);
+    if (StateCallIgnored()) return;
+    SetConstantBuffers(1, start, count, buffers, first, constants);
 }
 
 void STDMETHODCALLTYPE NativeContext::CSSetConstantBuffers1(UINT start, UINT count,
         ID3D11Buffer *const *buffers, const UINT *first, const UINT *constants)
 {
-    if (NativeWholeConstantBufferRange(first, constants)) CSSetConstantBuffers(start, count, buffers);
+    if (StateCallIgnored()) return;
+    SetConstantBuffers(5, start, count, buffers, first, constants);
 }
 
 static void NativeGetConstantBuffers1(NativeDevice *device, ID3D11Buffer *const *slots,
+        const bool *ranged, const UINT *slot_first, const UINT *slot_counts,
         UINT capacity, UINT start, UINT count, ID3D11Buffer **buffers,
         UINT *first, UINT *constants)
 {
@@ -5179,69 +5498,112 @@ static void NativeGetConstantBuffers1(NativeDevice *device, ID3D11Buffer *const 
             buffers[i] = buffer;
             if (buffer) buffer->AddRef();
         }
-        if (first) first[i] = 0;
-        if (constants)
-        {
-            NativeBuffer *native = GetNativeBuffer(buffer, device);
-            constants[i] = native ? min(native->desc.ByteWidth / 16,
-                    static_cast<UINT>(D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT)) : 0;
-        }
+        if (first) first[i] = ranged[start + i] ? slot_first[start + i] : 0;
+        if (constants && ranged[start + i]) constants[i] = slot_counts[start + i];
+        else if (constants)
+            constants[i] = buffer ? D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT : 0;
     }
 }
 
 void STDMETHODCALLTYPE NativeContext::VSGetConstantBuffers1(UINT start, UINT count,
         ID3D11Buffer **buffers, UINT *first, UINT *constants)
 {
-    NativeGetConstantBuffers1(device, constant_buffers[0], ARRAYSIZE(constant_buffers[0]),
+    NativeGetConstantBuffers1(device, constant_buffers[0], constant_ranged[0], constant_first[0], constant_counts[0],
+            ARRAYSIZE(constant_buffers[0]),
             start, count, buffers, first, constants);
 }
 
 void STDMETHODCALLTYPE NativeContext::HSGetConstantBuffers1(UINT start, UINT count,
         ID3D11Buffer **buffers, UINT *first, UINT *constants)
 {
-    NativeGetConstantBuffers1(device, constant_buffers[3], ARRAYSIZE(constant_buffers[3]),
+    NativeGetConstantBuffers1(device, constant_buffers[3], constant_ranged[3], constant_first[3], constant_counts[3],
+            ARRAYSIZE(constant_buffers[3]),
             start, count, buffers, first, constants);
 }
 
 void STDMETHODCALLTYPE NativeContext::DSGetConstantBuffers1(UINT start, UINT count,
         ID3D11Buffer **buffers, UINT *first, UINT *constants)
 {
-    NativeGetConstantBuffers1(device, constant_buffers[4], ARRAYSIZE(constant_buffers[4]),
+    NativeGetConstantBuffers1(device, constant_buffers[4], constant_ranged[4], constant_first[4], constant_counts[4],
+            ARRAYSIZE(constant_buffers[4]),
             start, count, buffers, first, constants);
 }
 
 void STDMETHODCALLTYPE NativeContext::GSGetConstantBuffers1(UINT start, UINT count,
         ID3D11Buffer **buffers, UINT *first, UINT *constants)
 {
-    NativeGetConstantBuffers1(device, constant_buffers[2], ARRAYSIZE(constant_buffers[2]),
+    NativeGetConstantBuffers1(device, constant_buffers[2], constant_ranged[2], constant_first[2], constant_counts[2],
+            ARRAYSIZE(constant_buffers[2]),
             start, count, buffers, first, constants);
 }
 
 void STDMETHODCALLTYPE NativeContext::PSGetConstantBuffers1(UINT start, UINT count,
         ID3D11Buffer **buffers, UINT *first, UINT *constants)
 {
-    NativeGetConstantBuffers1(device, constant_buffers[1], ARRAYSIZE(constant_buffers[1]),
+    NativeGetConstantBuffers1(device, constant_buffers[1], constant_ranged[1], constant_first[1], constant_counts[1],
+            ARRAYSIZE(constant_buffers[1]),
             start, count, buffers, first, constants);
 }
 
 void STDMETHODCALLTYPE NativeContext::CSGetConstantBuffers1(UINT start, UINT count,
         ID3D11Buffer **buffers, UINT *first, UINT *constants)
 {
-    NativeGetConstantBuffers1(device, constant_buffers[5], ARRAYSIZE(constant_buffers[5]),
+    NativeGetConstantBuffers1(device, constant_buffers[5], constant_ranged[5], constant_first[5], constant_counts[5],
+            ARRAYSIZE(constant_buffers[5]),
             start, count, buffers, first, constants);
 }
 
 void STDMETHODCALLTYPE NativeContext::ClearView(ID3D11View *view, const FLOAT color[4],
-        const D3D11_RECT *rects, UINT)
+        const D3D11_RECT *rects, UINT count)
 {
-    if (!view || !color || rects) return;
-    ID3D11RenderTargetView *target = NULL;
-    if (SUCCEEDED(view->QueryInterface(IID_ID3D11RenderTargetView,
-            reinterpret_cast<void **>(&target))))
+    if (!view || !color || (count && !rects)) return;
+    if (deferred)
     {
-        ClearRenderTargetView(target, color);
-        target->Release();
+        NativeLock guard(device);
+        NativeCommandRef<ID3D11View> retained(view);
+        NativeCommandArray<FLOAT> values(4, color);
+        NativeCommandArray<D3D11_RECT> regions(count, rects);
+        if (Captured(values) && Captured(regions))
+            Record([=](NativeContext *context) { context->ClearView(retained.Get(), values.Data(), regions.Data(), count); });
+        return;
     }
+
+    PFND3D11_1DDI_CLEARVIEW clear = NativeClearViewFunction(device);
+    ID3D11RenderTargetView *target = NULL;
+    ID3D11UnorderedAccessView *unordered = NULL;
+    FLOAT value[4];
+    memcpy(value, color, sizeof(value));
+    if (SUCCEEDED(view->QueryInterface(IID_ID3D11RenderTargetView, reinterpret_cast<void **>(&target))))
+    {
+        NativeRenderTargetView *native = static_cast<NativeRenderTargetView *>(target);
+        if (native->device == device && clear)
+        {
+            NativeLock guard(device);
+            NativeWaitPendingRelease(native->texture, device);
+            clear(device->driver_device, D3D10DDI_HT_RENDERTARGETVIEW, native->handle.pDrvPrivate, value,
+                  reinterpret_cast<const D3D10_DDI_RECT *>(rects), count);
+        }
+        else if (native->device == device && !count)
+        {
+            ClearRenderTargetView(target, color);
+        }
+        target->Release();
+        return;
+    }
+    if (SUCCEEDED(view->QueryInterface(IID_ID3D11UnorderedAccessView, reinterpret_cast<void **>(&unordered))))
+    {
+        NativeUnorderedAccessView *native = static_cast<NativeUnorderedAccessView *>(unordered);
+        if (native->device == device && clear)
+        {
+            NativeLock guard(device);
+            NativeWaitPendingRelease(native->texture, device);
+            clear(device->driver_device, D3D11DDI_HT_UNORDEREDACCESSVIEW, native->handle.pDrvPrivate, value,
+                  reinterpret_cast<const D3D10_DDI_RECT *>(rects), count);
+        }
+        unordered->Release();
+        return;
+    }
+    /* TODO: ClearView on video processor input/output and decoder output views */
 }
 
 void STDMETHODCALLTYPE NativeContext::DiscardView1(ID3D11View *, const D3D11_RECT *, UINT)
@@ -5252,6 +5614,26 @@ void STDMETHODCALLTYPE NativeContext::Flush() { if (deferred) return; NativeLock
 
 D3D11_DEVICE_CONTEXT_TYPE STDMETHODCALLTYPE NativeContext::GetType() { return deferred ? D3D11_DEVICE_CONTEXT_DEFERRED : D3D11_DEVICE_CONTEXT_IMMEDIATE; }
 UINT STDMETHODCALLTYPE NativeContext::GetContextFlags() { return 0; }
+
+extern "C" BOOL d3d11_native_adapter_is_software_render(IDXGIAdapter *adapter)
+{
+    DXGI_ADAPTER_DESC desc;
+    if (FAILED(adapter->GetDesc(&desc))) return FALSE;
+    D3DKMT_OPENADAPTERFROMLUID open = {};
+    open.AdapterLuid = desc.AdapterLuid;
+    if (!NT_SUCCESS(D3DKMTOpenAdapterFromLuid(&open))) return FALSE;
+    D3DKMT_ADAPTERTYPE type = {};
+    D3DKMT_QUERYADAPTERINFO query = {};
+    query.hAdapter = open.hAdapter;
+    query.Type = KMTQAITYPE_ADAPTERTYPE;
+    query.pPrivateDriverData = &type;
+    query.PrivateDriverDataSize = sizeof(type);
+    NTSTATUS status = D3DKMTQueryAdapterInfo(&query);
+    D3DKMT_CLOSEADAPTER close = {};
+    close.hAdapter = open.hAdapter;
+    D3DKMTCloseAdapter(&close);
+    return NT_SUCCESS(status) && type.RenderSupported && type.SoftwareDevice;
+}
 
 extern "C" HRESULT d3d11_native_create_device(IDXGIAdapter *adapter, UINT flags,
         const D3D_FEATURE_LEVEL *levels, UINT count, ID3D11Device **out)
@@ -5326,10 +5708,18 @@ extern "C" HRESULT WINAPI RosD3D11CreateDeviceForAdapterLuid(const LUID *luid, U
     return hr;
 }
 
+static bool NativeAddressModeValid(D3D11_TEXTURE_ADDRESS_MODE mode)
+{
+    return mode >= D3D11_TEXTURE_ADDRESS_WRAP && mode <= D3D11_TEXTURE_ADDRESS_MIRROR_ONCE;
+}
+
 HRESULT STDMETHODCALLTYPE NativeDevice::CreateSamplerState(const D3D11_SAMPLER_DESC *input, ID3D11SamplerState **out)
 {
     if (out) *out = NULL;
     if (!input) return E_INVALIDARG;
+    if (!NativeAddressModeValid(input->AddressU) || !NativeAddressModeValid(input->AddressV)
+            || !NativeAddressModeValid(input->AddressW))
+        return E_INVALIDARG;
     if (!functions.pfnCalcPrivateSamplerSize || !functions.pfnCreateSampler || !functions.pfnDestroySampler)
         return E_NOTIMPL;
     D3D11_SAMPLER_DESC desc = *input;
@@ -5507,6 +5897,9 @@ HRESULT STDMETHODCALLTYPE NativeDevice::CreateRasterizerState2(const D3D11_RASTE
 {
     if (out) *out = NULL;
     if (!input) return E_INVALIDARG;
+    if ((input->FillMode != D3D11_FILL_WIREFRAME && input->FillMode != D3D11_FILL_SOLID)
+            || input->CullMode < D3D11_CULL_NONE || input->CullMode > D3D11_CULL_BACK)
+        return E_INVALIDARG;
     bool extended = wddm20 && wddm20_functions.pfnCalcPrivateRasterizerStateSize
             && wddm20_functions.pfnCreateRasterizerState;
     if (input->ConservativeRaster > D3D11_CONSERVATIVE_RASTERIZATION_MODE_ON) return E_INVALIDARG;
@@ -5515,7 +5908,7 @@ HRESULT STDMETHODCALLTYPE NativeDevice::CreateRasterizerState2(const D3D11_RASTE
     switch (input->ForcedSampleCount)
     {
         case 0: break;
-        case 1: case 2: case 4: case 8: case 16:
+        case 1: case 4: case 8: case 16:
             if (!extended) return E_INVALIDARG;
             break;
         default: return E_INVALIDARG;
@@ -6345,9 +6738,15 @@ NATIVE_SET_SHADER(DSSetShader, ID3D11DomainShader, NativeDomainShader, domain_sh
 NATIVE_SET_SHADER(CSSetShader, ID3D11ComputeShader, NativeComputeShader, compute_shader, pfnCsSetShader)
 #undef NATIVE_SET_SHADER
 
-void NativeContext::SetConstantBuffers(UINT stage, UINT start, UINT count, ID3D11Buffer *const *buffers)
+void NativeContext::SetConstantBuffers(UINT stage, UINT start, UINT count, ID3D11Buffer *const *buffers,
+        const UINT *first, const UINT *constants)
 {
     if (start > 14 || count > 14 - start || (count && !buffers)) return;
+    if (!first != !constants) return;
+    for (UINT i = 0; first && i < count; ++i)
+        if (constants[i] > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT || first[i] % 16 || constants[i] % 16) return;
+    PFND3D11_1DDI_SETCONSTANTBUFFERS ranged = first ? NativeRangedConstantBuffers(device, stage) : NULL;
+    if (first && !ranged) return;
     D3D10DDI_HRESOURCE handles[14] = {};
     for (UINT i = 0; i < count; ++i)
     {
@@ -6361,7 +6760,7 @@ void NativeContext::SetConstantBuffers(UINT stage, UINT start, UINT count, ID3D1
             : stage == 2 ? device->functions.pfnGsSetConstantBuffers
             : stage == 3 ? device->functions.pfnHsSetConstantBuffers
             : stage == 4 ? device->functions.pfnDsSetConstantBuffers : device->functions.pfnCsSetConstantBuffers;
-    if (!set)
+    if (!set && !ranged)
     {
         for (UINT i = 0; i < count; ++i) if (buffers[i]) { Unimplemented("SetConstantBuffers"); break; }
         return;
@@ -6370,10 +6769,35 @@ void NativeContext::SetConstantBuffers(UINT stage, UINT start, UINT count, ID3D1
     if (deferred && !recording_disabled)
     {
         NativeCommandArray<ID3D11Buffer *> values(count, buffers);
-        if (Captured(values)) Record([=](NativeContext *context) { context->SetConstantBuffers(stage, start, count, values.Data()); });
+        NativeCommandArray<UINT> offsets(first ? count : 0, first), sizes(first ? count : 0, constants);
+        if (Captured(values) && Captured(offsets) && Captured(sizes))
+            Record([=](NativeContext *context) { context->SetConstantBuffers(stage, start, count, values.Data(),
+                    first ? offsets.Data() : NULL, first ? sizes.Data() : NULL); });
     }
-    if (!deferred) set(device->driver_device, start, count, handles);
-    for (UINT i = 0; i < count; ++i) ReplaceObject(constant_buffers[stage][start + i], buffers[i]);
+    if (!deferred && ranged) ranged(device->driver_device, start, count, handles, first, constants);
+    else if (!deferred) set(device->driver_device, start, count, handles);
+    for (UINT i = 0; i < count; ++i)
+    {
+        ReplaceObject(constant_buffers[stage][start + i], buffers[i]);
+        constant_ranged[stage][start + i] = first != NULL;
+        constant_first[stage][start + i] = first ? first[i] : 0;
+        constant_counts[stage][start + i] = first ? constants[i] : 0;
+    }
+}
+
+void NativeContext::RestoreConstantBuffers(NativeContext *destination, UINT stage, UINT start, UINT count)
+{
+    bool ranged = false;
+    for (UINT slot = start; slot < start + count; ++slot) ranged |= constant_ranged[stage][slot];
+    if (!ranged)
+    {
+        destination->SetConstantBuffers(stage, start, count, &constant_buffers[stage][start]);
+        return;
+    }
+    for (UINT slot = start; slot < start + count; ++slot)
+        destination->SetConstantBuffers(stage, slot, 1, &constant_buffers[stage][slot],
+                constant_ranged[stage][slot] ? &constant_first[stage][slot] : NULL,
+                constant_ranged[stage][slot] ? &constant_counts[stage][slot] : NULL);
 }
 void STDMETHODCALLTYPE NativeContext::VSSetConstantBuffers(UINT start, UINT count, ID3D11Buffer *const *buffers) { if (StateCallIgnored()) return; SetConstantBuffers(0, start, count, buffers); }
 void STDMETHODCALLTYPE NativeContext::PSSetConstantBuffers(UINT start, UINT count, ID3D11Buffer *const *buffers) { if (StateCallIgnored()) return; SetConstantBuffers(1, start, count, buffers); }
@@ -6439,6 +6863,7 @@ void NativeContext::SetShaderResources(UINT stage, UINT start, UINT count, ID3D1
     NativeLock guard(device);
     D3D10DDI_HSHADERRESOURCEVIEW handles[128] = {};
     ID3D11ShaderResourceView *accepted[128] = {};
+    const UINT compute_end = NativeSlotEnd(compute_uavs), pixel_end = NativeSlotEnd(pixel_uavs);
     for (UINT i = 0; i < count; ++i)
     {
         NativeShaderResourceView *view = static_cast<NativeShaderResourceView *>(views[i]);
@@ -6446,8 +6871,11 @@ void NativeContext::SetShaderResources(UINT stage, UINT start, UINT count, ID3D1
         if (view->device != device) return;
         bool conflict = false;
         for (UINT j = 0; j < 8; ++j)
-            if (NativeViewsOverlap(render_targets[j], view) || NativeViewsOverlap(compute_uavs[j], view)
-                    || NativeViewsOverlap(pixel_uavs[j], view)) conflict = true;
+            if (NativeViewsOverlap(render_targets[j], view)) conflict = true;
+        for (UINT j = 0; j < compute_end; ++j)
+            if (NativeViewsOverlap(compute_uavs[j], view)) conflict = true;
+        for (UINT j = 0; j < pixel_end; ++j)
+            if (NativeViewsOverlap(pixel_uavs[j], view)) conflict = true;
         for (UINT j = 0; j < 4; ++j) if (stream_outputs[j] == view->texture) conflict = true;
         if (depth_view && static_cast<NativeDepthView *>(depth_view)->ConflictsWith(view)) conflict = true;
         if (conflict) continue;
@@ -6473,7 +6901,7 @@ void STDMETHODCALLTYPE NativeContext::HSSetShaderResources(UINT start, UINT coun
 
 void STDMETHODCALLTYPE NativeContext::OMSetRenderTargets(UINT count, ID3D11RenderTargetView *const *targets, ID3D11DepthStencilView *depth)
 {
-    OMSetRenderTargetsAndUnorderedAccessViews(count, targets, depth, 0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, NULL, NULL);
+    OMSetRenderTargetsAndUnorderedAccessViews(count, targets, depth, count, 0, NULL, NULL);
 }
 
 void STDMETHODCALLTYPE NativeContext::OMSetBlendState(ID3D11BlendState *state, const FLOAT factors[4], UINT mask)
@@ -6502,6 +6930,7 @@ void STDMETHODCALLTYPE NativeContext::OMSetDepthStencilState(ID3D11DepthStencilS
     if ((depth && depth->device != device) || !device->functions.pfnSetDepthStencilState) return;
     NativeLock guard(device);
     D3D10DDI_HDEPTHSTENCILSTATE handle = depth ? depth->handle : device->default_depth;
+    reference &= 0xff;
     stencil_ref = reference;
     if (deferred && !recording_disabled)
     {
@@ -6534,6 +6963,11 @@ void STDMETHODCALLTYPE NativeContext::RSSetViewports(UINT count, const D3D11_VIE
 {
     if (StateCallIgnored()) return;
     if (count > 16 || (count && !values) || !device->functions.pfnSetViewports) return;
+    for (UINT i = 0; i < count; ++i)
+    {
+        if (!(values[i].MinDepth >= 0.0f && values[i].MinDepth <= values[i].MaxDepth && values[i].MaxDepth <= 1.0f
+                && values[i].Width >= 0.0f && values[i].Height >= 0.0f)) return;
+    }
     NativeLock guard(device);
     UINT old_count = viewport_count;
     viewport_count = count;
@@ -6610,7 +7044,7 @@ void STDMETHODCALLTYPE NativeContext::SetPredication(ID3D11Predicate *value, BOO
     if (!deferred)
     {
         D3D10DDI_HQUERY handle = {};
-        if (query) handle = query->handle;
+        if (query && !query->active) handle = query->handle;
         device->functions.pfnSetPredication(device->driver_device, handle, expected);
     }
     ReplaceObject(predicate, value);
@@ -6639,6 +7073,13 @@ void STDMETHODCALLTYPE NativeContext::Begin(ID3D11Asynchronous *async)
     if (query->device != device || query->desc.Query == D3D11_QUERY_EVENT || query->desc.Query == D3D11_QUERY_TIMESTAMP) return;
     NativeLock guard(device);
     query->ended = false;
+    /* QueryBegin never reaches the driver for the predicate it predicates on: predication stops until End */
+    if (query->is_predicate && predicate && NativeQuery::FromPredicate(predicate) == query && device->functions.pfnSetPredication)
+    {
+        D3D10DDI_HQUERY none = {};
+        device->functions.pfnSetPredication(device->driver_device, none, predicate_value);
+    }
+    query->active = true;
     device->functions.pfnQueryBegin(device->driver_device, query->handle);
 }
 void STDMETHODCALLTYPE NativeContext::End(ID3D11Asynchronous *async)
@@ -6658,6 +7099,12 @@ void STDMETHODCALLTYPE NativeContext::End(ID3D11Asynchronous *async)
     device->functions.pfnQueryEnd(device->driver_device, query->handle);
     query->ended = true;
     query->pending_polls = 0;
+    if (query->active && query->is_predicate && predicate && NativeQuery::FromPredicate(predicate) == query &&
+        device->functions.pfnSetPredication)
+    {
+        device->functions.pfnSetPredication(device->driver_device, query->handle, predicate_value);
+    }
+    query->active = false;
 }
 HRESULT STDMETHODCALLTYPE NativeContext::GetData(ID3D11Asynchronous *async, void *data, UINT size, UINT flags)
 {
@@ -6709,8 +7156,8 @@ void STDMETHODCALLTYPE NativeContext::ClearState()
         while (bound && !constant_buffers[i][bound - 1]) --bound;
         if (bound) SetConstantBuffers(i, 0, bound, buffers);
     }
-    ID3D11UnorderedAccessView *uavs[8] = {};
-    UINT bound_uavs = device->feature_level >= D3D_FEATURE_LEVEL_11_0 ? 8 : 1;
+    ID3D11UnorderedAccessView *uavs[D3D11_1_UAV_SLOT_COUNT] = {};
+    UINT bound_uavs = device->ComputeUavSlots();
     while (bound_uavs && !compute_uavs[bound_uavs - 1]) --bound_uavs;
     if (bound_uavs) CSSetUnorderedAccessViews(0, bound_uavs, uavs, NULL);
     if (stream_outputs[0] || stream_outputs[1] || stream_outputs[2] || stream_outputs[3]) SOSetTargets(0, NULL, NULL);
@@ -6820,11 +7267,25 @@ public:
     D3DKMT_HANDLE foreign_share = 0;
     NativeTexture2D *foreign_target = NULL;
     NativeTexture2D *crop_texture = NULL;
+    NativeTexture2D *window_target = NULL;
+    NativeTexture2D *window_staging = NULL;
     bool ForeignAdapter();
+    HRESULT CopyForeign(NativeTexture2D *target, NativeTexture2D *region);
+    HRESULT EnsureWindowTexture(NativeTexture2D **texture, UINT width, UINT height, bool staging);
+    HRESULT WriteWindow(NativeTexture2D *region);
     HRESULT PublishForeign(NativeTexture2D *);
     void DumpTrace();
     bool primary = false;
+    D3DDDI_VIDEO_PRESENT_SOURCE_ID primary_source = 0;
     bool composition = false;
+    bool exclusive = false;
+    D3DDDI_VIDEO_PRESENT_SOURCE_ID scanout_source = 0;
+    NativeTexture2D *scanout[3] = {};
+    D3DKMT_HANDLE scanout_allocation[3] = {};
+    UINT scanout_next = 0;
+    HRESULT EnterExclusive(IDXGIOutput *output);
+    void LeaveExclusive();
+    HRESULT FillScanout(NativeTexture2D *source, NativeTexture2D *target);
     HANDLE latency_semaphore = NULL;
     UINT max_latency = 1;
     bool transport_valid = false;
@@ -6886,6 +7347,8 @@ public:
         for (UINT i = 0; i < 3; ++i) if (transports[i]) transports[i]->Drop();
         if (foreign_target) foreign_target->Drop();
         if (crop_texture) crop_texture->Drop();
+        if (window_target) window_target->Drop();
+        if (window_staging) window_staging->Drop();
         if (resolved) resolved->Drop();
         for (UINT i = 0; i < 16; ++i) if (buffers[i]) buffers[i]->Drop();
         if (device_child) device->ChildRelease();
@@ -6894,6 +7357,7 @@ public:
     void Detach()
     {
         UnregisterAltEnter();
+        LeaveExclusive();
         if (!fullscreen_desc.Windowed)
         {
             RestoreMode();
@@ -6914,6 +7378,7 @@ public:
     HRESULT Publish(NativeTexture2D *);
     HRESULT FillTransport(UINT, const DXGI_PRESENT_PARAMETERS *);
     HRESULT CarryForward(const DXGI_PRESENT_PARAMETERS *);
+    HRESULT Scroll(const DXGI_PRESENT_PARAMETERS *);
     HRESULT QueuePublish(const DWM_DX_SURFACE_EXCHANGE &, HANDLE release);
     void SetLayer(DWM_DX_SURFACE_EXCHANGE &) const;
     void Place();
@@ -7070,6 +7535,11 @@ public:
         {
             hr = ChangeMode(output, *mode);
             if (SUCCEEDED(hr)) hr = output->GetDesc(&output_desc);
+            if (SUCCEEDED(hr) && exclusive)
+            {
+                LeaveExclusive();
+                EnterExclusive(output);
+            }
         }
         if (output) output->Release();
         if (FAILED(hr)) return hr;
@@ -7459,11 +7929,12 @@ HRESULT NativeSwapChain::RetirePublication()
 static RECT NativePresentDamage(const DXGI_SWAP_CHAIN_DESC1 &desc, const DXGI_PRESENT_PARAMETERS *parameters)
 {
     RECT damage = {0, 0, static_cast<LONG>(desc.Width), static_cast<LONG>(desc.Height)};
-    if (parameters && parameters->DirtyRectsCount)
+    if (parameters && (parameters->DirtyRectsCount || parameters->pScrollRect))
     {
         SetRectEmpty(&damage);
         for (UINT i = 0; i < parameters->DirtyRectsCount; ++i)
             UnionRect(&damage, &damage, &parameters->pDirtyRects[i]);
+        if (parameters->pScrollRect) UnionRect(&damage, &damage, parameters->pScrollRect);
     }
     return damage;
 }
@@ -7533,6 +8004,38 @@ HRESULT NativeSwapChain::CarryForward(const DXGI_PRESENT_PARAMETERS *parameters)
     return device->operation_error;
 }
 
+HRESULT NativeSwapChain::Scroll(const DXGI_PRESENT_PARAMETERS *parameters)
+{
+    UINT count = desc.BufferCount;
+    if (!parameters || !parameters->pScrollRect || count < 2 || !back_presents) return S_OK;
+    RECT pieces[64] = {*parameters->pScrollRect};
+    UINT pieces_count = 1;
+    bool exact = true;
+    for (UINT i = 0; exact && i < parameters->DirtyRectsCount; ++i)
+        exact = NativeSubtractRect(pieces, pieces_count, parameters->pDirtyRects[i]);
+    if (!exact)
+    {
+        RECT dirty = {};
+        for (UINT i = 0; i < parameters->DirtyRectsCount; ++i)
+            UnionRect(&dirty, &dirty, &parameters->pDirtyRects[i]);
+        pieces[0] = *parameters->pScrollRect;
+        pieces_count = 1;
+        /* FIXME: too many dirty rectangles cut the scroll by their bounds, leaving the scrolled pixels between them */
+        NativeSubtractRect(pieces, pieces_count, dirty);
+    }
+    device->BeginCall();
+    for (UINT i = 0; i < pieces_count; ++i)
+    {
+        RECT source = pieces[i];
+        OffsetRect(&source, -parameters->pScrollOffset->x, -parameters->pScrollOffset->y);
+        D3D11_BOX box = {static_cast<UINT>(source.left), static_cast<UINT>(source.top), 0,
+                        static_cast<UINT>(source.right), static_cast<UINT>(source.bottom), 1};
+        device->context->CopySubresourceRegion(buffers[0], 0, pieces[i].left, pieces[i].top, 0,
+                                               buffers[count - 1], 0, &box);
+    }
+    return device->operation_error;
+}
+
 /* Copy the back buffer into a transport DWM has released. That transport
  * holds an older frame, so the damage of every present since is copied. */
 HRESULT NativeSwapChain::FillTransport(UINT flags, const DXGI_PRESENT_PARAMETERS *parameters)
@@ -7564,13 +8067,7 @@ HRESULT NativeSwapChain::FillTransport(UINT flags, const DXGI_PRESENT_PARAMETERS
     }
     RECT full = {0, 0, static_cast<LONG>(desc.Width), static_cast<LONG>(desc.Height)};
     RECT &damage = frame_damage[frame % ARRAYSIZE(frame_damage)];
-    damage = full;
-    if (parameters && parameters->DirtyRectsCount)
-    {
-        SetRectEmpty(&damage);
-        for (UINT i = 0; i < parameters->DirtyRectsCount; ++i)
-            UnionRect(&damage, &damage, &parameters->pDirtyRects[i]);
-    }
+    damage = NativePresentDamage(desc, parameters);
     UINT held = transport_frame[index];
     RECT older = {};
     if (!held || frame - held > ARRAYSIZE(frame_damage)) older = full;
@@ -7641,6 +8138,80 @@ bool NativeSwapChain::ForeignAdapter()
     return foreign;
 }
 
+HRESULT NativeSwapChain::CopyForeign(NativeTexture2D *target, NativeTexture2D *region)
+{
+    bool convert = NativeFormatFamily(target->desc.Format) != NativeFormatFamily(region->desc.Format);
+    bool stretch = target->desc.Width != region->desc.Width || target->desc.Height != region->desc.Height;
+    if (!convert && !stretch)
+    {
+        device->context->CopyResource(target, region);
+        return S_OK;
+    }
+    if (!device->dxgi_functions.pfnBlt) return DXGI_ERROR_UNSUPPORTED;
+    DXGI_DDI_ARG_BLT blt = {};
+    blt.hDevice = reinterpret_cast<DXGI_DDI_HDEVICE>(device->driver_device.pDrvPrivate);
+    blt.hDstResource = reinterpret_cast<DXGI_DDI_HRESOURCE>(target->handle.pDrvPrivate);
+    blt.DstRight = target->desc.Width;
+    blt.DstBottom = target->desc.Height;
+    blt.hSrcResource = reinterpret_cast<DXGI_DDI_HRESOURCE>(region->handle.pDrvPrivate);
+    blt.Flags.Convert = convert;
+    blt.Flags.Stretch = stretch;
+    blt.Rotate = DXGI_DDI_MODE_ROTATION_IDENTITY;
+    return device->dxgi_functions.pfnBlt(&blt);
+}
+
+HRESULT NativeSwapChain::EnsureWindowTexture(NativeTexture2D **texture, UINT width, UINT height, bool staging)
+{
+    if (*texture && (*texture)->desc.Width == width && (*texture)->desc.Height == height) return S_OK;
+    if (*texture) (*texture)->Drop();
+    *texture = NULL;
+    D3D11_TEXTURE2D_DESC texture_desc = {};
+    texture_desc.Width = width;
+    texture_desc.Height = height;
+    texture_desc.MipLevels = texture_desc.ArraySize = 1;
+    texture_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    texture_desc.SampleDesc.Count = 1;
+    texture_desc.Usage = staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
+    texture_desc.BindFlags = staging ? 0 : D3D11_BIND_RENDER_TARGET;
+    texture_desc.CPUAccessFlags = staging ? D3D11_CPU_ACCESS_READ : 0;
+    ID3D11Texture2D *created = NULL;
+    HRESULT hr = device->CreateTexture(&texture_desc, NULL, &created, !staging);
+    if (FAILED(hr)) return hr;
+    *texture = static_cast<NativeTexture2D *>(created);
+    (*texture)->Retain();
+    created->Release();
+    return S_OK;
+}
+
+HRESULT NativeSwapChain::WriteWindow(NativeTexture2D *region)
+{
+    RECT client;
+    if (!GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0) return S_OK;
+    UINT width = static_cast<UINT>(client.right), height = static_cast<UINT>(client.bottom);
+    HRESULT hr = EnsureWindowTexture(&window_target, width, height, false);
+    if (SUCCEEDED(hr)) hr = EnsureWindowTexture(&window_staging, width, height, true);
+    if (SUCCEEDED(hr)) hr = CopyForeign(window_target, region);
+    if (SUCCEEDED(hr) && FAILED(device->operation_error)) hr = device->operation_error;
+    if (FAILED(hr)) return hr;
+    device->context->CopyResource(window_staging, window_target);
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    hr = device->context->Map(window_staging, 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr)) return hr;
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = static_cast<LONG>(mapped.RowPitch / sizeof(UINT32));
+    info.bmiHeader.biHeight = -static_cast<LONG>(height);
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    HDC dc = GetDC(window);
+    if (!dc || !SetDIBitsToDevice(dc, 0, 0, width, height, 0, 0, 0, height, mapped.pData, &info, DIB_RGB_COLORS))
+        hr = E_FAIL;
+    if (dc) ReleaseDC(window, dc);
+    device->context->Unmap(window_staging, 0);
+    return hr;
+}
+
 HRESULT NativeSwapChain::PublishForeign(NativeTexture2D *texture)
 {
     typedef HRESULT (WINAPI *GetSurface)(HWND, LUID, HMONITOR, DWORD, UINT *, HANDLE *, ULONGLONG *);
@@ -7666,9 +8237,11 @@ HRESULT NativeSwapChain::PublishForeign(NativeTexture2D *texture)
     /* FIXME: DWM composes only visible windows of the presenting process; it drops frames for the others */
     if (hr == S_FALSE || hr == E_ACCESSDENIED || hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
             || hr == HRESULT_FROM_WIN32(ERROR_NOT_READY)) return S_OK;
-    if (FAILED(hr)) return hr;
+    bool window_write = hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    if (FAILED(hr) && !window_write) return hr;
     D3DKMT_HANDLE share = static_cast<D3DKMT_HANDLE>(reinterpret_cast<ULONG_PTR>(shared));
-    if (!foreign_target || share != foreign_share)
+    if (window_write) hr = S_OK;
+    else if (!foreign_target || share != foreign_share)
     {
         if (foreign_target) foreign_target->Drop();
         foreign_target = NULL;
@@ -7714,30 +8287,14 @@ HRESULT NativeSwapChain::PublishForeign(NativeTexture2D *texture)
             region = crop_texture;
         }
     }
+    /* The render adapter cannot make the compositor's window surface: draw the frame into the window instead */
+    if (window_write) return SUCCEEDED(hr) ? WriteWindow(region) : hr;
     RECT rect = {};
     if (SUCCEEDED(hr))
     {
         rect.right = foreign_target->desc.Width;
         rect.bottom = foreign_target->desc.Height;
-        bool convert = NativeFormatFamily(foreign_target->desc.Format) != NativeFormatFamily(region->desc.Format);
-        bool stretch = foreign_target->desc.Width != region->desc.Width || foreign_target->desc.Height != region->desc.Height;
-        if (!convert && !stretch)
-            device->context->CopyResource(foreign_target, region);
-        else if (device->dxgi_functions.pfnBlt)
-        {
-            DXGI_DDI_ARG_BLT blt = {};
-            blt.hDevice = reinterpret_cast<DXGI_DDI_HDEVICE>(device->driver_device.pDrvPrivate);
-            blt.hDstResource = reinterpret_cast<DXGI_DDI_HRESOURCE>(foreign_target->handle.pDrvPrivate);
-            blt.DstRight = foreign_target->desc.Width;
-            blt.DstBottom = foreign_target->desc.Height;
-            blt.hSrcResource = reinterpret_cast<DXGI_DDI_HRESOURCE>(region->handle.pDrvPrivate);
-            blt.Flags.Convert = convert;
-            blt.Flags.Stretch = stretch;
-            blt.Rotate = DXGI_DDI_MODE_ROTATION_IDENTITY;
-            hr = device->dxgi_functions.pfnBlt(&blt);
-        }
-        else
-            hr = DXGI_ERROR_UNSUPPORTED;
+        hr = CopyForeign(foreign_target, region);
         if (SUCCEEDED(hr) && FAILED(device->operation_error)) hr = device->operation_error;
         if (SUCCEEDED(hr)) device->context->Flush();
     }
@@ -7842,6 +8399,22 @@ struct NativePresentContext
     HRESULT result;
 };
 
+static HRESULT NativeDriverPresent(NativeDevice *device, const DXGI_DDI_ARG_PRESENT *args)
+{
+    if (device->dxgi_functions.pfnPresent) return device->dxgi_functions.pfnPresent(const_cast<DXGI_DDI_ARG_PRESENT *>(args));
+    DXGI_DDI_ARG_PRESENTSURFACE surface = {args->hSurfaceToPresent, args->SrcSubResourceIndex};
+    DXGI_DDI_ARG_PRESENT1 present = {};
+    present.hDevice = args->hDevice;
+    present.phSurfacesToPresent = &surface;
+    present.SurfacesToPresent = 1;
+    present.hDstResource = args->hDstResource;
+    present.DstSubResourceIndex = args->DstSubResourceIndex;
+    present.pDXGIContext = args->pDXGIContext;
+    present.Flags = args->Flags;
+    present.FlipInterval = args->FlipInterval;
+    return device->wddm20_dxgi.pfnPresent1(&present);
+}
+
 static HRESULT APIENTRY NativePresent(HANDLE runtime_device, DXGIDDICB_PRESENT *callback)
 {
     if (!callback || !callback->pDXGIContext) return E_INVALIDARG;
@@ -7850,6 +8423,32 @@ static HRESULT APIENTRY NativePresent(HANDLE runtime_device, DXGIDDICB_PRESENT *
     NativeDevice *device = swapchain->device;
     if (runtime_device != device->runtime_device || !callback->hSrcAllocation
             || callback->BroadcastContextCount > D3DDDI_MAX_BROADCAST_CONTEXT) return E_INVALIDARG;
+    if (swapchain->exclusive)
+    {
+        if (callback->hSrcAllocation != context->source_allocation || callback->hDstAllocation || context->submitted)
+            return context->result = E_INVALIDARG;
+        D3DKMT_PRESENT flip = {};
+        flip.hDevice = device->km_device;
+        flip.hContext = callback->hContext ? static_cast<D3DKMT_HANDLE>(reinterpret_cast<ULONG_PTR>(callback->hContext)) : 0;
+        flip.hWindow = swapchain->window;
+        flip.VidPnSourceId = swapchain->scanout_source;
+        flip.hSource = callback->hSrcAllocation;
+        flip.Flags.Flip = 1;
+        flip.Flags.RestrictVidPnSource = 1;
+        flip.Flags.FlipDoNotWait = !!(context->flags & DXGI_PRESENT_DO_NOT_WAIT);
+        flip.Flags.FlipRestart = !!(context->flags & DXGI_PRESENT_RESTART);
+        flip.FlipInterval = static_cast<D3DDDI_FLIPINTERVAL_TYPE>(context->interval);
+        flip.PresentCount = swapchain->present_count + 1;
+        flip.Flags.PresentCountValid = 1;
+        flip.BroadcastContextCount = callback->BroadcastContextCount;
+        for (UINT i = 0; i < callback->BroadcastContextCount; ++i)
+            flip.BroadcastContext[i] = static_cast<D3DKMT_HANDLE>(reinterpret_cast<ULONG_PTR>(callback->BroadcastContext[i]));
+        NTSTATUS status = D3DKMTPresent(&flip);
+        context->submitted = status == STATUS_SUCCESS;
+        context->result = status == STATUS_GRAPHICS_PRESENT_OCCLUDED ? DXGI_STATUS_OCCLUDED
+                : status == STATUS_DEVICE_BUSY ? DXGI_ERROR_WAS_STILL_DRAWING : StatusToHresult(status);
+        return context->result == DXGI_STATUS_OCCLUDED ? S_OK : context->result;
+    }
     if (!swapchain->primary)
     {
         /* This runtime publishes a shared client texture to DWM after the UMD
@@ -7951,7 +8550,8 @@ static HRESULT APIENTRY NativePresent(HANDLE runtime_device, DXGIDDICB_PRESENT *
     context->result = swapchain->primary && status == STATUS_GRAPHICS_PRESENT_OCCLUDED
             ? DXGI_STATUS_OCCLUDED : status == STATUS_DEVICE_BUSY
             ? DXGI_ERROR_WAS_STILL_DRAWING : StatusToHresult(status);
-    return context->result;
+    /* Occlusion is the runtime's result; the driver's present itself succeeded. */
+    return context->result == DXGI_STATUS_OCCLUDED ? S_OK : context->result;
 }
 
 static DXGI_FORMAT NativePublishFormat(DXGI_FORMAT format)
@@ -8006,6 +8606,7 @@ HRESULT NativeSwapChain::AllocateBuffers(const DXGI_SWAP_CHAIN_DESC1 &requested)
     if (requested.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS) texture_desc.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
     if (requested.Flags & DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE) texture_desc.MiscFlags |= D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
     DXGI_DDI_PRIMARY_DESC primary_desc = {};
+    primary_desc.VidPnSourceId = primary_source;
     primary_desc.ModeDesc.Width = requested.Width;
     primary_desc.ModeDesc.Height = requested.Height;
     primary_desc.ModeDesc.Format = requested.Format;
@@ -8393,10 +8994,152 @@ HRESULT NativeSwapChain::ApplyFullscreen(BOOL fullscreen, IDXGIOutput *output)
             MoveWindow(window, area.left, area.top, area.right - area.left, area.bottom - area.top, TRUE);
             ShowWindow(window, SW_SHOW);
         }
+        EnterExclusive(output);
     }
-    else if (!fullscreen_desc.Windowed) RestoreWindow(&windowed_rect);
+    else
+    {
+        LeaveExclusive();
+        if (!fullscreen_desc.Windowed) RestoreWindow(&windowed_rect);
+    }
     fullscreen_desc.Windowed = !fullscreen;
     return S_OK;
+}
+
+HRESULT NativeSwapChain::EnterExclusive(IDXGIOutput *output)
+{
+    NativeLock guard(device);
+    if (exclusive) return S_OK;
+    if (primary || composition || !window || !device->dxgi_functions.pfnBlt || !device->get_single_allocation) return S_FALSE;
+    DXGI_OUTPUT_DESC output_desc;
+    DXGI_ADAPTER_DESC adapter_desc;
+    if (FAILED(output->GetDesc(&output_desc)) || FAILED(device->adapter->GetDesc(&adapter_desc))) return S_FALSE;
+    /* TODO: scan out rotated outputs; they stay composed */
+    if (output_desc.Rotation != DXGI_MODE_ROTATION_IDENTITY && output_desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED)
+        return S_FALSE;
+    D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME open = {};
+    lstrcpynW(open.DeviceName, output_desc.DeviceName, ARRAYSIZE(open.DeviceName));
+    if (D3DKMTOpenAdapterFromGdiDisplayName(&open) < 0) return S_FALSE;
+    D3DKMT_CLOSEADAPTER close = {};
+    close.hAdapter = open.hAdapter;
+    D3DKMTCloseAdapter(&close);
+    if (open.AdapterLuid.LowPart != adapter_desc.AdapterLuid.LowPart
+            || open.AdapterLuid.HighPart != adapter_desc.AdapterLuid.HighPart) return S_FALSE;
+    const RECT &area = output_desc.DesktopCoordinates;
+    D3D11_TEXTURE2D_DESC texture_desc = {};
+    texture_desc.Width = area.right - area.left;
+    texture_desc.Height = area.bottom - area.top;
+    texture_desc.MipLevels = texture_desc.ArraySize = 1;
+    /* FIXME: 10-bit and FP16 swap chains are scanned out through 8-bit surfaces */
+    texture_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    texture_desc.SampleDesc.Count = 1;
+    texture_desc.Usage = D3D11_USAGE_DEFAULT;
+    texture_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    DXGI_DDI_PRIMARY_DESC primary_desc = {};
+    DEVMODEW mode = {};
+    mode.dmSize = sizeof(mode);
+    primary_desc.VidPnSourceId = open.VidPnSourceId;
+    primary_desc.ModeDesc.Width = texture_desc.Width;
+    primary_desc.ModeDesc.Height = texture_desc.Height;
+    primary_desc.ModeDesc.Format = texture_desc.Format;
+    if (EnumDisplaySettingsW(output_desc.DeviceName, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1)
+    {
+        primary_desc.ModeDesc.RefreshRate.Numerator = mode.dmDisplayFrequency;
+        primary_desc.ModeDesc.RefreshRate.Denominator = 1;
+    }
+    primary_desc.ModeDesc.ScanlineOrdering = DXGI_DDI_MODE_SCANLINE_ORDER_PROGRESSIVE;
+    primary_desc.ModeDesc.Rotation = DXGI_DDI_MODE_ROTATION_IDENTITY;
+    NativeTexture2D *surfaces[ARRAYSIZE(scanout)] = {};
+    D3DKMT_HANDLE allocations[ARRAYSIZE(scanout)] = {};
+    HRESULT hr = S_OK;
+    for (UINT i = 0; i < ARRAYSIZE(scanout) && SUCCEEDED(hr); ++i)
+    {
+        ID3D11Texture2D *texture = NULL;
+        hr = device->CreateTexture(&texture_desc, NULL, &texture, true, &primary_desc);
+        if (FAILED(hr)) break;
+        surfaces[i] = static_cast<NativeTexture2D *>(texture);
+        surfaces[i]->Retain();
+        texture->Release();
+        hr = device->get_single_allocation(device->runtime_device, surfaces[i]->runtime_handle.handle, &allocations[i]);
+        if (SUCCEEDED(hr) && !allocations[i]) hr = E_FAIL;
+    }
+    if (SUCCEEDED(hr))
+    {
+        D3DKMT_VIDPNSOURCEOWNER_TYPE type = D3DKMT_VIDPNSOURCEOWNER_EXCLUSIVE;
+        D3DDDI_VIDEO_PRESENT_SOURCE_ID source = open.VidPnSourceId;
+        D3DKMT_SETVIDPNSOURCEOWNER owner = {};
+        owner.hDevice = device->km_device;
+        owner.pType = &type;
+        owner.pVidPnSourceId = &source;
+        owner.VidPnSourceCount = 1;
+        if (D3DKMTSetVidPnSourceOwner(&owner) != STATUS_SUCCESS) hr = S_FALSE;
+    }
+    if (hr != S_OK)
+    {
+        for (UINT i = 0; i < ARRAYSIZE(scanout); ++i) if (surfaces[i]) surfaces[i]->Drop();
+        return S_FALSE;
+    }
+    for (UINT i = 0; i < ARRAYSIZE(scanout); ++i)
+    {
+        scanout[i] = surfaces[i];
+        scanout_allocation[i] = allocations[i];
+    }
+    scanout_source = open.VidPnSourceId;
+    scanout_next = 0;
+    exclusive = true;
+    return S_OK;
+}
+
+void NativeSwapChain::LeaveExclusive()
+{
+    NativeLock guard(device);
+    if (!exclusive) return;
+    D3DKMT_SETVIDPNSOURCEOWNER owner = {};
+    owner.hDevice = device->km_device;
+    D3DKMTSetVidPnSourceOwner(&owner);
+    exclusive = false;
+    for (UINT i = 0; i < ARRAYSIZE(scanout); ++i)
+    {
+        if (scanout[i]) scanout[i]->Drop();
+        scanout[i] = NULL;
+        scanout_allocation[i] = 0;
+    }
+}
+
+HRESULT NativeSwapChain::FillScanout(NativeTexture2D *source, NativeTexture2D *target)
+{
+    bool convert = NativeFormatFamily(target->desc.Format) != NativeFormatFamily(source->desc.Format);
+    bool stretch = target->desc.Width != source->desc.Width || target->desc.Height != source->desc.Height;
+    if (!convert && !stretch)
+    {
+        device->context->CopyResource(target, source);
+        return device->operation_error;
+    }
+    DXGI_DDI_ARG_BLT blt = {};
+    blt.hDevice = reinterpret_cast<DXGI_DDI_HDEVICE>(device->driver_device.pDrvPrivate);
+    blt.hDstResource = reinterpret_cast<DXGI_DDI_HRESOURCE>(target->handle.pDrvPrivate);
+    blt.DstRight = target->desc.Width;
+    blt.DstBottom = target->desc.Height;
+    blt.hSrcResource = reinterpret_cast<DXGI_DDI_HRESOURCE>(source->handle.pDrvPrivate);
+    blt.Flags.Convert = convert;
+    blt.Flags.Stretch = stretch;
+    blt.Rotate = DXGI_DDI_MODE_ROTATION_IDENTITY;
+    HRESULT hr = device->dxgi_functions.pfnBlt(&blt);
+    return FAILED(hr) ? hr : device->operation_error;
+}
+
+/* A compositor output scans out on the source of the display holding its window. */
+static D3DDDI_VIDEO_PRESENT_SOURCE_ID NativeWindowSource(HWND window)
+{
+    MONITORINFOEXW monitor = {};
+    monitor.cbSize = sizeof(monitor);
+    if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY), reinterpret_cast<MONITORINFO *>(&monitor))) return 0;
+    D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME open = {};
+    lstrcpynW(open.DeviceName, monitor.szDevice, ARRAYSIZE(open.DeviceName));
+    if (D3DKMTOpenAdapterFromGdiDisplayName(&open) < 0) return 0;
+    D3DKMT_CLOSEADAPTER close = {};
+    close.hAdapter = open.hAdapter;
+    D3DKMTCloseAdapter(&close);
+    return open.VidPnSourceId;
 }
 
 HRESULT STDMETHODCALLTYPE NativeDevice::create_swapchain(IDXGIFactory *factory, HWND window,
@@ -8407,7 +9150,7 @@ HRESULT STDMETHODCALLTYPE NativeDevice::create_swapchain(IDXGIFactory *factory, 
     *out = NULL;
     if (!factory || (window && !IsWindow(window)) || !requested || !fullscreen) return DXGI_ERROR_INVALID_CALL;
     if (output || (!fullscreen->Windowed && !window)) return DXGI_ERROR_UNSUPPORTED;
-    if (!dxgi_functions.pfnPresent) return DXGI_ERROR_UNSUPPORTED;
+    if (!dxgi_functions.pfnPresent && !(wddm20 && wddm20_dxgi.pfnPresent1)) return DXGI_ERROR_UNSUPPORTED;
     if (feature_level < D3D_FEATURE_LEVEL_10_0)
     {
         UINT support = 0;
@@ -8429,6 +9172,7 @@ HRESULT STDMETHODCALLTYPE NativeDevice::create_swapchain(IDXGIFactory *factory, 
         if (window) GetWindowRect(window, &swapchain->windowed_rect);
         swapchain->composition = !window;
         swapchain->primary = window && GetPropW(window, DWM_PROP_GPU_OUTPUT) != NULL;
+        if (swapchain->primary) swapchain->primary_source = NativeWindowSource(window);
         DXGI_SWAP_CHAIN_DESC1 desc = *requested;
         RECT client = {};
         hr = !window || GetClientRect(window, &client) ? S_OK : DXGI_ERROR_INVALID_CALL;
@@ -8575,7 +9319,18 @@ HRESULT NativeSwapChain::PresentMeasured(UINT interval, UINT flags, const DXGI_P
             | DXGI_PRESENT_DO_NOT_SEQUENCE | DXGI_PRESENT_ALLOW_TEARING))) return DXGI_ERROR_INVALID_CALL;
     if (parameters && ((parameters->DirtyRectsCount && !parameters->pDirtyRects)
             || (!!parameters->pScrollRect != !!parameters->pScrollOffset))) return DXGI_ERROR_INVALID_CALL;
-    if (parameters && parameters->pScrollRect) return E_NOTIMPL;
+    if (parameters && parameters->pScrollRect)
+    {
+        RECT full = {0, 0, static_cast<LONG>(desc.Width), static_cast<LONG>(desc.Height)};
+        RECT source = *parameters->pScrollRect, inside;
+        OffsetRect(&source, -parameters->pScrollOffset->x, -parameters->pScrollOffset->y);
+        if (desc.SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || IsRectEmpty(parameters->pScrollRect)
+                || !IntersectRect(&inside, parameters->pScrollRect, &full) || !EqualRect(&inside, parameters->pScrollRect)
+                || !IntersectRect(&inside, &source, &full) || !EqualRect(&inside, &source))
+            return DXGI_ERROR_INVALID_CALL;
+        /* TODO: scroll a primary or exclusive fullscreen swap chain; refused with E_NOTIMPL */
+        if (primary || exclusive) return E_NOTIMPL;
+    }
     if (!primary && parameters && parameters->DirtyRectsCount
             && (desc.SwapEffect == DXGI_SWAP_EFFECT_DISCARD || desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD))
         return DXGI_ERROR_INVALID_CALL;
@@ -8599,8 +9354,7 @@ HRESULT NativeSwapChain::PresentMeasured(UINT interval, UINT flags, const DXGI_P
         if (!primary) return S_OK;
         D3DKMT_CHECKVIDPNEXCLUSIVEOWNERSHIP check = {};
         check.hAdapter = device->km_adapter;
-        /* Native compositor scanout currently targets the primary source. */
-        check.VidPnSourceId = 0;
+        check.VidPnSourceId = primary_source;
         NTSTATUS status = D3DKMTCheckVidPnExclusiveOwnership(&check);
         if (status == STATUS_GRAPHICS_PRESENT_OCCLUDED) return DXGI_STATUS_OCCLUDED;
         if (status == STATUS_SUCCESS) return S_OK;
@@ -8618,7 +9372,7 @@ HRESULT NativeSwapChain::PresentMeasured(UINT interval, UINT flags, const DXGI_P
                     || static_cast<UINT>(rect.right) > desc.Width || static_cast<UINT>(rect.bottom) > desc.Height)
                 return DXGI_ERROR_INVALID_CALL;
         }
-        if (!primary && !transports[0] && parameters->DirtyRectsCount && desc.SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
+        if (!primary && !exclusive && !transports[0] && parameters->DirtyRectsCount && desc.SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
         {
             const RECT &rect = parameters->pDirtyRects[0];
             /* The current compositor publication carries one complete client
@@ -8630,10 +9384,12 @@ HRESULT NativeSwapChain::PresentMeasured(UINT interval, UINT flags, const DXGI_P
     }
     bool sequence = !(flags & DXGI_PRESENT_DO_NOT_SEQUENCE);
     if (!sequence && !present_count) return S_OK;
-    if (!primary && sequence)
+    if (!primary && !exclusive && sequence)
     {
         NativeWaitPendingRelease(buffers[0]);
         HRESULT hr = CarryForward(parameters);
+        if (FAILED(hr)) return hr;
+        hr = Scroll(parameters);
         if (FAILED(hr)) return hr;
         if (transports[0])
             hr = FillTransport(flags, parameters);
@@ -8644,10 +9400,23 @@ HRESULT NativeSwapChain::PresentMeasured(UINT interval, UINT flags, const DXGI_P
             hr = DXGI_ERROR_WAS_STILL_DRAWING;
         if (FAILED(hr)) return hr;
     }
-    NativeTexture2D *source = transport ? transport : buffers[sequence ? 0 : desc.BufferCount - 1];
+    NativeTexture2D *source = transport && !exclusive ? transport : buffers[sequence ? 0 : desc.BufferCount - 1];
     NativeWaitPendingRelease(source);
     D3DKMT_HANDLE source_allocation = 0;
-    if (!primary)
+    if (exclusive)
+    {
+        device->BeginCall();
+        if (resolved)
+        {
+            device->context->ResolveSubresource(resolved, 0, source, 0, desc.Format);
+            source = resolved;
+        }
+        HRESULT hr = FillScanout(source, scanout[scanout_next]);
+        if (FAILED(hr)) return hr;
+        source = scanout[scanout_next];
+        source_allocation = scanout_allocation[scanout_next];
+    }
+    else if (!primary)
     {
         if (!device->get_single_allocation) return DXGI_ERROR_UNSUPPORTED;
         HRESULT hr = device->get_single_allocation(device->runtime_device, source->runtime_handle.handle, &source_allocation);
@@ -8659,11 +9428,12 @@ HRESULT NativeSwapChain::PresentMeasured(UINT interval, UINT flags, const DXGI_P
     args.hDevice = reinterpret_cast<DXGI_DDI_HDEVICE>(device->driver_device.pDrvPrivate);
     args.hSurfaceToPresent = reinterpret_cast<DXGI_DDI_HRESOURCE>(source->handle.pDrvPrivate);
     args.pDXGIContext = &context;
-    args.Flags.Blt = 1;
+    if (exclusive || primary) args.Flags.Flip = 1;
+    else args.Flags.Blt = 1;
     args.FlipInterval = static_cast<DXGI_DDI_FLIP_INTERVAL_TYPE>(interval);
     device->BeginCall();
     ULONGLONG trace_driver_start = NativeTraceNow();
-    HRESULT hr = device->dxgi_functions.pfnPresent(&args);
+    HRESULT hr = NativeDriverPresent(device, &args);
     trace_driver += NativeTraceNow() - trace_driver_start;
     if (FAILED(hr)) return hr;
     if (FAILED(device->operation_error)) return device->operation_error;
@@ -8671,8 +9441,9 @@ HRESULT NativeSwapChain::PresentMeasured(UINT interval, UINT flags, const DXGI_P
     /* Drivers may return S_OK after a nonfatal callback result. A suspended
      * output did not present a frame and must not advance buffer identities. */
     if (context.result != S_OK) return context.result;
-    if (primary ? !context.submitted : !context.composed) return E_FAIL;
-    if (!primary && sequence)
+    if (primary || exclusive ? !context.submitted : !context.composed) return E_FAIL;
+    if (exclusive) scanout_next = (scanout_next + 1) % ARRAYSIZE(scanout);
+    if (!primary && !exclusive && sequence)
     {
         transport_valid = transport != NULL;
         /* An unbound composition chain retains the latest frame. Commit
@@ -8700,7 +9471,7 @@ HRESULT NativeSwapChain::PresentMeasured(UINT interval, UINT flags, const DXGI_P
         back_damage[back_presents++ % ARRAYSIZE(back_damage)] = NativePresentDamage(desc, parameters);
         /* The application renders into the new back buffer once Present
          * returns, so DWM must have released that frame first. */
-        if (window && !transports[0])
+        if (window && !transports[0] && !exclusive)
         {
             HANDLE event = ReleaseEvent(buffers[0], NULL);
             if (event && WaitForSingleObject(event, 0) != WAIT_OBJECT_0)
@@ -8844,6 +9615,33 @@ HRESULT STDMETHODCALLTYPE NativeDevice::CreateInputLayout(const D3D11_INPUT_ELEM
     return S_OK;
 }
 
+static bool NativeBoundAsOutput(const NativeContext *context, ID3D11Resource *resource)
+{
+    for (UINT i = 0; i < 4; ++i)
+        if (context->stream_outputs[i] == resource) return true;
+    for (UINT i = 0; i < 8; ++i)
+        if (NativeRange(context->render_targets[i]).resource == resource) return true;
+    for (UINT i = 0, end = NativeSlotEnd(context->compute_uavs); i < end; ++i)
+        if (NativeRange(context->compute_uavs[i]).resource == resource) return true;
+    for (UINT i = 0, end = NativeSlotEnd(context->pixel_uavs); i < end; ++i)
+        if (NativeRange(context->pixel_uavs[i]).resource == resource) return true;
+    return false;
+}
+
+static void NativeUnbindBufferInputs(NativeContext *context, ID3D11Resource *resource)
+{
+    if (!resource) return;
+    for (UINT i = 0; i < 32; ++i)
+        if (context->vertex_buffers[i] == resource)
+        {
+            ID3D11Buffer *empty = NULL;
+            UINT stride = context->vertex_strides[i], offset = context->vertex_offsets[i];
+            context->IASetVertexBuffers(i, 1, &empty, &stride, &offset);
+        }
+    if (context->index_buffer == resource)
+        context->IASetIndexBuffer(NULL, context->index_format, context->index_offset);
+}
+
 void STDMETHODCALLTYPE NativeContext::IASetVertexBuffers(UINT start, UINT count, ID3D11Buffer *const *buffers,
         const UINT *strides, const UINT *offsets)
 {
@@ -8852,6 +9650,7 @@ void STDMETHODCALLTYPE NativeContext::IASetVertexBuffers(UINT start, UINT count,
             || !device->functions.pfnIaSetVertexBuffers) return;
     NativeLock guard(device);
     D3D10DDI_HRESOURCE handles[32] = {};
+    ID3D11Buffer *accepted[32] = {};
     UINT new_strides[32] = {}, new_offsets[32] = {};
     for (UINT i = 0; i < count; ++i)
     {
@@ -8861,11 +9660,13 @@ void STDMETHODCALLTYPE NativeContext::IASetVertexBuffers(UINT start, UINT count,
         NativeBuffer *buffer = GetNativeBuffer(buffers[i], device);
         if (!buffer || !(buffer->desc.BindFlags & D3D11_BIND_VERTEX_BUFFER)
                 || strides[i] > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES) return;
+        if (NativeBoundAsOutput(this, buffers[i])) continue;
         handles[i] = buffer->handle;
+        accepted[i] = buffers[i];
     }
     if (deferred && !recording_disabled)
     {
-        NativeCommandArray<ID3D11Buffer *> values(count, buffers);
+        NativeCommandArray<ID3D11Buffer *> values(count, accepted);
         NativeCommandArray<UINT> copied_strides(count, new_strides), copied_offsets(count, new_offsets);
         if (Captured(values) && Captured(copied_strides) && Captured(copied_offsets))
             Record([=](NativeContext *context) { context->IASetVertexBuffers(start, count,
@@ -8874,7 +9675,7 @@ void STDMETHODCALLTYPE NativeContext::IASetVertexBuffers(UINT start, UINT count,
     if (!deferred) device->functions.pfnIaSetVertexBuffers(device->driver_device, start, count, handles, new_strides, new_offsets);
     for (UINT i = 0; i < count; ++i)
     {
-        ReplaceObject(vertex_buffers[start + i], buffers ? buffers[i] : NULL);
+        ReplaceObject(vertex_buffers[start + i], accepted[i]);
         vertex_strides[start + i] = new_strides[i];
         vertex_offsets[start + i] = new_offsets[i];
     }
@@ -8891,7 +9692,8 @@ void STDMETHODCALLTYPE NativeContext::IASetIndexBuffer(ID3D11Buffer *buffer, DXG
         NativeBuffer *object = GetNativeBuffer(buffer, device);
         UINT alignment = format == DXGI_FORMAT_R16_UINT ? 2 : format == DXGI_FORMAT_R32_UINT ? 4 : 0;
         if (!object || !(object->desc.BindFlags & D3D11_BIND_INDEX_BUFFER) || !alignment || offset % alignment) return;
-        handle = object->handle;
+        if (NativeBoundAsOutput(this, buffer)) buffer = NULL;
+        else handle = object->handle;
     }
     if (deferred && !recording_disabled)
     {
@@ -9120,3 +9922,4 @@ void STDMETHODCALLTYPE NativeContext::RSGetScissorRects(UINT *count, D3D11_RECT 
 #include "native_commands.inl"
 #include "native_device5.inl"
 #include "native_d3d10.inl"
+#include "native_video.inl"

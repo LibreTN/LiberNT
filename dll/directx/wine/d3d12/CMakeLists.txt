@@ -9,8 +9,6 @@ list(APPEND SOURCE
     d3d12_main.c)
 
 if(REACTOS_USE_WDDM)
-    remove_definitions(-DDXGKDDI_INTERFACE_VERSION=0x1052)
-    add_definitions(-DDXGKDDI_INTERFACE_VERSION=0x11007)
     remove_definitions(-DD3D_UMD_INTERFACE_VERSION=${REACTOS_WDDM_EFFECTIVE_UMD_INTERFACE_VERSION})
     add_definitions(-DD3D_UMD_INTERFACE_VERSION=0x11000)
     list(APPEND NATIVE_SOURCE
@@ -30,6 +28,8 @@ if(REACTOS_USE_WDDM)
     list(APPEND SOURCE ${NATIVE_SOURCE})
 endif()
 
+add_subdirectory(runtime)
+
 add_library(d3d12 MODULE
     ${SOURCE}
     ${CMAKE_CURRENT_BINARY_DIR}/d3d12.def
@@ -41,7 +41,7 @@ if(REACTOS_USE_WDDM)
     target_compile_definitions(d3d12 PRIVATE REACTOS_D3D12_NATIVE_UMD __WINESRC__)
     target_link_libraries(d3d12 cpprt)
 endif()
-target_link_libraries(d3d12 dx10guid uuid wine)
+target_link_libraries(d3d12 dx10guid uuid wine d3d12_runtime)
 if(REACTOS_USE_WDDM)
     add_importlibs(d3d12 win32u)
 endif()

@@ -237,20 +237,11 @@ typedef struct _KEXCEPTION_FRAME
     ULONG64 P3Home;
     ULONG64 P4Home;
     ULONG64 P5;
-#if (NTDDI_VERSION >= NTDDI_WIN8)
     ULONG64 Spare1;
-#else
-    ULONG64 InitialStack;
-#endif
     ULONG64 TrapFrame;
-#if (NTDDI_VERSION < NTDDI_WIN8)
-    ULONG64 CallbackStack;
-#endif
     ULONG64 OutputBuffer;
     ULONG64 OutputLength;
-#if (NTDDI_VERSION >= NTDDI_WIN8)
     ULONG64 Spare2;
-#endif
     ULONG64 Fpcr;
     ULONG64 Fpsr;
     ULONG64 X19;
@@ -451,9 +442,6 @@ typedef struct _REQUEST_MAILBOX
     volatile LONG SubNodeTargetCount;    // 0x38
 } REQUEST_MAILBOX, *PREQUEST_MAILBOX;
 
-#if (NTDDI_VERSION < NTDDI_LONGHORN)
-#define GENERAL_LOOKASIDE_POOL PP_LOOKASIDE_LIST
-#endif
 
 //
 // Processor Control Block, Win11 26100 arm64 layout (ntkrnlmp.pdb 10.0.26100.8036)
@@ -516,14 +504,11 @@ typedef struct _KPRCB
     ULONG64 MultiThreadProcessorSet;                     // 0x7C8 [ReactOS]
     struct _KPRCB *MultiThreadSetMaster;                 // 0x7D0 [ReactOS]
     ULONG64 TimerRequest;                                // 0x7D8 [ReactOS]
-    ULONG64 TimerHand;                                   // 0x7E0 [ReactOS]
+    ULONG64 PrcbPad7E0;
     volatile ULONG64 TargetSet;                          // 0x7E8 [ReactOS]
-    volatile LONG DpcSetEventRequest;                    // 0x7F0 [ReactOS]
+    ULONG PrcbPad7F0;
     LONG Sleeping;                                       // 0x7F4 [ReactOS]
-    UCHAR PrcbPad4b;                                     // 0x7F8
-    volatile UCHAR DpcThreadRequested;                   // 0x7F9 [ReactOS]
-    volatile UCHAR DpcThreadActive;                      // 0x7FA [ReactOS]
-    UCHAR PrcbPad4a[5];                                  // 0x7FB
+    ULONG64 PrcbPad7F8;
     KSPIN_LOCK_QUEUE LockQueue[17];                      // 0x800 Win11 LockQueueMaximumLock == 17
     UCHAR ProcessorVendorString[2];                      // 0x910
     UCHAR PrcbPad5[2];                                   // 0x912
@@ -608,8 +593,8 @@ typedef struct _KPRCB
             ULONG DpcNormalPriorityAntiStarvation:1;
             ULONG DpcNormalSwapToDpcDelegate:1;
             ULONG DpcNormalSpare:8;
-            ULONG DpcThreadActiveBit:1;                  // Win11 name: DpcThreadActive
-            ULONG DpcThreadRequestedBit:1;               // Win11 name: DpcThreadRequested
+            ULONG DpcThreadActive:1;
+            ULONG DpcThreadRequested:1;
             ULONG DpcThreadSpare:14;
         };
     };
@@ -623,11 +608,8 @@ typedef struct _KPRCB
     ULONG CumulativeDpcSoftTimeLimitTicks;               // 0xBBC
     PVOID SingleDpcSoftTimeoutEventInfo;                 // 0xBC0
     ULONG64 PrcbPadBC8[7];                               // 0xBC8
-    union
-    {
-        KEVENT DpcGate;                                  // 0xC00 Win11 type: KGATE
-        KEVENT DpcEvent;                                 // [ReactOS] legacy alias
-    };
+    /* FIXME: the Windows type is KGATE; the DPC thread waits on it as a synchronization event */
+    KEVENT DpcGate;
     ULONG64 MPAffinity;                                  // 0xC18
     KDPC CallDpc;                                        // 0xC20
     LONG ClockKeepAlive;                                 // 0xC60
@@ -801,16 +783,9 @@ typedef struct _KPRCB
         KSPIN_LOCK_QUEUE TimerTableLockQueue[LOCK_QUEUE_TIMER_TABLE_LOCKS]; // [ReactOS] legacy timer locks
     };
     UCHAR PrcbPad5D98[104];                              // 0x5D98
-#if (NTDDI_VERSION >= NTDDI_LONGHORN)
     GENERAL_LOOKASIDE_POOL PPNxPagedLookasideList[NUMBER_POOL_LOOKASIDE_LISTS]; // 0x5E00
     GENERAL_LOOKASIDE_POOL PPNPagedLookasideList[NUMBER_POOL_LOOKASIDE_LISTS];  // 0x6A00
     GENERAL_LOOKASIDE_POOL PPPagedLookasideList[NUMBER_POOL_LOOKASIDE_LISTS];   // 0x7600
-#else
-    // Layout-only stand-ins for TUs built with NTDDI < Vista (96-byte stride)
-    UCHAR PPNxPagedLookasideList[3072];                  // 0x5E00
-    UCHAR PPNPagedLookasideList[3072];                   // 0x6A00
-    UCHAR PPPagedLookasideList[3072];                    // 0x7600
-#endif
     SINGLE_LIST_ENTRY AbSelfIoBoostsList;                // 0x8200
     SINGLE_LIST_ENTRY AbPropagateBoostsList;             // 0x8208
     KDPC AbDpc;                                          // 0x8210
@@ -1100,14 +1075,14 @@ KeGetCurrentPrcb(VOID)
 #define KeGetCurrentIrql() \
     __extension__ ({ \
         ULONG _ci_irql; \
-        __asm__ __volatile__("ldrb %w0, [x18, #" ARM64_KPCR_STRINGIFY(ARM64_KPCR_CURRENT_IRQL) "]" \
+        __asm__ __volatile__("ldrb %w0, [x18, #" ARM64_KPCR_STRINGIFY(ARM64_KPCR_CURRENT_IRQL) "]\n\tnop" \
                              : "=r"(_ci_irql) :: "memory"); \
         (KIRQL)_ci_irql; \
     })
 #endif
 #endif
 #if defined(_MSC_VER) && !defined(__clang__)
-#include <reactos/arm64/sysreg.h>
+#include <libernt/arm64/sysreg.h>
 #define _KeGetCurrentThread() ((PKTHREAD)__readx18qword(ARM64_KPCR_PRCB_CURRENT_THREAD))
 #define _KeGetPreviousMode() (_KeGetCurrentThread()->PreviousMode)
 FORCEINLINE
@@ -1128,7 +1103,7 @@ _KeIsExecutingDpc(VOID)
 #define _KeGetCurrentThread() \
     __extension__ ({ \
         PKTHREAD _ct_thread; \
-        __asm__ __volatile__("ldr %0, [x18, #" ARM64_KPCR_STRINGIFY(ARM64_KPCR_PRCB_CURRENT_THREAD) "]" \
+        __asm__ __volatile__("ldr %0, [x18, #" ARM64_KPCR_STRINGIFY(ARM64_KPCR_PRCB_CURRENT_THREAD) "]\n\tnop" \
                              : "=r"(_ct_thread) :: "memory"); \
         _ct_thread; \
     })

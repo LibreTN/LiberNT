@@ -3013,7 +3013,7 @@ Return Value:
     // Set up the CDB
     cdb.MODE_SENSE.OperationCode = SCSIOP_MODE_SENSE;
     cdb.MODE_SENSE.PageCode = PageCode;
-    cdb.MODE_SENSE.Pc = PageControl;
+    cdb.MODE_SENSE.Pc = (PageControl > 3) ? (PageControl >> 6) : PageControl;
     cdb.MODE_SENSE.AllocationLength = (UCHAR)transferSize;
 
     status = ScratchBuffer_ExecuteCdb(DeviceExtension, NULL, transferSize, TRUE, &cdb, 6);
@@ -3625,10 +3625,8 @@ Return Value:
         // This command is at low importance, failure of this command has very small impact.
         ULONG secondsRemaining = 0;
 
-#if (WINVER >= 0x0601)
         // this API is introduced in Windows7
         PoQueryWatchdogTime(DeviceExtension->LowerPdo, &secondsRemaining);
-#endif
 
         if (secondsRemaining == 0)
         {
@@ -3875,4 +3873,3 @@ Return Value:
 
     return status;
 }
-

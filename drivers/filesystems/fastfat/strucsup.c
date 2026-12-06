@@ -948,6 +948,15 @@ Return Value:
     (VOID)KeRemoveQueueDpc( &Vcb->CleanVolumeDpc );
 
     //
+    //  A Dpc that was already taken off its queue still reads the Vcb, and
+    //  sets the timer again when it finds dirty data.
+    //
+
+    KeFlushQueuedDpcs();
+
+    (VOID)KeCancelTimer( &Vcb->CleanVolumeTimer );
+
+    //
     //  Free the performance counters memory
     //
 
@@ -1988,6 +1997,8 @@ Return Value:
     PAGED_CODE();
 
     DebugTrace(+1, Dbg, "FatDeleteFcb, Fcb = %p\n", Fcb);
+
+    NT_ASSERT( Fcb->OpenInProgressCount == 0 );
 
     //
     //  We can only delete this record if the open count is zero.

@@ -10,7 +10,6 @@
 
 #define NTFS_TXF_STAGING_ROOT L"\\$Extend\\$TxfStaging"
 #define NTFS_TXF_COPY_CHUNK (64 * 1024)
-#define NTFS_TXF_RECORD_MASK 0x0000FFFFFFFFFFFFULL
 #define NTFS_TXF_WRITE_ACCESS (FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | \
                                FILE_WRITE_EA | WRITE_DAC | WRITE_OWNER | MAXIMUM_ALLOWED)
 #define NTFS_TXF_MODIFY_ACCESS (NTFS_TXF_WRITE_ACCESS | DELETE)
@@ -299,6 +298,8 @@ NtfsTxfResolveLocked(_In_ PNTFS_TXF_TRANSACTION Txf,
     PLIST_ENTRY Entry;
 
     *Match = NULL;
+
+    ASSERT(Txf != NULL);
     for (Entry = Txf->Changes.Blink; Entry != &Txf->Changes; Entry = Entry->Blink)
     {
         PNTFS_TXF_CHANGE Change = CONTAINING_RECORD(Entry, NTFS_TXF_CHANGE, Link);
@@ -379,6 +380,8 @@ NtfsTxfIsReservedLocked(_In_ PVolumeContextBlock VolCB,
                         _In_opt_ PNTFS_TXF_TRANSACTION Exclude,
                         _In_ PCUNICODE_STRING Name)
 {
+
+    ASSERT(KeGetCurrentIrql() == APC_LEVEL);
     PLIST_ENTRY TxEntry, Entry;
 
     for (TxEntry = VolCB->TxfTransactions.Flink; TxEntry != &VolCB->TxfTransactions; TxEntry = TxEntry->Flink)
@@ -418,9 +421,11 @@ NtfsTxfIsLockedLocked(_In_ PVolumeContextBlock VolCB,
                       _In_ ULONGLONG FileReference,
                       _In_ BOOLEAN Readers)
 {
+
+    ASSERT(KeGetCurrentIrql() == APC_LEVEL);
     PLIST_ENTRY TxEntry, Entry;
 
-    FileReference &= NTFS_TXF_RECORD_MASK;
+    ASSERT((FileReference >> 48) != 0);
     for (TxEntry = VolCB->TxfTransactions.Flink; TxEntry != &VolCB->TxfTransactions; TxEntry = TxEntry->Flink)
     {
         PNTFS_TXF_TRANSACTION Txf = CONTAINING_RECORD(TxEntry, NTFS_TXF_TRANSACTION, Link);
@@ -431,7 +436,7 @@ NtfsTxfIsLockedLocked(_In_ PVolumeContextBlock VolCB,
         {
             PNTFS_TXF_CHANGE Change = CONTAINING_RECORD(Entry, NTFS_TXF_CHANGE, Link);
 
-            if (Change->FileReference && (Change->FileReference & NTFS_TXF_RECORD_MASK) == FileReference)
+            if (Change->FileReference && Change->FileReference == FileReference)
                 return TRUE;
         }
         if (!Readers)
@@ -440,7 +445,7 @@ NtfsTxfIsLockedLocked(_In_ PVolumeContextBlock VolCB,
         {
             PNTFS_TXF_READER Reader = CONTAINING_RECORD(Entry, NTFS_TXF_READER, Link);
 
-            if ((Reader->FileReference & NTFS_TXF_RECORD_MASK) == FileReference)
+            if (Reader->FileReference == FileReference)
                 return TRUE;
         }
     }
@@ -454,12 +459,15 @@ NtfsTxfHasLockLocked(_In_ PNTFS_TXF_TRANSACTION Txf,
 {
     PLIST_ENTRY Entry;
 
+
+    ASSERT(Txf != NULL);
+    ASSERT((FileReference >> 48) != 0);
     for (Entry = Txf->Changes.Flink; Entry != &Txf->Changes; Entry = Entry->Flink)
     {
         PNTFS_TXF_CHANGE Change = CONTAINING_RECORD(Entry, NTFS_TXF_CHANGE, Link);
 
         if (Change->FileReference &&
-            (Change->FileReference & NTFS_TXF_RECORD_MASK) == (FileReference & NTFS_TXF_RECORD_MASK))
+            Change->FileReference == FileReference)
         {
             return TRUE;
         }
@@ -475,6 +483,8 @@ NtfsTxfFindPhysicalLocked(_In_ PNTFS_TXF_TRANSACTION Txf,
 {
     PLIST_ENTRY Entry;
 
+
+    ASSERT(KeGetCurrentIrql() == APC_LEVEL);
     for (Entry = Txf->Changes.Flink; Entry != &Txf->Changes; Entry = Entry->Flink)
     {
         PNTFS_TXF_CHANGE Change = CONTAINING_RECORD(Entry, NTFS_TXF_CHANGE, Link);
@@ -500,6 +510,8 @@ NtfsTxfRecord(_In_ PNTFS_TXF_TRANSACTION Txf,
     PNTFS_TXF_CHANGE Change;
     NTSTATUS Status;
 
+    ASSERT(FileReference == 0 || (FileReference >> 48) != 0);
+    ASSERT(Identity == 0 || (Identity >> 48) != 0);
     if (Result)
         *Result = NULL;
     Change = ExAllocatePoolZero(PagedPool, sizeof(*Change), TAG_NTFS_TXF);
@@ -1249,7 +1261,7 @@ NtfsTxfEnsureStaging(_In_ PVolumeContextBlock VolCB)
     NTFS_TXF_STAGING_WORK Work;
     NTSTATUS Status = STATUS_SUCCESS;
 
-    if (VolCB->TxfStagingReady)
+    if (ReadBooleanAcquire(&VolCB->TxfStagingReady))
         return STATUS_SUCCESS;
 
     KeEnterCriticalRegion();
@@ -1264,7 +1276,10 @@ NtfsTxfEnsureStaging(_In_ PVolumeContextBlock VolCB)
         KeWaitForSingleObject(&Work.Done, Executive, KernelMode, FALSE, NULL);
         Status = Work.Status;
         if (NT_SUCCESS(Status))
-            VolCB->TxfStagingReady = TRUE;
+        {
+            /* Published after the staging work, so the unlocked fast path above cannot see it early */
+            WriteBooleanRelease(&VolCB->TxfStagingReady, TRUE);
+        }
     }
     ExfReleasePushLockExclusive(&VolCB->TxfStagingLock);
     KeLeaveCriticalRegion();
@@ -1336,7 +1351,7 @@ BOOLEAN
 NtfsTxfSameFile(_In_ ULONGLONG Actual,
                 _In_ ULONGLONG Identity)
 {
-    return Identity != 0 && (Actual & NTFS_TXF_RECORD_MASK) == (Identity & NTFS_TXF_RECORD_MASK);
+    return Identity != 0 && Actual == Identity;
 }
 
 static
@@ -2126,20 +2141,54 @@ NtfsTxfStreamHasWriters(_In_ PVolumeContextBlock VolCB,
     PLIST_ENTRY Entry;
     BOOLEAN Writers = FALSE;
 
-    ExAcquireFastMutex(&VolCB->StreamListMutex);
+    NtfsLockStreamBucket(VolCB, FileReference);
     for (Entry = Bucket->Flink; Entry != Bucket; Entry = Entry->Flink)
     {
         PStreamContextBlock StreamCB = CONTAINING_RECORD(Entry, StreamContextBlock, HashEntry);
 
-        if ((StreamCB->FileReference & NTFS_TXF_RECORD_MASK) == (FileReference & NTFS_TXF_RECORD_MASK) &&
+        if (StreamCB->FileReference == FileReference &&
             StreamCB->ShareAccess.Writers != 0)
         {
             Writers = TRUE;
             break;
         }
     }
-    ExReleaseFastMutex(&VolCB->StreamListMutex);
+    NtfsUnlockStreamBucket(VolCB, FileReference);
     return Writers;
+}
+
+/* A file mapped as an image, or as data by a user, cannot be deleted; a transaction learns it when it asks, not at commit */
+static
+BOOLEAN
+NtfsTxfSectionKeepsFile(_In_ PVolumeContextBlock VolCB,
+                        _In_ ULONGLONG FileReference)
+{
+    PLIST_ENTRY Bucket = NtfsStreamHashBucket(VolCB, FileReference);
+    PStreamContextBlock DataStream = NULL;
+    PLIST_ENTRY Entry;
+    BOOLEAN Kept;
+
+    NtfsLockStreamBucket(VolCB, FileReference);
+    for (Entry = Bucket->Flink; Entry != Bucket; Entry = Entry->Flink)
+    {
+        PStreamContextBlock StreamCB = CONTAINING_RECORD(Entry, StreamContextBlock, HashEntry);
+
+        if (StreamCB->FileReference == FileReference &&
+            StreamCB->RequestedType == TypeData && !StreamCB->RequestedStream.Length)
+        {
+            DataStream = StreamCB;
+            DataStream->ReferenceCount++;
+            break;
+        }
+    }
+    NtfsUnlockStreamBucket(VolCB, FileReference);
+    if (!DataStream)
+        return FALSE;
+
+    Kept = !MmFlushImageSection(&DataStream->SectionObjectPointers, MmFlushForDelete) ||
+           !MmCanFileBeTruncated(&DataStream->SectionObjectPointers, NULL);
+    NtfsDereferenceStreamContext(VolCB, DataStream);
+    return Kept;
 }
 
 /* CREATE *********************************************************************/
@@ -2822,6 +2871,8 @@ NtfsTxfHasChildrenLocked(_In_ PNTFS_TXF_TRANSACTION Txf,
 {
     PLIST_ENTRY Entry;
 
+
+    ASSERT(KeGetCurrentIrql() == APC_LEVEL);
     for (Entry = Txf->Changes.Flink; Entry != &Txf->Changes; Entry = Entry->Flink)
     {
         PNTFS_TXF_CHANGE Change = CONTAINING_RECORD(Entry, NTFS_TXF_CHANGE, Link);
@@ -2934,6 +2985,7 @@ NtfsTxfSetDisposition(_In_ PVolumeContextBlock VolCB,
     NtfsFileBasicInformation Basic;
     PNTFS_TXF_CHANGE Change;
     UNICODE_STRING Name, Stream;
+    ULONGLONG Committed;
     NTSTATUS Status;
     BOOLEAN Ending;
 
@@ -2981,6 +3033,9 @@ NtfsTxfSetDisposition(_In_ PVolumeContextBlock VolCB,
     if (!NT_SUCCESS(Status))
         return Status;
     if ((Basic.FileAttributes & FILE_ATTRIBUTE_READONLY) && !(Flags & FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE))
+        return STATUS_CANNOT_DELETE;
+    Committed = NtfsTxfCommittedReference(FileCB);
+    if (Committed && NtfsTxfSectionKeepsFile(VolCB, Committed))
         return STATUS_CANNOT_DELETE;
     return NtfsTxfRecordDelete(VolCB, FileCB);
 }
@@ -3067,6 +3122,8 @@ NtfsTxfRename(_In_ PVolumeContextBlock VolCB,
             ExReleaseFastMutex(&VolCB->TxfMutex);
             if (Locked)
                 Status = STATUS_SHARING_VIOLATION;
+            else if (TargetIdentity && NtfsTxfSectionKeepsFile(VolCB, TargetIdentity))
+                Status = STATUS_ACCESS_DENIED;
             else
                 Status = NtfsTxfRecord(Txf, NtfsTxfDeleted, &NewName, NULL, NULL,
                                        Staged ? 0 : Target.FileReference, TargetIdentity, FALSE, NULL);

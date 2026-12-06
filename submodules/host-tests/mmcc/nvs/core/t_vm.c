@@ -92,6 +92,7 @@ ProcessDestroy(TEST_WORLD *World, PMI_ADDRESS_SPACE Space)
 void
 WorldExpectClean(TEST_WORLD *World, ULONG Frames)
 {
+    MiFlushStaleViews(&World->System.SystemSpace);
     MiPfnDrainCaches(&World->System.Pfn);
     CHECK(WorldCheck(World) == 0);
     CHECK(MI_ATOMIC_READ64(&World->System.CommittedPages) == 0);
@@ -131,7 +132,7 @@ VmExecutableWriteTracking(void)
     MI_ADDRESS_SPACE Space;
     ULONG64 Code = 0;
     ULONG64 EcCode = 0;
-    ULONG64 Sparse = 0x100000000ULL;
+    ULONG64 Sparse = 0x20000000ULL;
     ULONG64 Adjacent = Sparse + 0x40000000ULL;
     ULONG Old;
 
@@ -270,15 +271,13 @@ VmCommitDecommitBatch(void)
                             MI_MEM_RESERVE, MI_PROT_NOACCESS)));
     for (Iteration = 0; Iteration < (MI_EMPTY_TABLE_CACHE_SIZE + 2) * 32; Iteration++)
     {
-        LONG64 Invalidations, Generation;
+        LONG64 Invalidations, Generation, Tables;
         MACHINE_FAULT_ROUTINE Fault = World.Machine.Fault;
-        ULONG PreviousTable = 0, TableFrame, Cached = 0;
+        ULONG PreviousTable = 0, TableFrame;
         BOOLEAN Reuse;
 
         Region = Base + (ULONG64)Iteration * KB64;
         Reuse = MiPtLookup(&Space, Region, &PreviousTable) != NULL;
-        for (Cpu = 0; Cpu < MI_EMPTY_TABLE_CACHE_SIZE; Cpu++)
-            Cached += Space.EmptyTable[Cpu].Present != FALSE;
         CHECK(NT_SUCCESS(Alloc(&Space, &Region, KB64, MI_MEM_COMMIT, MI_PROT_READWRITE)));
         CHECK(MiPtLookup(&Space, Region, &TableFrame) != NULL);
         if (Reuse)
@@ -289,9 +288,9 @@ VmCommitDecommitBatch(void)
         CHECK(Space.CommittedPages == 16 && Space.PrivatePages == 1);
         Invalidations = World.Machine.TlbInvalidations;
         Generation = Space.PageFileGeneration;
+        Tables = Space.PageTablePages;
         CHECK(NT_SUCCESS(Free(&Space, Region, KB64, MI_MEM_DECOMMIT)));
-        CHECK(World.Machine.TlbInvalidations == Invalidations +
-              ((Cached == MI_EMPTY_TABLE_CACHE_SIZE && !Reuse) ? 2 : 1));
+        CHECK(World.Machine.TlbInvalidations == Invalidations + 1);
         CHECK(Space.PageFileGeneration == Generation);
         CHECK(Space.CommittedPages == 0 && Space.PrivatePages == 0);
         CHECK(Space.PageTablePages >= World.System.Arch->PagingLevels - 1 &&
@@ -503,7 +502,8 @@ VmMemCommitAndLimits(void)
     CHECK(NT_SUCCESS(MiQueryVirtualMemory(&Space, Fixed, &Info)));
     CHECK(Info.RegionSize == 0x2000 && Info.Protect == MI_PROT_EXECUTE_READWRITE);
     CHECK(NT_SUCCESS(MachineTouch(&World.Machine, 0, Fixed, MachineExecute, TRUE)));
-    CHECK(MachineTouch(&World.Machine, 0, Base, MachineExecute, TRUE) == STATUS_ACCESS_VIOLATION);
+    CHECK(MachineTouch(&World.Machine, 0, Base, MachineExecute, TRUE) ==
+          (World.System.Arch->HasExecuteNever ? STATUS_ACCESS_VIOLATION : STATUS_SUCCESS));
     CHECK(MachineTouch(&World.Machine, 0, World.System.Arch->SystemAddressStart + 0x1000, MachineRead, TRUE) ==
           STATUS_ACCESS_VIOLATION);
 
@@ -1032,6 +1032,18 @@ VmLockRanges(void)
     WorldAttach(&World, 0, &Space);
 
     MI_RW_ACQUIRE_EXCLUSIVE(&Space.Lock);
+    for (i = 0; i < 7; i++)
+        CHECK(NT_SUCCESS(MiLockRangeAdd(&Space, 0x40000000ULL + 4 * i * PAGE_SIZE,
+                                      0x40000000ULL + (4 * i + 3) * PAGE_SIZE)));
+    MiLockRangeRemove(&Space, 0x40001000ULL, 0x40002000ULL);
+    CHECK(Space.LockRangeCount == Space.LockRangeCapacity);
+    MiHostFailAllocationSize = 2 * Space.LockRangeCapacity * sizeof(MI_LOCK_RANGE);
+    CHECK(MiLockRangeRemove(&Space, 0x40005000ULL, 0x40006000ULL) == STATUS_INSUFFICIENT_RESOURCES);
+    CHECK(MiHostFailAllocationSize == 0);
+    CHECK(Space.LockedPages == 20);
+    CHECK(MiLockRangeLocked(&Space, 0x40005000ULL, &Next));
+    CHECK(MiLockRangeLocked(&Space, 0x40006000ULL, &Next));
+    MiLockRangeReset(&Space);
     for (i = 0; i < 20; i++)
         CHECK(NT_SUCCESS(MiLockRangeAdd(&Space, 0x40000000ULL + 2 * i * PAGE_SIZE, 0x40000000ULL + (2 * i + 1) * PAGE_SIZE)));
     CHECK(Space.LockRangeCount == 20 && Space.LockedPages == 20);
@@ -1103,7 +1115,10 @@ VmLockRanges(void)
     CHECK(MI_ATOMIC_READ64(&Space.ResidentPages) == Resident - 11);
     for (i = 0; i < 16; i++)
         CHECK(UserRead64(&World, 0, Base + i * PAGE_SIZE, &Status) == i && NT_SUCCESS(Status));
-    CHECK(MiTrimRange(&Space, Base, Base + 4 * PAGE_SIZE) == 2);
+    CHECK(MiUnlockVirtualRange(&Space, Base, Base + 4 * PAGE_SIZE) == STATUS_NOT_LOCKED);
+    CHECK(MiLockRangePages(&Space, Base, Base + 4 * PAGE_SIZE) == 2);
+    CHECK(NT_SUCCESS(MiQueryWorkingSetEx(&Space, Base, &Ws)) && !Ws.Valid);
+    CHECK(NT_SUCCESS(MiQueryWorkingSetEx(&Space, Base + 2 * PAGE_SIZE, &Ws)) && Ws.Valid && Ws.Locked);
     CHECK(MiTrimRange(&Space, Base, Base + 4 * PAGE_SIZE) == 0);
     CHECK(MiTrimAddressSpace(&Space, 64, TRUE) == 9);
 
@@ -1121,6 +1136,86 @@ VmLockRanges(void)
     CHECK(Space.LockRangeCount == 0 && Space.LockedPages == 0);
     CHECK(MiPtCheck(&Space) == 0 && World.Machine.StaleTlbUses == 0);
     ProcessDestroy(&World, &Child);
+    ProcessDestroy(&World, &Space);
+    WorldExpectClean(&World, 256);
+    WorldDestroy(&World);
+}
+
+static PMI_PTE VmDirtySlot;
+
+static void
+VmDirtyDuringPteUpdate(PMI_PTE Slot)
+{
+    if (Slot == VmDirtySlot)
+    {
+        MI_PTE Pte = __atomic_load_n(Slot, __ATOMIC_SEQ_CST);
+
+        MachineBeforePteUpdate = NULL;
+        __atomic_store_n(Slot, MiArchPteSetDirty(Pte, TRUE), __ATOMIC_SEQ_CST);
+    }
+}
+
+static void
+VmTrimConcurrentDirty(void)
+{
+    TEST_WORLD World;
+    MI_ADDRESS_SPACE Space;
+    ULONG64 Base = 0;
+    PMI_PTE Slot;
+
+    WorldCreate(&World, 256, 1, 256);
+    ProcessCreate(&World, &Space);
+    WorldAttach(&World, 0, &Space);
+    CHECK(NT_SUCCESS(Alloc(&Space, &Base, PAGE_SIZE, MI_MEM_RESERVE | MI_MEM_COMMIT, MI_PROT_READWRITE)));
+    CHECK(NT_SUCCESS(UserWrite64(&World, 0, Base, 1)));
+    Slot = MiPtLookup(&Space, Base, NULL);
+    MiArchPteWrite(Slot, MiArchPteSetDirty(MiArchPteRead(Slot), FALSE));
+    VmDirtySlot = Slot;
+    MachineBeforePteUpdate = VmDirtyDuringPteUpdate;
+    CHECK(MiTrimAddressSpace(&Space, 1, FALSE) == 0);
+    CHECK(MachineBeforePteUpdate == NULL);
+    CHECK(MiArchPteIsDirty(MiArchPteRead(Slot)));
+    CHECK(MiTrimRange(&Space, 0x100000000ULL, 0x20000000000ULL) == 0);
+    WorldAttach(&World, 0, NULL);
+    ProcessDestroy(&World, &Space);
+    WorldExpectClean(&World, 256);
+    WorldDestroy(&World);
+}
+
+static void
+VmDecommitLockSplitFailure(void)
+{
+    TEST_WORLD World;
+    MI_ADDRESS_SPACE Space;
+    MI_MEMORY_INFORMATION Info;
+    ULONG64 Base = 0, Size = 28 * PAGE_SIZE, At, Length, Next;
+    ULONG i;
+
+    WorldCreate(&World, 256, 1, 256);
+    ProcessCreate(&World, &Space);
+    CHECK(NT_SUCCESS(MiAllocateVirtualMemory(&Space, &Base, &Size, MI_MEM_RESERVE | MI_MEM_COMMIT,
+                                             MI_PROT_READWRITE)));
+    MI_RW_ACQUIRE_EXCLUSIVE(&Space.Lock);
+    for (i = 0; i < 7; i++)
+        CHECK(NT_SUCCESS(MiLockRangeAdd(&Space, Base + 4 * i * PAGE_SIZE,
+                                       Base + (4 * i + 3) * PAGE_SIZE)));
+    CHECK(NT_SUCCESS(MiLockRangeRemove(&Space, Base + PAGE_SIZE, Base + 2 * PAGE_SIZE)));
+    CHECK(Space.LockRangeCount == Space.LockRangeCapacity);
+    MI_RW_RELEASE_EXCLUSIVE(&Space.Lock);
+
+    At = Base + 5 * PAGE_SIZE;
+    Length = PAGE_SIZE;
+    MiHostFailAllocationSize = 2 * Space.LockRangeCapacity * sizeof(MI_LOCK_RANGE);
+    CHECK(MiFreeVirtualMemory(&Space, &At, &Length, MI_MEM_DECOMMIT) == STATUS_INSUFFICIENT_RESOURCES);
+    CHECK(MiHostFailAllocationSize == 0);
+    CHECK(NT_SUCCESS(MiQueryVirtualMemory(&Space, At, &Info)) && Info.State == MI_MEM_COMMIT);
+    MI_RW_ACQUIRE_SHARED(&Space.Lock);
+    CHECK(Space.LockedPages == 20);
+    CHECK(MiLockRangeLocked(&Space, At, &Next));
+    CHECK(MiLockRangeLocked(&Space, At + PAGE_SIZE, &Next));
+    MI_RW_RELEASE_SHARED(&Space.Lock);
+    Size = 0;
+    CHECK(NT_SUCCESS(MiFreeVirtualMemory(&Space, &Base, &Size, MI_MEM_RELEASE)));
     ProcessDestroy(&World, &Space);
     WorldExpectClean(&World, 256);
     WorldDestroy(&World);
@@ -1402,7 +1497,8 @@ VmCommitTableOutOfMemory(void)
         TEST_WORLD World;
         MI_ADDRESS_SPACE Space;
         MI_MEMORY_INFORMATION Info;
-        ULONG64 Base = 0x40000000ULL, Size = 0x400000, Start, Length;
+        ULONG64 Span = (ULONG64)PAGE_SIZE * (PAGE_SIZE / sizeof(MI_PTE));
+        ULONG64 Base = 0x40000000ULL, Size = 2 * Span, Start, Length;
         ULONG Held[64], Count = 0, Frame, i, Committed = 0;
         LONG64 OwnerPages = 0;
         NTSTATUS Status;
@@ -1415,7 +1511,7 @@ VmCommitTableOutOfMemory(void)
         CHECK(NT_SUCCESS(MiAllocateVirtualMemory(&Space, &Base, &Size, MI_MEM_RESERVE, MI_PROT_READWRITE)));
         if (Mode != 0)
         {
-            Start = Base + 0x200000 - PAGE_SIZE;
+            Start = Base + Span - PAGE_SIZE;
             Length = PAGE_SIZE;
             CHECK(NT_SUCCESS(MiAllocateVirtualMemory(&Space, &Start, &Length, MI_MEM_COMMIT, MI_PROT_READWRITE)));
         }
@@ -1424,7 +1520,7 @@ VmCommitTableOutOfMemory(void)
         for (i = 0; i < Available; i++)
             MiPfnFreePage(&World.System.Pfn, Held[--Count]);
 
-        Start = Base + 0x200000 - PAGE_SIZE;
+        Start = Base + Span - PAGE_SIZE;
         Length = 2 * PAGE_SIZE;
         Status = MiAllocateVirtualMemory(&Space, &Start, &Length, MI_MEM_COMMIT, MI_PROT_READWRITE);
         CHECK(Status == STATUS_NO_MEMORY || NT_SUCCESS(Status));
@@ -1432,7 +1528,7 @@ VmCommitTableOutOfMemory(void)
             CHECK(Status == STATUS_NO_MEMORY);
         for (i = 0; i < 2; i++)
         {
-            CHECK(NT_SUCCESS(MiQueryVirtualMemory(&Space, Base + 0x200000 - PAGE_SIZE + i * PAGE_SIZE, &Info)));
+            CHECK(NT_SUCCESS(MiQueryVirtualMemory(&Space, Base + Span - PAGE_SIZE + i * PAGE_SIZE, &Info)));
             Committed += Info.State == MI_MEM_COMMIT;
         }
         CHECK(Space.CommittedPages == Committed);
@@ -1451,9 +1547,67 @@ VmCommitTableOutOfMemory(void)
     CHECK(SawPartial);
 }
 
+static
+void
+VmReleaseFlushesOnce(void)
+{
+    TEST_WORLD World;
+    MI_ADDRESS_SPACE Space;
+    MACHINE_FAULT_ROUTINE Fault;
+    ULONG64 Base = 0;
+    ULONG64 Available;
+    LONG64 Invalidations;
+    NTSTATUS Status;
+    ULONG Page;
+    ULONG Cpu;
+
+    WorldCreate(&World, 1024, 4, 100000);
+    World.Machine.StrictTlb = TRUE;
+    ProcessCreate(&World, &Space);
+    for (Cpu = 1; Cpu < 4; Cpu++)
+        WorldAttach(&World, Cpu, &Space);
+    CHECK(NT_SUCCESS(Alloc(&Space, &Base, 256 * PAGE_SIZE, MI_MEM_COMMIT | MI_MEM_RESERVE, MI_PROT_READWRITE)));
+    for (Page = 0; Page < 256; Page++)
+        CHECK(NT_SUCCESS(UserWrite64(&World, Page % 4, Base + Page * PAGE_SIZE, Page + 1)));
+    for (Page = 0; Page < 256; Page++)
+        CHECK(UserRead64(&World, (Page + 1) % 4, Base + Page * PAGE_SIZE, &Status) == Page + 1 && NT_SUCCESS(Status));
+    CHECK(Space.PrivatePages == 256);
+    MiPfnDrainCaches(&World.System.Pfn);
+    Available = MiPfnAvailablePages(&World.System.Pfn);
+
+    Invalidations = World.Machine.TlbInvalidations;
+    CHECK(NT_SUCCESS(Free(&Space, Base, 0, MI_MEM_RELEASE)));
+    CHECK(World.Machine.TlbInvalidations == Invalidations + 1);
+    CHECK(Space.PrivatePages == 0);
+    CHECK(Space.CommittedPages == 0);
+    MiPfnDrainCaches(&World.System.Pfn);
+    CHECK(MiPfnAvailablePages(&World.System.Pfn) >= Available + 256);
+    CHECK(MiPfnDbCheck(&World.System.Pfn) == 0);
+
+    Fault = World.Machine.Fault;
+    World.Machine.Fault = NULL;
+    for (Cpu = 0; Cpu < 4; Cpu++)
+    {
+        for (Page = Cpu; Page < 256; Page += 4)
+        {
+            UserRead64(&World, Cpu, Base + Page * PAGE_SIZE, &Status);
+            CHECK(Status == STATUS_ACCESS_VIOLATION);
+        }
+    }
+    World.Machine.Fault = Fault;
+    CHECK(MiPtCheck(&Space) == 0);
+
+    for (Cpu = 1; Cpu < 4; Cpu++)
+        WorldAttach(&World, Cpu, NULL);
+    ProcessDestroy(&World, &Space);
+    WorldExpectClean(&World, 1024);
+    WorldDestroy(&World);
+}
+
 void
 TestVm(void)
 {
+    VmReleaseFlushesOnce();
     VmCommitTableOutOfMemory();
     VmRotateConcurrentReservation();
     VmRotatePageFailure();
@@ -1471,6 +1625,8 @@ TestVm(void)
     VmWorkingSetEx();
     VmWorkingSetList();
     VmLockRanges();
+    VmTrimConcurrentDirty();
+    VmDecommitLockSplitFailure();
     VmAllocationGranularity();
     VmQueryRuns();
 }
@@ -1616,7 +1772,7 @@ FaultTableOutOfMemory(void)
     ULONG Available, Mode;
 
     for (Mode = 0; Mode < 2; Mode++)
-    for (Available = 0; Available < 4; Available++)
+    for (Available = 0; Available < MiArchDescribe()->PagingLevels; Available++)
     {
         TEST_WORLD World;
         MI_ADDRESS_SPACE Space;

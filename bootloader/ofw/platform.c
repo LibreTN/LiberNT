@@ -60,6 +60,9 @@ typedef struct _OFW_DISK
 typedef VOID (*POFW_APPLICATION_ENTRY)(PVOID Argument);
 
 const USHORT FwApplicationSubsystem = IMAGE_SUBSYSTEM_NATIVE;
+const USHORT FwApplicationMachine = IMAGE_FILE_MACHINE_NATIVE;
+/* FIXME: Open Firmware is not UEFI; the kernel is still told it booted through UEFI */
+const BOOLEAN FwUefiFirmware = TRUE;
 
 POFW_APPLICATION_PARAMETERS OfwParameters;
 OFW_MACHINE_INFO OfwMachine;
@@ -828,6 +831,19 @@ FwReadBootFile(
 }
 
 BOOLEAN
+FwRewriteBootFile(
+    _In_ PCWSTR Path,
+    _In_reads_bytes_(Size) const VOID* Data,
+    _In_ ULONG Size)
+{
+    UNREFERENCED_PARAMETER(Path);
+    UNREFERENCED_PARAMETER(Data);
+    UNREFERENCED_PARAMETER(Size);
+    /* TODO: rewrite files on Open Firmware; until then a boot sequence in the store is not consumed */
+    return FALSE;
+}
+
+BOOLEAN
 FwWriteBootFile(
     _In_ PCWSTR Path,
     _In_reads_bytes_(Size) const VOID* Data,
@@ -891,6 +907,14 @@ FwIsBootVolume(
 }
 
 BOOLEAN
+FwIsSameVolume(
+    _In_ PVOID First,
+    _In_ PVOID Second)
+{
+    return First == Second;
+}
+
+BOOLEAN
 FwGetVolumeLabel(
     _In_ PVOID Device,
     _Out_writes_z_(Chars) PWSTR Label,
@@ -900,6 +924,32 @@ FwGetVolumeLabel(
     if (Chars)
         Label[0] = UNICODE_NULL;
     return FALSE;
+}
+
+#define FW_WINDOWS_MANAGER L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi"
+#define FW_LIBERNT_MANAGER L"\\EFI\\LiberNT\\Boot\\bootmgfw.efi"
+
+PCWSTR
+FwGetSystemManagerPath(
+    _In_ BOOLEAN Windows)
+{
+    return Windows ? FW_WINDOWS_MANAGER : FW_LIBERNT_MANAGER;
+}
+
+PCWSTR
+FwGetSystemStorePath(
+    _In_ BOOLEAN Windows)
+{
+    return Windows ? L"\\EFI\\Microsoft\\Boot\\BCD" : L"\\EFI\\LiberNT\\Boot\\BCD";
+}
+
+BOOLEAN
+FwIsLiberNTManager(
+    _In_ PVOID Device,
+    _In_ PCWSTR Path)
+{
+    UNREFERENCED_PARAMETER(Device);
+    return _wcsicmp(Path, FW_LIBERNT_MANAGER) == 0;
 }
 
 PCWSTR
@@ -1339,6 +1389,7 @@ OfwDetectMachine(VOID)
 
 BOOLEAN
 FwStartImage(
+    _In_z_ PCWSTR Path,
     _In_reads_bytes_(Size) PVOID Image,
     _In_ ULONG Size,
     _In_ PCWSTR LoadOptions,
@@ -1350,6 +1401,8 @@ FwStartImage(
     POFW_APPLICATION_ENTRY Entry;
     PUCHAR Base;
     ULONG ImageSize, Copy, i;
+
+    UNREFERENCED_PARAMETER(Path);
 
     *Cancelled = FALSE;
 

@@ -157,8 +157,8 @@ HRESULT ddraw_surface_update_frontbuffer(struct ddraw_surface *surface,
             dst_texture = wined3d_swapchain_get_front_buffer(ddraw->wined3d_swapchain);
 
         if (SUCCEEDED(hr = wined3d_device_context_blt(ddraw->immediate_context, dst_texture, 0, rect,
-                ddraw_surface_get_any_texture(surface, DDRAW_SURFACE_READ), surface->sub_resource_idx, rect, 0,
-                NULL, WINED3D_TEXF_POINT)) && swap_interval)
+                ddraw_surface_get_any_texture(surface, DDRAW_SURFACE_READ), surface->sub_resource_idx, rect,
+                swap_interval ? 0 : WINED3D_BLT_SYNCHRONOUS, NULL, WINED3D_TEXF_POINT)) && swap_interval)
         {
             hr = wined3d_swapchain_present(ddraw->wined3d_swapchain, rect, rect, NULL, swap_interval, 0);
             ddraw->flags |= DDRAW_SWAPPED;
@@ -3237,6 +3237,9 @@ static HRESULT WINAPI ddraw_surface4_EnumAttachedSurfaces(IDirectDrawSurface4 *i
 
     TRACE("iface %p, context %p, callback %p.\n", iface, context, callback);
 
+    if (!callback)
+        return DDERR_INVALIDPARAMS;
+
     info.callback = callback;
     info.context  = context;
 
@@ -3251,6 +3254,9 @@ static HRESULT WINAPI ddraw_surface3_EnumAttachedSurfaces(IDirectDrawSurface3 *i
     struct callback_info info;
 
     TRACE("iface %p, context %p, callback %p.\n", iface, context, callback);
+
+    if (!callback)
+        return DDERR_INVALIDPARAMS;
 
     info.callback = callback;
     info.context  = context;
@@ -3267,6 +3273,9 @@ static HRESULT WINAPI ddraw_surface2_EnumAttachedSurfaces(IDirectDrawSurface2 *i
 
     TRACE("iface %p, context %p, callback %p.\n", iface, context, callback);
 
+    if (!callback)
+        return DDERR_INVALIDPARAMS;
+
     info.callback = callback;
     info.context  = context;
 
@@ -3281,6 +3290,9 @@ static HRESULT WINAPI ddraw_surface1_EnumAttachedSurfaces(IDirectDrawSurface *if
     struct callback_info info;
 
     TRACE("iface %p, context %p, callback %p.\n", iface, context, callback);
+
+    if (!callback)
+        return DDERR_INVALIDPARAMS;
 
     info.callback = callback;
     info.context  = context;

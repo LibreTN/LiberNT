@@ -10,6 +10,7 @@
 #pragma once
 
 #include "ntfileshim.h"
+#include <stdlib.h>
 
 typedef ULONG_PTR PFN_NUMBER, *PPFN_NUMBER;
 typedef struct _MDL
@@ -49,6 +50,29 @@ static inline void MmInitializeMdl(PMDL Mdl, PVOID Base, ULONG Length)
     Mdl->ByteCount = Length;
 }
 
+#ifndef NonPagedPoolNx
+#define NonPagedPoolNx 512
+#endif
+
+extern BOOLEAN MiHostFailPagingMdlAllocation;
+
+static inline SIZE_T MmSizeOfMdl(PVOID Base, SIZE_T Length)
+{
+    ULONG Offset = (ULONG)((ULONG_PTR)Base & (PAGE_SIZE - 1));
+
+    return sizeof(MDL) + sizeof(PFN_NUMBER) * ((Offset + Length + PAGE_SIZE - 1) / PAGE_SIZE);
+}
+
+static inline PVOID MiHostPagingAllocate(SIZE_T Size)
+{
+    return MiHostFailPagingMdlAllocation ? NULL : calloc(1, Size);
+}
+
+#undef ExAllocatePoolWithTag
+#undef ExFreePoolWithTag
+#define ExAllocatePoolWithTag(Type, Bytes, Tag) MiHostPagingAllocate(Bytes)
+#define ExFreePoolWithTag(Pointer, Tag) free(Pointer)
+
 VOID KeInitializeEvent(KEVENT *Event, ULONG Type, BOOLEAN State);
 NTSTATUS KeWaitForSingleObject(PVOID Object, ULONG Reason, ULONG Mode, BOOLEAN Alertable, PLARGE_INTEGER Timeout);
 NTSTATUS IoSynchronousPageWrite(PFILE_OBJECT File, PMDL Mdl, PLARGE_INTEGER Offset, KEVENT *Event, PIO_STATUS_BLOCK Iosb);
@@ -60,7 +84,6 @@ NTSTATUS MiSubmitPagingMdl(PFILE_OBJECT File, PMDL Mdl, ULONG64 Offset, BOOLEAN 
 #define IRP_NOCACHE 1
 #define IRP_INPUT_OPERATION 0x40
 #define IRP_MJ_READ 3
-#define DelayedWorkQueue 1
 #define STATUS_MORE_PROCESSING_REQUIRED ((NTSTATUS)0xC0000016)
 
 typedef struct _DEVICE_OBJECT { UCHAR StackSize; } DEVICE_OBJECT, *PDEVICE_OBJECT;
@@ -82,22 +105,13 @@ typedef struct _IRP
     NTSTATUS (*Completion)(PDEVICE_OBJECT, struct _IRP *, PVOID);
     PVOID Context;
 } IRP, *PIRP;
-typedef struct _WORK_QUEUE_ITEM
-{
-    VOID (*Routine)(PVOID);
-    PVOID Context;
-    struct _WORK_QUEUE_ITEM *Next;
-} WORK_QUEUE_ITEM, *PWORK_QUEUE_ITEM;
 
 PDEVICE_OBJECT IoGetRelatedDeviceObject(PFILE_OBJECT File);
 PIRP IoAllocateIrp(UCHAR StackSize, BOOLEAN ChargeQuota);
 VOID IoFreeIrp(PIRP Irp);
 PETHREAD PsGetCurrentThread(VOID);
-VOID ObReferenceObject(PVOID Object);
 NTSTATUS IoCallDriver(PDEVICE_OBJECT Device, PIRP Irp);
-VOID ExQueueWorkItem(PWORK_QUEUE_ITEM Work, ULONG Queue);
 #define IoGetNextIrpStackLocation(Irp) (&(Irp)->Stack)
-#define ExInitializeWorkItem(Work, Function, Argument) do { (Work)->Routine = (Function); (Work)->Context = (Argument); } while (0)
 #define IoSetCompletionRoutine(Irp, Function, Argument, Success, Error, Cancel) do { \
     (Irp)->Completion = (Function); (Irp)->Context = (Argument); } while (0)
 NTSTATUS MiControlReadAsync(PVOID Context, ULONG64 Offset, ULONG Frame, PVOID Buffer,

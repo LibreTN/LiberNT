@@ -14,13 +14,13 @@
 /* GLOBALS ********************************************************************/
 
 LIST_ENTRY CmpDelayedCloseListHead;
-ULONG CmpDelayedCloseElements = 0;
+static ULONG CmpDelayedCloseElements;
 ULONG CmpDelayCloseIntervalInSeconds = CMP_DELAY_CLOSE_SECONDS;
 
 KTIMER CmpDelayCloseTimer;
 KDPC CmpDelayCloseDpc;
 WORK_QUEUE_ITEM CmpDelayCloseWorkItem;
-BOOLEAN CmpDelayCloseWorkItemActive = FALSE;
+LONG CmpDelayCloseWorkItemActive = 0;
 
 LIST_ENTRY CmpDelayDerefKCBListHead;
 KGUARDED_MUTEX CmpDelayDerefKCBLock;
@@ -29,7 +29,7 @@ ULONG CmpDelayDerefKCBIntervalInSeconds = CMP_DELAY_DEREF_SECONDS;
 KTIMER CmpDelayDerefKCBTimer;
 KDPC CmpDelayDerefKCBDpc;
 WORK_QUEUE_ITEM CmpDelayDerefKCBWorkItem;
-BOOLEAN CmpDelayDerefKCBWorkItemActive = FALSE;
+LONG CmpDelayDerefKCBWorkItemActive = 0;
 
 /* PRIVATE DATA ***************************************************************/
 
@@ -47,7 +47,7 @@ static BOOLEAN CmpDelayDerefEngineRunning = FALSE;
  */
 static
 BOOLEAN
-CmpCloseOldestDelayedClose(VOID)
+CmpCloseOldestDelayedClose(_In_ ULONG Budget)
 {
     PCM_DELAYED_CLOSE_ENTRY Entry;
     PCM_KEY_CONTROL_BLOCK Kcb;
@@ -57,7 +57,8 @@ CmpCloseOldestDelayedClose(VOID)
     {
         KeAcquireGuardedMutex(&CmpDelayedCloseTableLock);
 
-        if (IsListEmpty(&CmpDelayedCloseListHead))
+        ASSERT((CmpDelayedCloseElements == 0) == IsListEmpty(&CmpDelayedCloseListHead));
+        if (CmpDelayedCloseElements <= Budget)
         {
             KeReleaseGuardedMutex(&CmpDelayedCloseTableLock);
             return FALSE;
@@ -103,11 +104,8 @@ VOID
 CmpDrainDelayedClose(
     _In_ ULONG Budget)
 {
-    while (CmpDelayedCloseElements > Budget)
-    {
-        if (!CmpCloseOldestDelayedClose())
-            return;
-    }
+    while (CmpCloseOldestDelayedClose(Budget))
+        NOTHING;
 }
 
 VOID
@@ -121,9 +119,11 @@ CmpDelayCloseWorker(
     CmpLockRegistry();
     CmpDrainDelayedClose(0);
     CmpUnlockRegistry();
-    CmpDelayCloseWorkItemActive = FALSE;
+    InterlockedExchange(&CmpDelayCloseWorkItemActive, 0);
 
+    KeAcquireGuardedMutex(&CmpDelayedCloseTableLock);
     if (CmpDelayedCloseElements != 0) CmpArmDelayedCloseTimer();
+    KeReleaseGuardedMutex(&CmpDelayedCloseTableLock);
 }
 
 VOID
@@ -139,9 +139,10 @@ CmpDelayCloseDpcRoutine(
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
 
-    if (CmpDelayCloseWorkItemActive) return;
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
 
-    CmpDelayCloseWorkItemActive = TRUE;
+    if (InterlockedCompareExchange(&CmpDelayCloseWorkItemActive, 1, 0) != 0) return;
+
     ExQueueWorkItem(&CmpDelayCloseWorkItem, DelayedWorkQueue);
 }
 
@@ -182,8 +183,7 @@ CmpDelayDerefKCBWorker(
     UNREFERENCED_PARAMETER(Parameter);
 
     CmpDrainDelayDerefList();
-    CmpDelayDerefKCBWorkItemActive = FALSE;
-    KeMemoryBarrier();
+    InterlockedExchange(&CmpDelayDerefKCBWorkItemActive, 0);
 
     /* A hand-off that found the worker still active armed no timer of its own */
     KeAcquireGuardedMutex(&CmpDelayDerefKCBLock);
@@ -209,9 +209,10 @@ CmpDelayDerefKCBDpcRoutine(
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
 
-    if (CmpDelayDerefKCBWorkItemActive) return;
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
 
-    CmpDelayDerefKCBWorkItemActive = TRUE;
+    if (InterlockedCompareExchange(&CmpDelayDerefKCBWorkItemActive, 1, 0) != 0) return;
+
     ExQueueWorkItem(&CmpDelayDerefKCBWorkItem, DelayedWorkQueue);
 }
 
@@ -268,6 +269,7 @@ CmpAddToDelayedClose(
     _In_ BOOLEAN LockHeldExclusively)
 {
     PCM_DELAYED_CLOSE_ENTRY Entry;
+    ULONG Elements;
 
     ASSERT_KCB_VALID(Kcb);
     ASSERT(Kcb->RefCount == 0);
@@ -293,18 +295,17 @@ CmpAddToDelayedClose(
 
     KeAcquireGuardedMutex(&CmpDelayedCloseTableLock);
     InsertTailList(&CmpDelayedCloseListHead, &Entry->DelayedLRUList);
-    CmpDelayedCloseElements++;
+    Elements = ++CmpDelayedCloseElements;
     KeReleaseGuardedMutex(&CmpDelayedCloseTableLock);
 
-    if (CmpDelayedCloseElements <= CmpDelayedCloseSize)
+    if (Elements <= CmpDelayedCloseSize)
     {
         CmpArmDelayedCloseTimer();
         return;
     }
 
-    if (!CmpDelayCloseWorkItemActive)
+    if (InterlockedCompareExchange(&CmpDelayCloseWorkItemActive, 1, 0) == 0)
     {
-        CmpDelayCloseWorkItemActive = TRUE;
         ExQueueWorkItem(&CmpDelayCloseWorkItem, DelayedWorkQueue);
     }
 }

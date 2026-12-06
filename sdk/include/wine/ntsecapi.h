@@ -221,7 +221,9 @@ typedef enum
 	PolicyModificationInformation,
 	PolicyAuditFullSetInformation,
 	PolicyAuditFullQueryInformation,
-	PolicyDnsDomainInformation
+	PolicyDnsDomainInformation,
+	PolicyMachineAccountInformation = 0xF,
+	PolicyMachineAccountInformation2 = 0x10,
 } POLICY_INFORMATION_CLASS, *PPOLICY_INFORMATION_CLASS;
 
 typedef ULONG POLICY_AUDIT_EVENT_OPTIONS, *PPOLICY_AUDIT_EVENT_OPTIONS;
@@ -374,7 +376,9 @@ typedef enum _TRUSTED_INFORMATION_CLASS
     TrustedDomainInformationBasic,
     TrustedDomainInformationEx,
     TrustedDomainAuthInformation,
-    TrustedDomainFullInformation
+    TrustedDomainFullInformation,
+    TrustedDomainAuthInformationInternalAes = 0xE,
+    TrustedDomainFullInformationInternalAes = 0xF,
 } TRUSTED_INFORMATION_CLASS, *PTRUSTED_INFORMATION_CLASS;
 
 typedef enum _POLICY_NOTIFICATION_INFORMATION_CLASS
@@ -385,7 +389,9 @@ typedef enum _POLICY_NOTIFICATION_INFORMATION_CLASS
     PolicyNotifyDnsDomainInformation,
     PolicyNotifyDomainEfsInformation,
     PolicyNotifyDomainKerberosTicketInformation,
-    PolicyNotifyMachineAccountPasswordInformation
+    PolicyNotifyMachineAccountPasswordInformation,
+    PolicyNotifyGlobalSaclInformation = 8,
+    PolicyNotifyMax = 9,
 } POLICY_NOTIFICATION_INFORMATION_CLASS, *PPOLICY_NOTIFICATION_INFORMATION_CLASS;
 
 typedef struct _AUDIT_POLICY_INFORMATION
@@ -394,6 +400,21 @@ typedef struct _AUDIT_POLICY_INFORMATION
     ULONG   AuditingInformation;
     GUID    AuditCategoryGuid;
 } AUDIT_POLICY_INFORMATION, *PAUDIT_POLICY_INFORMATION;
+
+#ifdef __REACTOS__
+#define PER_USER_POLICY_UNCHANGED      0x00
+#define PER_USER_AUDIT_SUCCESS_INCLUDE 0x01
+#define PER_USER_AUDIT_SUCCESS_EXCLUDE 0x02
+#define PER_USER_AUDIT_FAILURE_INCLUDE 0x04
+#define PER_USER_AUDIT_FAILURE_EXCLUDE 0x08
+#define PER_USER_AUDIT_NONE            0x10
+
+typedef struct _POLICY_AUDIT_SID_ARRAY
+{
+    ULONG UsersCount;
+    PSID *UserSidArray;
+} POLICY_AUDIT_SID_ARRAY, *PPOLICY_AUDIT_SID_ARRAY;
+#endif
 
 enum NEGOTIATE_MESSAGES
 {
@@ -473,7 +494,14 @@ typedef enum _KERB_PROTOCOL_MESSAGE_TYPE
     KerbQueryBindingCacheMessage,
     KerbPurgeBindingCacheMessage,
     KerbQueryDomainExtendedPoliciesMessage,
-    KerbQueryS4U2ProxyCacheMessage
+    KerbQueryS4U2ProxyCacheMessage,
+    KerbPinKdcMessage = 0x1E,
+    KerbUnpinAllKdcsMessage = 0x1F,
+    KerbRetrieveKeyTabMessage = 0x22,
+    KerbRefreshPolicyMessage = 0x23,
+    KerbPrintCloudKerberosDebugMessage = 0x24,
+    KerbNetworkTicketLogonMessage = 0x25,
+    KerbNlChangeMachinePasswordMessage = 0x26,
 } KERB_PROTOCOL_MESSAGE_TYPE, *PKERB_PROTOCOL_MESSAGE_TYPE;
 
 typedef struct _KERB_TICKET_CACHE_INFO
@@ -701,6 +729,23 @@ WINADVAPI NTSTATUS WINAPI LsaLookupNames(LSA_HANDLE,ULONG,PLSA_UNICODE_STRING,PL
 WINADVAPI NTSTATUS WINAPI LsaLookupNames2(LSA_HANDLE,ULONG,ULONG,PLSA_UNICODE_STRING,PLSA_REFERENCED_DOMAIN_LIST*,
                                           PLSA_TRANSLATED_SID2*);
 WINADVAPI NTSTATUS WINAPI LsaLookupSids(LSA_HANDLE,ULONG,PSID *,PLSA_REFERENCED_DOMAIN_LIST *,PLSA_TRANSLATED_NAME *);
+
+#define LOOKUP_VIEW_LOCAL_INFORMATION 0x00000001
+#define LOOKUP_TRANSLATE_NAMES 0x00000800
+
+typedef enum _LSA_LOOKUP_DOMAIN_INFO_CLASS {
+    AccountDomainInformation = 5,
+    DnsDomainInformation = 12
+} LSA_LOOKUP_DOMAIN_INFO_CLASS, *PLSA_LOOKUP_DOMAIN_INFO_CLASS;
+
+typedef PVOID LSA_LOOKUP_HANDLE, *PLSA_LOOKUP_HANDLE;
+
+NTSTATUS LsaLookupOpenLocalPolicy(PLSA_OBJECT_ATTRIBUTES,ACCESS_MASK,PLSA_LOOKUP_HANDLE);
+NTSTATUS LsaLookupClose(LSA_LOOKUP_HANDLE);
+NTSTATUS LsaLookupTranslateSids(LSA_LOOKUP_HANDLE,ULONG,PSID *,PLSA_REFERENCED_DOMAIN_LIST *,PLSA_TRANSLATED_NAME *);
+NTSTATUS LsaLookupTranslateNames(LSA_LOOKUP_HANDLE,ULONG,ULONG,PLSA_UNICODE_STRING,PLSA_REFERENCED_DOMAIN_LIST *,PLSA_TRANSLATED_SID2 *);
+NTSTATUS LsaLookupGetDomainInfo(LSA_LOOKUP_HANDLE,LSA_LOOKUP_DOMAIN_INFO_CLASS,PVOID *);
+NTSTATUS LsaLookupFreeMemory(PVOID);
 WINADVAPI ULONG    WINAPI LsaNtStatusToWinError(NTSTATUS);
 WINADVAPI NTSTATUS WINAPI LsaOpenPolicy(PLSA_UNICODE_STRING,PLSA_OBJECT_ATTRIBUTES,ACCESS_MASK,PLSA_HANDLE);
 WINADVAPI NTSTATUS WINAPI LsaOpenTrustedDomainByName(LSA_HANDLE,PLSA_UNICODE_STRING,ACCESS_MASK,PLSA_HANDLE);

@@ -264,6 +264,7 @@ IntSetTimer( PWND Window,
         else
            pTmr->pti = PsGetCurrentThreadWin32Thread();
      }
+     ASSERT(pTmr->pti == NULL || !(pTmr->pti->TIF_flags & TIF_INCLEANUP) || pTmr->pti == PsGetCurrentThreadWin32Thread());
 
      pTmr->pWnd    = Window;
      pTmr->cmsCountdown = Elapse;
@@ -538,11 +539,11 @@ ProcessTimers(BOOL Exclusive)
                 // Set thread message queue for this timer.
                 if (pTmr->pti)
                 {  // Wakeup thread
-                   UserDomainLockExclusive(DLT_QUEUE);
+                   BOOLEAN bDom0 = UserDomainLockExclusive(DLT_QUEUE);
                    pTmr->pti->cTimersReady++;
                    ASSERT(pTmr->pti->pEventQueueServer != NULL);
                    MsqWakeQueue(pTmr->pti, QS_TIMER, TRUE);
-                   UserDomainUnlockExclusive(DLT_QUEUE);
+                   UserDomainUnlockExclusive(DLT_QUEUE, bDom0);
                 }
              }
           }
@@ -682,6 +683,23 @@ InitTimerImpl(VOID)
    InitializeListHead(&TimersListHead);
 
    return STATUS_SUCCESS;
+}
+
+VOID
+NTAPI
+FreeTimerImpl(VOID)
+{
+   if (Mutex == NULL)
+      return;
+   ASSERT(IsListEmpty(&TimersListHead));
+   ExDeleteResourceLite(&TimerLock);
+   if (WindowLessTimersBitMapBuffer)
+   {
+      ExFreePoolWithTag(WindowLessTimersBitMapBuffer, TAG_TIMERBMP);
+      WindowLessTimersBitMapBuffer = NULL;
+   }
+   ExFreePoolWithTag(Mutex, TAG_INTERNAL_SYNC);
+   Mutex = NULL;
 }
 
 UINT_PTR

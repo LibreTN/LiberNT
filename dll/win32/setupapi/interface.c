@@ -211,16 +211,25 @@ SETUP_CreateInterfaceList(
         if (rc != ERROR_SUCCESS)
             goto cleanup;
         i++;
+        if (KeyBuffer[0] != '#')
+            continue;
 
         /* Open sub key */
         if (hDeviceInstanceKey != NULL)
+        {
             RegCloseKey(hDeviceInstanceKey);
+            hDeviceInstanceKey = NULL;
+        }
         rc = RegOpenKeyExW(hInterfaceKey, KeyBuffer, 0, KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS, &hDeviceInstanceKey);
+        if (rc == ERROR_FILE_NOT_FOUND)
+            continue;
         if (rc != ERROR_SUCCESS)
             goto cleanup;
 
         /* Read DeviceInstance */
         rc = RegQueryValueExW(hDeviceInstanceKey, DeviceInstance, NULL, &dwRegType, NULL, &dwInstancePathLength);
+        if (rc == ERROR_FILE_NOT_FOUND)
+            continue;
         if (rc != ERROR_SUCCESS)
             goto cleanup;
         if (dwRegType != REG_SZ)
@@ -314,8 +323,13 @@ SETUP_CreateInterfaceList(
 
             /* Open sub key */
             if (hReferenceKey != NULL)
+            {
                 RegCloseKey(hReferenceKey);
+                hReferenceKey = NULL;
+            }
             rc = RegOpenKeyExW(hDeviceInstanceKey, KeyBuffer, 0, KEY_QUERY_VALUE, &hReferenceKey);
+            if (rc == ERROR_FILE_NOT_FOUND)
+                continue;
             if (rc != ERROR_SUCCESS)
                 goto cleanup;
 
@@ -325,6 +339,7 @@ SETUP_CreateInterfaceList(
             {
                 /* Skip device interface with invalid reference value (i.e. interface not actually available for this device) */
                 RegCloseKey(hReferenceKey);
+                hReferenceKey = NULL;
                 continue;
             }
             if (dwRegType != REG_SZ)
@@ -569,10 +584,46 @@ SetupDiInstallDeviceInterfaces(
             goto cleanup;
         strcatW(SectionName, DotInterfaces);
 
+        {
+            static const WCHAR Include[] = {'I','n','c','l','u','d','e',0};
+            INFCONTEXT ContextInclude;
+            WCHAR IncludeName[MAX_PATH];
+            DWORD Field;
+
+            if (SetupFindFirstLineW(SelectedDriver->InfFileDetails->hInf, SectionName, Include, &ContextInclude))
+            {
+                for (Field = 1; Field <= SetupGetFieldCount(&ContextInclude); Field++)
+                {
+                    if (SetupGetStringFieldW(&ContextInclude, Field, IncludeName, ARRAY_SIZE(IncludeName), NULL))
+                        SetupOpenAppendInfFileW(IncludeName, SelectedDriver->InfFileDetails->hInf, NULL);
+                }
+            }
+        }
+
+        {
+            static const WCHAR Needs[] = {'N','e','e','d','s',0};
+            WCHAR NeedsSections[8][MAX_PATH];
+            INFCONTEXT ContextNeeds;
+            DWORD NeedsCount = 0;
+            DWORD SectionIndex;
+
+            if (SetupFindFirstLineW(SelectedDriver->InfFileDetails->hInf, SectionName, Needs, &ContextNeeds))
+            {
+                DWORD Field;
+
+                for (Field = 1; Field <= SetupGetFieldCount(&ContextNeeds) && NeedsCount < ARRAY_SIZE(NeedsSections); Field++)
+                {
+                    if (SetupGetStringFieldW(&ContextNeeds, Field, NeedsSections[NeedsCount], MAX_PATH, NULL))
+                        NeedsCount++;
+                }
+            }
+
         ret = TRUE;
+        for (SectionIndex = 0; ret && SectionIndex <= NeedsCount; SectionIndex++)
+        {
         Result = SetupFindFirstLineW(
             SelectedDriver->InfFileDetails->hInf,
-            SectionName,
+            SectionIndex < NeedsCount ? NeedsSections[SectionIndex] : SectionName,
             AddInterface,
             &ContextInterface);
         while (ret && Result)
@@ -634,6 +685,8 @@ cleanup:
             MyFree(InterfaceSection);
             InterfaceGuidString = ReferenceString = InterfaceSection = NULL;
             Result = SetupFindNextMatchLineW(&ContextInterface, AddInterface, &ContextInterface);
+        }
+        }
         }
     }
 

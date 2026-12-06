@@ -762,7 +762,13 @@ static HRESULT on_default_action(FileDialogImpl *This)
             filter = fn_iter;
         }
 
+#ifdef __REACTOS__
+        pidla[i] = ILCreateFromPathW(canon_filename);
+        if(!pidla[i])
+            pidla[i] = SHSimpleIDListFromPath(canon_filename);
+#else
         pidla[i] = SHSimpleIDListFromPath(canon_filename);
+#endif
 
         if(psf_parent && !(open_action == ONOPEN_BROWSE))
             IShellFolder_Release(psf_parent);
@@ -772,7 +778,15 @@ static HRESULT on_default_action(FileDialogImpl *This)
 
 
     if((This->options & FOS_PICKFOLDERS) && open_action == ONOPEN_BROWSE)
+#ifdef __REACTOS__
+    {
+        if(psf_parent)
+            IShellFolder_Release(psf_parent);
         open_action = ONOPEN_OPEN; /* FIXME: Multiple folders? */
+    }
+#else
+        open_action = ONOPEN_OPEN; /* FIXME: Multiple folders? */
+#endif
 
     switch(open_action)
     {
@@ -2940,6 +2954,10 @@ static HRESULT WINAPI IFileDialog2_fnAddPlace(IFileDialog2 *iface, IShellItem *p
 {
     FileDialogImpl *This = impl_from_IFileDialog2(iface);
     FIXME("stub - %p (%p, %d)\n", This, psi, fdap);
+#ifdef __REACTOS__
+    if (fdap != FDAP_BOTTOM && fdap != FDAP_TOP)
+        return E_INVALIDARG;
+#endif
     return S_OK;
 }
 
@@ -2977,6 +2995,10 @@ static HRESULT WINAPI IFileDialog2_fnClearClientData(IFileDialog2 *iface)
 {
     FileDialogImpl *This = impl_from_IFileDialog2(iface);
     FIXME("stub - %p\n", This);
+#ifdef __REACTOS__
+    if (IsEqualGUID(&This->client_guid, &GUID_NULL))
+        return E_FAIL;
+#endif
     return E_NOTIMPL;
 }
 
@@ -2984,6 +3006,10 @@ static HRESULT WINAPI IFileDialog2_fnSetFilter(IFileDialog2 *iface, IShellItemFi
 {
     FileDialogImpl *This = impl_from_IFileDialog2(iface);
     FIXME("stub - %p (%p)\n", This, pFilter);
+#ifdef __REACTOS__
+    if (!pFilter)
+        return S_OK;
+#endif
     return E_NOTIMPL;
 }
 
@@ -3004,6 +3030,10 @@ static HRESULT WINAPI IFileDialog2_fnSetNavigationRoot(IFileDialog2 *iface, IShe
 {
     FileDialogImpl *This = impl_from_IFileDialog2(iface);
     FIXME("stub - %p (%p)\n", This, psi);
+#ifdef __REACTOS__
+    if (!psi)
+        return E_INVALIDARG;
+#endif
     return E_NOTIMPL;
 }
 
@@ -3455,6 +3485,10 @@ static HRESULT WINAPI IFileSaveDialog_fnSetSaveAsItem(IFileSaveDialog* iface, IS
 {
     FileDialogImpl *This = impl_from_IFileSaveDialog(iface);
     FIXME("stub - %p (%p)\n", This, psi);
+#ifdef __REACTOS__
+    if (!psi)
+        return S_OK;
+#endif
     return E_NOTIMPL;
 }
 
@@ -3471,6 +3505,10 @@ static HRESULT WINAPI IFileSaveDialog_fnSetCollectedProperties(IFileSaveDialog* 
 {
     FileDialogImpl *This = impl_from_IFileSaveDialog(iface);
     FIXME("stub - %p (%p, %d)\n", This, pList, fAppendDefault);
+#ifdef __REACTOS__
+    if (!pList)
+        return S_OK;
+#endif
     return E_NOTIMPL;
 }
 

@@ -470,6 +470,7 @@ RndisUsbFindCdcEthernetDescriptor(
                         EthDesc->iMACAddress, EthDesc->wMaxSegmentSize);
 
                 Adapter->CdcMacAddressIndex = EthDesc->iMACAddress;
+                Adapter->CdcMcFilterCount = EthDesc->wNumberMCFilters;
                 return;
             }
         }
@@ -1420,6 +1421,18 @@ RndisNcmSetNtbInputSize(
     return Status;
 }
 
+static
+ULONG
+RndisNcmRxNtbSize(
+    _In_ ULONG DeviceMaxSize,
+    _In_ ULONG BufferSize)
+{
+    ULONG Size = (DeviceMaxSize < BufferSize) ? DeviceMaxSize : BufferSize;
+
+    ASSERT(BufferSize >= NCM_NTB_MIN_IN_SIZE);
+    return (Size < NCM_NTB_MIN_IN_SIZE) ? NCM_NTB_MIN_IN_SIZE : Size;
+}
+
 /*
  * RndisNcmGetNtbParameters
  *
@@ -1484,8 +1497,7 @@ RndisNcmGetNtbParameters(
          * For TX (building NTBs), use OUT parameters.
          * For RX (SET_NTB_INPUT_SIZE), use our buffer size capped to IN max.
          */
-        Adapter->NcmNtbMaxSize = (Params->dwNtbInMaxSize < RNDIS_MAX_TRANSFER_SIZE) ?
-                                  Params->dwNtbInMaxSize : RNDIS_MAX_TRANSFER_SIZE;
+        Adapter->NcmNtbMaxSize = RndisNcmRxNtbSize(Params->dwNtbInMaxSize, Adapter->RxHot.RxBufferSize);
         Adapter->NcmNtbOutMaxSize = (Params->dwNtbOutMaxSize < NCM_DEFAULT_NTB_MAX_SIZE) ?
                                     Params->dwNtbOutMaxSize : NCM_DEFAULT_NTB_MAX_SIZE;
         Adapter->NcmNdpDivisor = Params->wNdpOutDivisor;
@@ -1632,6 +1644,8 @@ RndisRxResubmitDpc(
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
 
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+
     if (!Adapter->Halting)
     {
         /* Reset RX budget for fresh polling burst */
@@ -1660,6 +1674,8 @@ RndisRxBackoffDpc(
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
 
     DPRINT("RX backoff timer expired, resuming RX\n");
 
@@ -1696,6 +1712,9 @@ RndisRxDelayDpc(
     UNREFERENCED_PARAMETER(SystemArgument2);
 
     /* Clear the coalescing flag */
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+
     InterlockedExchange(&Adapter->RxDelayScheduled, 0);
 
     /* Resubmit RX after delay, but only if not already submitted */
@@ -1738,6 +1757,8 @@ RndisInterruptResubmitDpc(
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
 
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+
     if (!Adapter->Halting)
     {
         RndisUsbSubmitInterruptRead(Adapter);
@@ -1767,6 +1788,9 @@ RndisInterruptDelayDpc(
     UNREFERENCED_PARAMETER(SystemArgument2);
 
     /* Clear the coalescing flag */
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+
     InterlockedExchange(&Adapter->InterruptDelayScheduled, 0);
 
     /* Resubmit interrupt read after delay */
@@ -1801,6 +1825,8 @@ RndisTxResubmitDpc(
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
 
     InterlockedExchange(&Adapter->TxHot.TxResubmitScheduled, 0);
 
@@ -2210,7 +2236,7 @@ RndisUsbSubmitBulkRead(
         Adapter->BulkInEndpoint.PipeHandle,
         Adapter->RxHot.RxBuffer,
         NULL,
-        RNDIS_MAX_TRANSFER_SIZE,
+        Adapter->RxHot.RxBufferSize,
         USBD_TRANSFER_DIRECTION_IN | USBD_SHORT_TRANSFER_OK,
         NULL);
 

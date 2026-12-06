@@ -40,6 +40,8 @@ typedef enum _USERPREFMASKS
     UPM_DEFAULT = 0x80003E9E
 } USERPREFMASKS;
 
+#define UPM_CLIENTAREAANIMATION ((ULONGLONG)1 << 33)
+
 typedef enum
 {
     wmCenter = 0,
@@ -63,13 +65,10 @@ typedef struct _SPIVALUES
     ACCESSTIMEOUT accesstimeout;
     HIGHCONTRASTW highcontrast;
     BOOL bScreenReader;
-#if(WINVER >= 0x0600)
     AUDIODESCRIPTION audiodescription;
-    BOOL bClientAreaAnimation;
     BOOL bDisableOverlappedContent;
     ULONG ulMsgDuration;
     BOOL bSpeechRecognition;
-#endif
 
     /* Sound */
     SOUNDSENTRYW soundsentry;
@@ -97,9 +96,7 @@ typedef struct _SPIVALUES
     INT iDragHeight;
     INT iMouseTrails;
     INT iWheelScrollLines;
-#if (_WIN32_WINNT >= 0x0600)
     UINT uiWheelScrollChars;
-#endif
 
     /* Keyboard */
     FILTERKEYS filterkeys;
@@ -115,9 +112,7 @@ typedef struct _SPIVALUES
     INT iScrSaverTimeout;
     BOOL bScrSaverActive;
     BOOL bScrSaverRunning;
-#if(WINVER >= 0x0600)
     BOOL bScrSaverSecure;
-#endif
 
     /* Power */
     INT iLowPwrTimeout;
@@ -126,7 +121,7 @@ typedef struct _SPIVALUES
     BOOL bPwrOffActive;
 
     /* UI Effects */
-    DWORD dwUserPrefMask;
+    ULONGLONG dwUserPrefMask;
     BOOL bFontSmoothing;
     UINT uiFontSmoothingType;
     UINT uiFontSmoothingContrast;
@@ -135,9 +130,7 @@ typedef struct _SPIVALUES
     BOOL bMenuDropAlign;
     DWORD dwMenuShowDelay;
     BOOL bBlockSendInputResets;
-#if(_WIN32_WINNT >= 0x0600)
     BOOL bClearType;
-#endif
 
     /* Text metrics */
     TEXTMETRICW tmMenuFont;
@@ -197,12 +190,13 @@ typedef union _SPIBUFFER
     ICONMETRICSW iconmetrics;
     HIGHCONTRASTW highcontrast;
     ANIMATIONINFO animationinfo;
-#if(WINVER >= 0x0600)
     AUDIODESCRIPTION audiodescription;
-#endif
 } SPIBUFFER;
 
 extern SPIVALUES gspv;
+
+/* Windows 11 derives the caption button width from the caption height */
+#define SPI_CAPTION_BUTTON_WIDTH(Height) EngMulDiv((Height), 23, 14)
 extern BOOL g_PaintDesktopVersion;
 
 BOOL InitSysParams();

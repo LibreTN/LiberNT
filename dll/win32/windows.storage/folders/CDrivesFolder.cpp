@@ -330,6 +330,9 @@ static BOOL TryToLockOrUnlockDrive(HANDLE hDrive, BOOL bLock)
 }
 
 // NOTE: See also https://support.microsoft.com/en-us/help/165721/how-to-ejecting-removable-media-in-windows-nt-windows-2000-windows-xp
+EXTERN_C BOOL DoDetachVirtualDrive(PCWSTR pszPhysical, INT *pnStringID, BOOL *pbVirtual);
+EXTERN_C BOOL IsVirtualDrive(PCWSTR pszPhysical);
+
 static BOOL DoEjectDrive(const WCHAR *physical, UINT nDriveType, INT *pnStringID)
 {
     /* GENERIC_WRITE isn't needed for umount */
@@ -459,6 +462,8 @@ HRESULT CALLBACK DrivesContextMenuCallback(IShellFolder *psf,
 
         UINT idCmdFirst = pqcminfo->idCmdFirst;
         UINT idCmd = 0;
+        WCHAR szVolume[] = L"\\\\.\\A:";
+        szVolume[4] = szDrive[0];
         if (!(dwFlags & FILE_READ_ONLY_VOLUME) && nDriveType != DRIVE_REMOTE && cidl == 1)
         {
             /* add separator and Format */
@@ -466,7 +471,8 @@ HRESULT CALLBACK DrivesContextMenuCallback(IShellFolder *psf,
             _InsertMenuItemW(pqcminfo->hmenu, pqcminfo->indexMenu++, TRUE, 0, MFT_SEPARATOR, NULL, 0);
             _InsertMenuItemW(pqcminfo->hmenu, pqcminfo->indexMenu++, TRUE, idCmd, MFT_STRING, MAKEINTRESOURCEW(IDS_FORMATDRIVE), MFS_ENABLED);
         }
-        if (nDriveType == DRIVE_REMOVABLE || nDriveType == DRIVE_CDROM)
+        if (nDriveType == DRIVE_REMOVABLE || nDriveType == DRIVE_CDROM ||
+            (nDriveType == DRIVE_FIXED && cidl == 1 && IsVirtualDrive(szVolume)))
         {
             /* add separator and Eject */
             idCmd = idCmdFirst + CMDID_EJECT;
@@ -512,9 +518,18 @@ HRESULT CALLBACK DrivesContextMenuCallback(IShellFolder *psf,
             {
                 /* do eject */
                 WCHAR physical[10];
+                BOOL bVirtual;
                 wsprintfW(physical, _T("\\\\.\\%c:"), szDrive[0]);
 
-                if (DoEjectDrive(physical, nDriveType, &nStringID))
+                if (DoDetachVirtualDrive(physical, &nStringID, &bVirtual))
+                {
+                    SHChangeNotify(SHCNE_DRIVEREMOVED, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, wszBuf, NULL);
+                }
+                else if (bVirtual)
+                {
+                    dwError = GetLastError();
+                }
+                else if (DoEjectDrive(physical, nDriveType, &nStringID))
                 {
                     SHChangeNotify(SHCNE_MEDIAREMOVED, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, wszBuf, NULL);
                 }
@@ -744,6 +759,23 @@ HRESULT CDrivesExtractIcon_CreateInstance(IShellFolder * psf, LPCITEMIDLIST pidl
 class CDrivesFolderEnum :
     public CEnumIDListBase
 {
+    static BOOL IsShownInThisPC(PCWSTR Description)
+    {
+        WCHAR Key[MAX_PATH];
+        WCHAR Policy[16];
+        DWORD Size = sizeof(Policy);
+
+        if (FAILED(StringCchPrintfW(Key, _countof(Key),
+                                    L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FolderDescriptions\\%s\\PropertyBag",
+                                    Description)))
+        {
+            return TRUE;
+        }
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, Key, L"ThisPCPolicy", RRF_RT_REG_SZ, NULL, Policy, &Size) != ERROR_SUCCESS)
+            return TRUE;
+        return _wcsicmp(Policy, L"Hide") != 0;
+    }
+
     HRESULT AddKnownFolder(HWND hwndOwner, CDrivesFolder *folder, REFKNOWNFOLDERID folderId)
     {
         PIDLIST_ABSOLUTE absolute = NULL;
@@ -777,17 +809,25 @@ class CDrivesFolderEnum :
             /* enumerate the folders */
             if (dwFlags & SHCONTF_FOLDERS)
             {
-                const KNOWNFOLDERID *folderIds[] =
+                /* Each folder is listed under the folder description that holds its ThisPCPolicy */
+                static const struct
                 {
-                    &FOLDERID_Desktop,
-                    &FOLDERID_Documents,
-                    &FOLDERID_Downloads,
-                    &FOLDERID_Music,
-                    &FOLDERID_Pictures,
-                    &FOLDERID_Videos,
+                    const KNOWNFOLDERID *Folder;
+                    PCWSTR Description;
+                } Folders[] =
+                {
+                    { &FOLDERID_Desktop,   L"{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}" },
+                    { &FOLDERID_Documents, L"{F42EE2D3-909F-4907-8871-4C22FC0BF756}" },
+                    { &FOLDERID_Downloads, L"{7D83EE9B-2244-4E70-B1F5-5393042AF1E4}" },
+                    { &FOLDERID_Music,     L"{A0C69A99-21C8-4671-8703-7934162FCF1D}" },
+                    { &FOLDERID_Pictures,  L"{0DDD015D-B06C-45D5-8C4C-F59713854639}" },
+                    { &FOLDERID_Videos,    L"{35286A68-3C57-41A1-BBB1-0EAE73D76C95}" },
                 };
-                for (UINT i = 0; i < _countof(folderIds); ++i)
-                    AddKnownFolder(hwndOwner, folder, *folderIds[i]);
+                for (UINT i = 0; i < _countof(Folders); ++i)
+                {
+                    if (IsShownInThisPC(Folders[i].Description))
+                        AddKnownFolder(hwndOwner, folder, *Folders[i].Folder);
+                }
 
             for (UINT i = 0; i < folder->GetDelegateCount(); ++i)
             {
@@ -1156,6 +1196,8 @@ HRESULT WINAPI CDrivesFolder::CompareIDs(LPARAM lParam, PCUIDLIST_RELATIVE pidl1
         int result = _stricmp(_ILGetDataPointer(pidl1)->u.drive.szDriveName, _ILGetDataPointer(pidl2)->u.drive.szDriveName);
         if (result)
             return MAKE_COMPARE_HRESULT(result);
+        if (lParam & SHCIDS_CANONICALONLY)
+            return SHELL32_CompareChildren(this, lParam, pidl1, pidl2);
     }
     if (type1 != 1)
         return SHELL32_CompareDetails(this, lParam, pidl1, pidl2);

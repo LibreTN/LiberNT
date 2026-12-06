@@ -22,7 +22,6 @@
 #define OOBE_SKIPPED            1
 #define OOBE_DEFAULT_HIVE       L"LiberNT.FirstBoot.Default"
 #define OOBE_APPLY_TIMEOUT      5000
-#define OOBE_DRIVERS_TIMEOUT    (15 * 60 * 1000)
 #define PM_APPLY_DONE           (WM_APP + 3)
 
 NTSTATUS
@@ -44,7 +43,10 @@ static const SETUP_PAGE_INFO ComponentPages[] =
 };
 
 static BOOL ComponentsOnly;
+/* oobe.exe /unattended: the first logon of an unattended install (target.c ScheduleFirstBootComponents) */
+static BOOL UnattendedComponents;
 static BOOL FirstBootRun;
+static BOOL OobeInProgress;
 
 static const SETUP_PAGE_INFO OobePages[] =
 {
@@ -103,7 +105,7 @@ LoadLanguageChoices(
     CHOICE_LIST Layouts = { NULL, 0 };
     WCHAR Klid[KL_NAMELENGTH];
     WCHAR Name[128];
-    DWORD cchKlid, cbName, Index;
+    DWORD cchKlid, cbName, cbLoaded, Index;
     HKEY hLayouts, hLayout;
 
     if (pSetupData->Locales)
@@ -127,7 +129,7 @@ LoadLanguageChoices(
         if (RegOpenKeyExW(hLayouts, Klid, 0, KEY_QUERY_VALUE, &hLayout) != ERROR_SUCCESS)
             continue;
         cbName = sizeof(Name);
-        if (RegLoadMUIStringW(hLayout, L"Layout Display Name", Name, sizeof(Name), NULL, 0, NULL) == ERROR_SUCCESS ||
+        if (RegLoadMUIStringW(hLayout, L"Layout Display Name", Name, sizeof(Name), &cbLoaded, 0, NULL) == ERROR_SUCCESS ||
             RegGetValueW(hLayout, NULL, L"Layout Text", RRF_RT_REG_SZ, NULL, Name, &cbName) == ERROR_SUCCESS)
         {
             AddChoice(&Layouts, Klid, Name);
@@ -259,6 +261,7 @@ WriteUserRegion(
         RegCloseKey(hKey);
     }
 
+    /* FIXME: Preload keeps only the chosen layout; a layout of another language loses the substitute pair Setup wrote */
     RegDeleteTreeW(hUser, L"Keyboard Layout\\Preload");
     if (RegCreateKeyExW(hUser, L"Keyboard Layout\\Preload", 0, NULL, 0, KEY_SET_VALUE, NULL, &hKey, NULL) == ERROR_SUCCESS)
     {
@@ -503,6 +506,67 @@ SetAccountPasswordHint(
         SamFreeMemory(Use);
 }
 
+static VOID
+WriteLogonSettings(
+    _In_ PSETUPDATA pSetupData)
+{
+    HKEY hKey;
+
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
+                      0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS)
+    {
+        return;
+    }
+
+    SetStringValue(hKey, L"DefaultUserName", pSetupData->UserName);
+    SetStringValue(hKey, L"DefaultDomainName", pSetupData->ComputerName);
+    if (pSetupData->Password[0])
+    {
+        SetStringValue(hKey, L"AutoAdminLogon", L"0");
+        RegDeleteValueW(hKey, L"DefaultPassword");
+    }
+    else
+    {
+        SetStringValue(hKey, L"AutoAdminLogon", L"1");
+        SetStringValue(hKey, L"DefaultPassword", L"");
+    }
+    RegCloseKey(hKey);
+}
+
+static DWORD
+EnableBuiltinAdministrator(
+    _Inout_ PSETUPDATA pSetupData)
+{
+    PUSER_INFO_1 Info;
+    USER_INFO_1003 Password;
+    USER_INFO_1008 Flags;
+    NET_API_STATUS Status;
+
+    if (!GetBuiltinAdministratorName(pSetupData->UserName, ARRAYSIZE(pSetupData->UserName)))
+        return GetLastError();
+
+    Status = NetUserGetInfo(NULL, pSetupData->UserName, 1, (LPBYTE *)&Info);
+    if (Status != NERR_Success)
+        return Status;
+    Flags.usri1008_flags = (Info->usri1_flags & ~UF_ACCOUNTDISABLE) | UF_DONT_EXPIRE_PASSWD;
+    if (!pSetupData->Password[0])
+        Flags.usri1008_flags |= UF_PASSWD_NOTREQD;
+    NetApiBufferFree(Info);
+
+    Status = NetUserSetInfo(NULL, pSetupData->UserName, 1008, (LPBYTE)&Flags, NULL);
+    if (Status != NERR_Success)
+        return Status;
+
+    Password.usri1003_password = pSetupData->Password;
+    Status = NetUserSetInfo(NULL, pSetupData->UserName, 1003, (LPBYTE)&Password, NULL);
+    if (Status != NERR_Success)
+        return Status;
+
+    SetAccountPasswordHint(pSetupData);
+    WriteLogonSettings(pSetupData);
+    return NERR_Success;
+}
+
 static DWORD
 CreateAccount(
     _In_ PSETUPDATA pSetupData)
@@ -514,7 +578,6 @@ CreateAccount(
     DWORD cchDomain = ARRAYSIZE(Domain);
     SID_NAME_USE Use;
     NET_API_STATUS Status;
-    HKEY hKey;
 
     ZeroMemory(&Info, sizeof(Info));
     Info.usri1_name = pSetupData->UserName;
@@ -538,29 +601,13 @@ CreateAccount(
         return Status;
     AddToLocalGroup(WinBuiltinUsersSid, UserSid);
 
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
-                      0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS)
-    {
-        SetStringValue(hKey, L"DefaultUserName", pSetupData->UserName);
-        SetStringValue(hKey, L"DefaultDomainName", pSetupData->ComputerName);
-        if (pSetupData->Password[0])
-        {
-            SetStringValue(hKey, L"AutoAdminLogon", L"0");
-            RegDeleteValueW(hKey, L"DefaultPassword");
-        }
-        else
-        {
-            SetStringValue(hKey, L"AutoAdminLogon", L"1");
-            SetStringValue(hKey, L"DefaultPassword", L"");
-        }
-        RegCloseKey(hKey);
-    }
-
+    WriteLogonSettings(pSetupData);
     return NERR_Success;
 }
 
 static DWORD
-DisableSetupAccount(VOID)
+DisableSetupAccount(
+    _In_ PSETUPDATA pSetupData)
 {
     WCHAR Name[UNLEN + 1];
     DWORD cchName = ARRAYSIZE(Name);
@@ -570,6 +617,8 @@ DisableSetupAccount(VOID)
 
     if (!GetUserNameW(Name, &cchName))
         return GetLastError();
+    if (_wcsicmp(Name, pSetupData->UserName) == 0)
+        return NERR_Success;
 
     Status = NetUserGetInfo(NULL, Name, 1, (LPBYTE *)&Info);
     if (Status != NERR_Success)
@@ -580,39 +629,29 @@ DisableSetupAccount(VOID)
     return NetUserSetInfo(NULL, Name, 1008, (LPBYTE)&Flags, NULL);
 }
 
-static VOID
-InstallMissingDrivers(
-    _In_ POOBE_PROGRESS Progress)
+static BOOL
+IsOobeInProgress(VOID)
 {
-    WCHAR Path[MAX_PATH];
-    WCHAR CommandLine[MAX_PATH + 16];
-    STARTUPINFOW StartupInfo;
-    PROCESS_INFORMATION ProcessInfo;
-    DWORD ExitCode = WAIT_TIMEOUT;
+    DWORD Value = 0, cbValue = sizeof(Value);
 
-    if (!GetSystemDirectoryW(Path, ARRAYSIZE(Path)) ||
-        FAILED(StringCchCatW(Path, ARRAYSIZE(Path), L"\\lntdrv.exe")) ||
-        GetFileAttributesW(Path) == INVALID_FILE_ATTRIBUTES ||
-        FAILED(StringCchPrintfW(CommandLine, ARRAYSIZE(CommandLine), L"\"%s\" /installall", Path)))
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\Setup", L"OOBEInProgress", RRF_RT_REG_DWORD,
+                     NULL, &Value, &cbValue) != ERROR_SUCCESS)
     {
-        return;
+        return FALSE;
     }
+    return Value != 0;
+}
 
-    SetResText(Progress->hwndActivity, IDS_OOBE_INSTALL_DRIVERS);
-    SetWindowTextW(Progress->hwndItem, L"");
-    WaitForInternet();
-    ZeroMemory(&StartupInfo, sizeof(StartupInfo));
-    StartupInfo.cb = sizeof(StartupInfo);
-    if (!CreateProcessW(Path, CommandLine, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &StartupInfo, &ProcessInfo))
-    {
-        DPRINT1("Could not start %S, error %lu\n", Path, GetLastError());
-        return;
-    }
-    if (WaitForSingleObject(ProcessInfo.hProcess, OOBE_DRIVERS_TIMEOUT) == WAIT_OBJECT_0)
-        GetExitCodeProcess(ProcessInfo.hProcess, &ExitCode);
-    DPRINT1("Driver installation finished with %lu\n", ExitCode);
-    CloseHandle(ProcessInfo.hThread);
-    CloseHandle(ProcessInfo.hProcess);
+static VOID
+EndOobeInProgress(VOID)
+{
+    DWORD Value = 0;
+    LONG Error;
+
+    Error = RegSetKeyValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\Setup", L"OOBEInProgress", REG_DWORD,
+                            &Value, sizeof(Value));
+    if (Error != ERROR_SUCCESS)
+        DPRINT1("Could not end the OOBE state, error %ld\n", Error);
 }
 
 typedef struct _FINISH_CONTEXT
@@ -651,7 +690,12 @@ FinishThread(
         DPRINT1("Could not rename the computer to %S, error %lu\n", pSetupData->ComputerName, Error);
 
     SetResText(Context->Progress.hwndActivity, IDS_OOBE_APPLY_ACCOUNT);
-    Error = CreateAccount(pSetupData);
+    if (pSetupData->UserName[0])
+        Error = CreateAccount(pSetupData);
+    else if (OobeInProgress)
+        Error = EnableBuiltinAdministrator(pSetupData);
+    else
+        Error = NERR_Success;
     SecureZeroMemory(pSetupData->Password, sizeof(pSetupData->Password));
     pSetupData->bInstalled = (Error == NERR_Success);
     DPRINT1("Account %S created with result %lu\n", pSetupData->UserName, Error);
@@ -660,9 +704,11 @@ FinishThread(
         PostMessageW(Context->hwndDlg, PM_INSTALL_DONE, Error, 0);
         return Error;
     }
+    if (OobeInProgress)
+        EndOobeInProgress();
     if (FirstBootRun)
     {
-        Error = DisableSetupAccount();
+        Error = DisableSetupAccount(pSetupData);
         DPRINT1("Setup account disabled with result %lu\n", Error);
     }
 
@@ -674,7 +720,6 @@ Components:
         if (OobeApps[Index].Selected)
             InstallOobeApp(&OobeApps[Index], &Context->Progress);
     }
-    InstallMissingDrivers(&Context->Progress);
     if (SUCCEEDED(hrCom))
         CoUninitialize();
 
@@ -762,8 +807,7 @@ FinishPageProc(
 
         case WM_TIMER:
             KillTimer(hwndDlg, 1);
-            DPRINT1("First-boot settings not applied within %u ms\n", OOBE_APPLY_TIMEOUT);
-            EndDialog(GetParent(hwndDlg), IDCANCEL);
+            DPRINT1("First-boot settings are still being applied after %u ms\n", OOBE_APPLY_TIMEOUT);
             return TRUE;
 
         case PM_INSTALL_DONE:
@@ -1016,10 +1060,22 @@ wWinMain(
     INITCOMMONCONTROLSEX iccx;
     HRESULT hrCom;
     ULONG FirstPage;
+    DWORD cchName = ARRAYSIZE(SetupData.ComputerName);
 
     ComponentsOnly = (wcsstr(lpszCmdLine, L"/components") != NULL);
+    UnattendedComponents = (wcsstr(lpszCmdLine, L"/unattended") != NULL);
     ProcessHeap = GetProcessHeap();
     SetupData.hInstance = hInst;
+
+    /* An unattended install skips the components page and installs the components marked Unattended silently.
+     * The Run entry goes only once they are done, so a restart in the middle tries again at the next logon. */
+    if (UnattendedComponents)
+    {
+        if (!HasAutomationPayload())
+            InstallUnattendedComponents();
+        EndFirstBootSetup();
+        return OOBE_SKIPPED;
+    }
 
     FirstBootRun = EndFirstBootSetup();
     if (!ComponentsOnly)
@@ -1042,7 +1098,9 @@ wWinMain(
     SetSetupLanguage(SetupData.DefaultLanguage);
     if (!GetKeyboardLayoutNameW(SetupData.DefaultKBLayout))
         StringCchCopyW(SetupData.DefaultKBLayout, ARRAYSIZE(SetupData.DefaultKBLayout), L"00000409");
-    GenerateComputerName(SetupData.ComputerName);
+    OobeInProgress = IsOobeInProgress();
+    if (OobeInProgress || !GetComputerNameExW(ComputerNamePhysicalNetBIOS, SetupData.ComputerName, &cchName))
+        GenerateComputerName(SetupData.ComputerName);
     SetupData.TimeZoneIndex = (ULONG)-1;
     GetTimeZoneListIndex(&SetupData.TimeZoneIndex);
     SetupData.AutoDaylight = TRUE;

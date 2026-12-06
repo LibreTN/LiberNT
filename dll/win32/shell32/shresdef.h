@@ -27,7 +27,7 @@
 #define IDA_DESKBROWSER 3
 
 /* Bitmaps */
-#define IDB_REACTOS                 131
+#define IDB_ABOUT_BANNER            131
 #define IDB_LINEBAR                 138
 #define IDB_SHELL_IEXPLORE_LG       204
 #define IDB_SHELL_IEXPLORE_LG_HOT   205
@@ -113,6 +113,10 @@
 #define IDS_DRIVE_FLOPPY         75
 #define IDS_DRIVE_REMOVABLE      76
 #define IDS_FS_UNKNOWN           77
+#define IDS_FOLDER_DOWNLOADS     78
+#define IDS_FOLDER_MUSIC         79
+#define IDS_FOLDER_PICTURES      80
+#define IDS_FOLDER_VIDEOS        81
 
 #define IDS_CREATEFILE_CAPTION    126
 #define IDS_CREATEFILE_DENIED     127
@@ -239,6 +243,12 @@
 #define IDS_FILEOOP_FROM         337
 #define IDS_FILEOOP_PREFLIGHT    338
 
+#define IDS_DISCIMAGEFILE      30602
+#define IDS_MOUNT_VERB         30603
+#define IDS_MOUNT_ERROR_TITLE  30604
+#define IDS_MOUNT_ERROR_TEXT   30605
+#define IDS_VHDFILE            30606
+#define IDS_MOUNT_NO_VOLUME_TEXT 30607
 #define IDS_EJECT                339
 #define IDS_DISCONNECT           340
 
@@ -255,6 +265,8 @@
 #define IDS_COPYERRORSUBFOLDER   350
 #define IDS_MOVEERROR            351
 #define IDS_COPYERROR            352
+#define IDS_DRIVE_SHORTCUT_TITLE 368
+#define IDS_DRIVE_SHORTCUT_PROMPT 369
 
 /* Shortcut property sheet */
 #define IDS_SHORTCUT_RUN_NORMAL  4167
@@ -392,6 +404,8 @@
 #define IDS_COMPUTER_FREE_SPACE                     60022
 #define IDS_COMPUTER_FOLDERS                        60023
 #define IDS_FILE_EXPLORER                           60030
+#define IDS_OPEN_NEW_WINDOW_VERB                    60048
+#define IDS_OVERWRITEFILE_APPLY_ALL                 60032
 #define IDS_SEARCHBAND_COMMAND                      12708
 #define IDS_FOLDERSHORTCUT_TYPE                     10540
 
@@ -999,3 +1013,4 @@
 #define IDR_TXTPREVIEWHANDLER   197
 #define IDR_APPLICATIONDOCUMENTLISTS 198
 #define IDR_APPLICATIONDESTINATIONS 199
+#define IDR_DISCIMAGEMOUNT      200

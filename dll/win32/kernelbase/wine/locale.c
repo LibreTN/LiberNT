@@ -1436,6 +1436,7 @@ static int get_locale_info( const NLS_LOCALE_DATA *locale, LCID lcid, LCTYPE typ
         return locale_return_strarray( locale->sduration, 0, type, buffer, len );
 
     case LOCALE_SKEYBOARDSTOINSTALL:
+        /* FIXME: media/nls/locale.nls names 0409:00000409 for every locale, not each one's default input profile */
         return locale_return_string( locale->skeyboardstoinstall, type, buffer, len );
 
     case LOCALE_SSHORTESTDAYNAME1:
@@ -5174,10 +5175,10 @@ DWORD WINAPI DECLSPEC_HOTPATCH EnumDynamicTimeZoneInformation( DWORD index,
         if (!ret)
         {
             ret = RegLoadMUIStringW( key, L"MUI_Std", info->StandardName,
-                                     sizeof(info->StandardName), NULL, 0, system_dir );
+                                     sizeof(info->StandardName), &size, 0, system_dir );
             if (!ret)
                 ret = RegLoadMUIStringW( key, L"MUI_Dlt", info->DaylightName,
-                                         sizeof(info->DaylightName), NULL, 0, system_dir );
+                                         sizeof(info->DaylightName), &size, 0, system_dir );
             RegCloseKey( key );
         }
         if (ret)

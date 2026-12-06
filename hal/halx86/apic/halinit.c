@@ -30,7 +30,7 @@ HalpEnsureBootProcessorFirst(VOID)
     ULONG BootApicId;
     ULONG i;
 
-    BootApicId = ApicRead(APIC_ID) >> 24;
+    BootApicId = ApicGetId();
     for (i = 0; i < HalpApicInfoTable.ProcessorCount; i++)
     {
         if (HalpProcessorIdentity[i].LapicId == BootApicId)
@@ -47,7 +47,7 @@ HalpEnsureBootProcessorFirst(VOID)
         }
     }
 
-    i = min(HalpApicInfoTable.ProcessorCount, MAXIMUM_PROCESSORS - 1);
+    i = min(HalpApicInfoTable.ProcessorCount, KE_MAXIMUM_PROCESSORS - 1);
     while (i != 0)
     {
         HalpProcessorIdentity[i] = HalpProcessorIdentity[i - 1];
@@ -58,7 +58,7 @@ HalpEnsureBootProcessorFirst(VOID)
     HalpProcessorIdentity[0].ProcessorId = BootApicId;
     HalpProcessorIdentity[0].LapicId = (UCHAR)BootApicId;
     HalpProcessorIdentity[0].BSPCheck = TRUE;
-    if (HalpApicInfoTable.ProcessorCount < MAXIMUM_PROCESSORS)
+    if (HalpApicInfoTable.ProcessorCount < KE_MAXIMUM_PROCESSORS)
         HalpApicInfoTable.ProcessorCount++;
 }
 
@@ -96,9 +96,10 @@ HalpInitProcessor(
 VOID
 HalpInitPhase0(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 {
-    DPRINT1("Using HAL: APIC %s %s\n",
+    DPRINT1("Using HAL: APIC %s %s, local APIC through %s\n",
             (HalpBuildType & PRCB_BUILD_UNIPROCESSOR) ? "UP" : "SMP",
-            (HalpBuildType & PRCB_BUILD_DEBUG) ? "DBG" : "REL");
+            (HalpBuildType & PRCB_BUILD_DEBUG) ? "DBG" : "REL",
+            HalpX2ApicMode ? "registers (x2APIC)" : "the memory window");
 
     HalpPrintApicTables();
 

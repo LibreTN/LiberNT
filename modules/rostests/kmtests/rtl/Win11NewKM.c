@@ -33,20 +33,16 @@ NTSYSAPI NTSTATUS NTAPI
 RtlEthernetStringToAddressA(PCSTR, PCSTR *, KMT_DL_EUI48 *);
 NTSYSAPI NTSTATUS NTAPI
 RtlStringFromGUIDEx(REFGUID, PUNICODE_STRING, BOOLEAN);
-NTSYSAPI ULONG NTAPI
-RtlCrc32(const void *, SIZE_T, ULONG);
-NTSYSAPI ULONGLONG NTAPI
-RtlCrc64(const void *, SIZE_T, ULONGLONG);
 
 /* Secure CRT (*_s) exports (sdk/lib/crt/arm64_win11compat.c). */
-int __cdecl memcpy_s(void *, SIZE_T, const void *, SIZE_T);
-int __cdecl strcpy_s(char *, SIZE_T, const char *);
-int __cdecl strcat_s(char *, SIZE_T, const char *);
-int __cdecl sprintf_s(char *, SIZE_T, const char *, ...);
-int __cdecl _snprintf_s(char *, SIZE_T, SIZE_T, const char *, ...);
-int __cdecl swprintf_s(WCHAR *, SIZE_T, const WCHAR *, ...);
+int __cdecl memcpy_s(void *, size_t, const void *, size_t);
+int __cdecl strcpy_s(char *, size_t, const char *);
+int __cdecl strcat_s(char *, size_t, const char *);
+int __cdecl sprintf_s(char *, size_t, const char *, ...);
+int __cdecl _snprintf_s(char *, size_t, size_t, const char *, ...);
+int __cdecl swprintf_s(WCHAR *, size_t, const WCHAR *, ...);
 
-/* HAL processor queries (hal/halarm64/kernstubs.c, forwarded by ntoskrnl). */
+/* HAL processor queries (ntos/hal/armcommon/kernstubs.c). */
 NTSYSAPI ULONG NTAPI HalQueryMaximumProcessorCount(VOID);
 NTSYSAPI BOOLEAN NTAPI HalIsHyperThreadingEnabled(VOID);
 NTSYSAPI NTSTATUS NTAPI
@@ -289,7 +285,10 @@ TestHalProc(VOID)
     /* Contract: max >= active >= 1 (exact values are VM-config dependent). */
     ok(halMax >= 1, "HalQueryMaximumProcessorCount=%lu should be >=1\n", halMax);
     ok(halMax >= active, "HalMax=%lu should be >= active=%lu\n", halMax, active);
-    ok(HalIsHyperThreadingEnabled() == FALSE, "ARM64 HalIsHyperThreadingEnabled should be FALSE\n");
+    /* SMT is platform and topology dependent, but one active processor can never be SMT */
+    if (active == 1)
+        ok(HalIsHyperThreadingEnabled() == FALSE,
+           "HalIsHyperThreadingEnabled should be FALSE with one active processor\n");
 }
 
 START_TEST(Win11NewKM)

@@ -62,10 +62,12 @@ struct control
     LPWSTR tabnext;
     LPWSTR type;
     HMODULE hDll;
+    BOOL formatted_font_uses_system_color;
     float progress_current;
     float progress_max;
     BOOL  progress_backwards;
     DWORD attributes;
+    BOOL uses_default_font;
     WCHAR name[1];
 };
 
@@ -88,6 +90,7 @@ struct msi_dialog_tag
     SIZE size;
     HWND hwnd;
     LPWSTR default_font;
+    BOOL has_authored_default_font;
     struct list fonts;
     struct list controls;
     HWND hWndFocus;
@@ -343,7 +346,7 @@ static struct font *dialog_find_font( msi_dialog *dialog, const WCHAR *name )
 #endif
 }
 
-static UINT dialog_set_font( msi_dialog *dialog, HWND hwnd, const WCHAR *name )
+static struct font *dialog_set_font( msi_dialog *dialog, HWND hwnd, const WCHAR *name )
 {
     struct font *font;
 
@@ -352,7 +355,7 @@ static UINT dialog_set_font( msi_dialog *dialog, HWND hwnd, const WCHAR *name )
         SendMessageW( hwnd, WM_SETFONT, (WPARAM) font->hfont, TRUE );
     else
         ERR("No font entry for %s\n", debugstr_w(name));
-    return ERROR_SUCCESS;
+    return font;
 }
 
 static UINT dialog_build_font_list( msi_dialog *dialog )
@@ -398,6 +401,7 @@ static struct control *dialog_create_window( msi_dialog *dialog, MSIRECORD *rec,
     LPWSTR font = NULL, title_font = NULL;
     LPCWSTR title = NULL;
     struct control *control;
+    struct font *applied_font;
 
     style |= WS_CHILD;
 
@@ -446,7 +450,9 @@ static struct control *dialog_create_window( msi_dialog *dialog, MSIRECORD *rec,
     TRACE("Dialog %s control %s hwnd %p\n",
            debugstr_w(dialog->name), debugstr_w(text), control->hwnd );
 
-    dialog_set_font( dialog, control->hwnd, font ? font : dialog->default_font );
+    control->uses_default_font = !font;
+    applied_font = dialog_set_font( dialog, control->hwnd, font ? font : dialog->default_font );
+    control->formatted_font_uses_system_color = applied_font ? applied_font->color == MSI_NULL_INTEGER : !font;
 
     free( title_font );
     free( font );
@@ -761,6 +767,7 @@ struct msi_text_info
     struct font *font;
     WNDPROC oldproc;
     DWORD attributes;
+    BOOL use_system_foreground;
 };
 
 /*
@@ -778,6 +785,17 @@ static void text_on_settext( HWND hWnd )
     InvalidateRect( hParent, &rc, TRUE );
 }
 
+static BOOL msi_high_contrast_enabled( void )
+{
+    HIGHCONTRASTW contrast = { sizeof(contrast) };
+    BOOL enabled;
+
+    enabled = SystemParametersInfoW( SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0 ) &&
+              (contrast.dwFlags & HCF_HIGHCONTRASTON);
+    LocalFree( contrast.lpszDefaultScheme );
+    return enabled;
+}
+
 static LRESULT WINAPI MSIText_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     struct msi_text_info *info;
@@ -790,12 +808,14 @@ static LRESULT WINAPI MSIText_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
     if( msg == WM_CTLCOLORSTATIC &&
        ( info->attributes & msidbControlAttributesTransparent ) )
     {
+        if( info->use_system_foreground && msi_high_contrast_enabled() )
+            SetTextColor( (HDC)wParam, GetSysColor( COLOR_WINDOWTEXT ) );
         SetBkMode( (HDC)wParam, TRANSPARENT );
         return (LRESULT) GetStockObject(NULL_BRUSH);
     }
 
     r = CallWindowProcW(info->oldproc, hWnd, msg, wParam, lParam);
-    if ( info->font )
+    if ( info->font && info->font->color != MSI_NULL_INTEGER )
         SetTextColor( (HDC)wParam, info->font->color );
 
     switch( msg )
@@ -816,6 +836,7 @@ static UINT dialog_text_control( msi_dialog *dialog, MSIRECORD *rec )
 {
     struct control *control;
     struct msi_text_info *info;
+    struct font *default_font;
     LPCWSTR text, ptr, prop, control_name;
     LPWSTR font_name;
 
@@ -837,6 +858,14 @@ static UINT dialog_text_control( msi_dialog *dialog, MSIRECORD *rec )
     text = MSI_RecordGetString( rec, 10 );
     font_name = dialog_get_style( text, &ptr );
     info->font = ( font_name ) ? dialog_find_font( dialog, font_name ) : NULL;
+    if( !font_name && control->uses_default_font && dialog->has_authored_default_font )
+    {
+        default_font = dialog_find_font( dialog, dialog->default_font );
+        if( default_font && default_font->color != MSI_NULL_INTEGER )
+            info->font = default_font;
+    }
+    info->use_system_foreground = control->formatted_font_uses_system_color &&
+                                  (!font_name || (info->font && info->font->color == MSI_NULL_INTEGER));
     free( font_name );
 
     info->attributes = MSI_RecordGetInteger( rec, 8 );
@@ -3059,6 +3088,10 @@ static UINT dialog_directorylist_new( msi_dialog *dialog )
 
     index = SendMessageW( control->hwnd, LVM_INSERTITEMW, 0, (LPARAM)&item );
     SendMessageW( control->hwnd, LVM_ENSUREVISIBLE, index, 0 );
+#ifdef __REACTOS__
+    /* LVM_EDITLABEL needs the focus on the list, which the button that leads here has taken */
+    SetFocus( control->hwnd );
+#endif
     SendMessageW( control->hwnd, LVM_EDITLABELW, index, -1 );
 
     free( path );
@@ -3826,6 +3859,7 @@ static LRESULT dialog_oncreate( HWND hwnd, CREATESTRUCTW *cs )
     dialog->attributes = MSI_RecordGetInteger( rec, 6 );
 
     dialog->default_font = msi_dup_property( dialog->package->db, L"DefaultUIFont" );
+    dialog->has_authored_default_font = dialog->default_font != NULL;
     if (!dialog->default_font)
     {
         dialog->default_font = wcsdup( L"MS Shell Dlg" );
@@ -4429,6 +4463,188 @@ void msi_dialog_show_cancel( MSIPACKAGE *package, BOOL show )
     control = dialog_find_control( package->dialog, package->dialog->control_cancel );
     if (control && control->hwnd)
         ShowWindow( control->hwnd, show ? SW_SHOW : SW_HIDE );
+}
+
+struct basic_ui
+{
+    HWND hwnd;
+    BOOL named;
+    BOOL cancelled;
+    BOOL backwards;
+    ULONGLONG max;
+    ULONGLONG current;
+};
+
+static INT_PTR CALLBACK basic_ui_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    struct basic_ui *ui = (struct basic_ui *)GetWindowLongPtrW( hwnd, DWLP_USER );
+
+    switch (msg)
+    {
+    case WM_INITDIALOG:
+        SetWindowLongPtrW( hwnd, DWLP_USER, lparam );
+        return TRUE;
+    case WM_COMMAND:
+        if (LOWORD(wparam) == IDCANCEL && ui)
+        {
+            ui->cancelled = TRUE;
+            return TRUE;
+        }
+        break;
+    }
+    return FALSE;
+}
+
+static BOOL basic_ui_wanted( MSIPACKAGE *package )
+{
+    UINT level = package->ui_level & INSTALLUILEVEL_MASK;
+
+    if (level == INSTALLUILEVEL_BASIC)
+        return TRUE;
+    return level >= INSTALLUILEVEL_REDUCED && !TABLE_Exists( package->db, L"Dialog" );
+}
+
+static void basic_ui_set_string( HWND hwnd, int id, UINT string_id )
+{
+    WCHAR text[256];
+
+    if (LoadStringW( msi_hInstance, string_id, text, ARRAY_SIZE(text) ))
+    {
+        if (id) SetDlgItemTextW( hwnd, id, text );
+        else SetWindowTextW( hwnd, text );
+    }
+}
+
+void msi_basic_ui_start( MSIPACKAGE *package )
+{
+    struct basic_ui *ui;
+    WCHAR *remove;
+
+    if (package->basic_ui || !basic_ui_wanted( package ))
+        return;
+    if (!(ui = calloc( 1, sizeof(*ui) )))
+        return;
+    ui->hwnd = CreateDialogParamW( msi_hInstance, MAKEINTRESOURCEW(IDD_BASIC_UI), gUIhwnd, basic_ui_proc, (LPARAM)ui );
+    if (!ui->hwnd)
+    {
+        free( ui );
+        return;
+    }
+    remove = msi_dup_property( package->db, L"REMOVE" );
+    basic_ui_set_string( ui->hwnd, 0, IDS_BASIC_UI_TITLE );
+    basic_ui_set_string( ui->hwnd, IDC_BASIC_UI_TEXT,
+                         remove && !wcsicmp( remove, L"ALL" ) ? IDS_BASIC_UI_PREPARE_REMOVE : IDS_BASIC_UI_PREPARE );
+    basic_ui_set_string( ui->hwnd, IDCANCEL, IDS_BASIC_UI_CANCEL );
+    free( remove );
+    if (package->ui_level & INSTALLUILEVEL_HIDECANCEL)
+        ShowWindow( GetDlgItem( ui->hwnd, IDCANCEL ), SW_HIDE );
+    SendDlgItemMessageW( ui->hwnd, IDC_BASIC_UI_PROGRESS, PBM_SETRANGE, 0, MAKELPARAM(0, 100) );
+    ShowWindow( ui->hwnd, SW_SHOW );
+    package->basic_ui = ui;
+    process_pending_messages( ui->hwnd );
+}
+
+void msi_basic_ui_end( MSIPACKAGE *package )
+{
+    struct basic_ui *ui = package->basic_ui;
+
+    if (!ui)
+        return;
+    package->basic_ui = NULL;
+    DestroyWindow( ui->hwnd );
+    free( ui );
+}
+
+static void basic_ui_set_product( MSIPACKAGE *package, struct basic_ui *ui )
+{
+    WCHAR format[256], *name, *text;
+    int len;
+
+    ui->named = TRUE;
+    name = msi_dup_property( package->db, L"ProductName" );
+    if (!name)
+        return;
+    SetWindowTextW( ui->hwnd, name );
+    if (LoadStringW( msi_hInstance, IDS_BASIC_UI_CONFIGURE, format, ARRAY_SIZE(format) ))
+    {
+        len = wcslen( format ) + wcslen( name ) + 1;
+        if ((text = malloc( len * sizeof(WCHAR) )))
+        {
+            swprintf( text, len, format, name );
+            SetDlgItemTextW( ui->hwnd, IDC_BASIC_UI_TEXT, text );
+            free( text );
+        }
+    }
+    free( name );
+}
+
+static void basic_ui_progress( struct basic_ui *ui, MSIRECORD *record )
+{
+    HWND bar = GetDlgItem( ui->hwnd, IDC_BASIC_UI_PROGRESS );
+    ULONG value = MSI_RecordGetInteger( record, 2 );
+
+    switch (MSI_RecordGetInteger( record, 1 ))
+    {
+    case 0:
+        ui->max = value ? value : 1;
+        ui->backwards = MSI_RecordGetInteger( record, 3 ) == 1;
+        ui->current = ui->backwards ? ui->max : 0;
+        ShowWindow( bar, SW_SHOW );
+        if (MSI_RecordGetInteger( record, 4 ) == 1)
+            basic_ui_set_string( ui->hwnd, IDC_BASIC_UI_ACTION, IDS_BASIC_UI_GATHER );
+        else if (value)
+            SetDlgItemTextW( ui->hwnd, IDC_BASIC_UI_ACTION, L"" );
+        break;
+    case 2:
+        if (ui->backwards) ui->current = value < ui->current ? ui->current - value : 0;
+        else ui->current = min( ui->current + value, ui->max );
+        break;
+    case 3:
+        ui->max += value;
+        break;
+    default:
+        return;
+    }
+    if (ui->max)
+        SendMessageW( bar, PBM_SETPOS, (WPARAM)(ui->current * 100 / ui->max), 0 );
+}
+
+INT msi_basic_ui_message_box( MSIPACKAGE *package, const WCHAR *text, UINT type )
+{
+    WCHAR *title = msi_dup_property( package->db, L"ProductName" );
+    INT rc;
+
+    rc = MessageBoxW( package->basic_ui ? package->basic_ui->hwnd : gUIhwnd, text,
+                      title ? title : L"Windows Installer", type | MB_TOPMOST );
+    free( title );
+    return rc;
+}
+
+INT msi_basic_ui_message( MSIPACKAGE *package, INSTALLMESSAGE type, MSIRECORD *record )
+{
+    struct basic_ui *ui = package->basic_ui;
+
+    if (!ui)
+        return 0;
+    switch (type & 0xff000000)
+    {
+    case INSTALLMESSAGE_ACTIONSTART:
+        if (!ui->named)
+            basic_ui_set_product( package, ui );
+        break;
+    case INSTALLMESSAGE_PROGRESS:
+        if (record)
+            basic_ui_progress( ui, record );
+        break;
+    case INSTALLMESSAGE_COMMONDATA:
+        if (record && MSI_RecordGetInteger( record, 1 ) == 2 && !(package->ui_level & INSTALLUILEVEL_HIDECANCEL))
+            ShowWindow( GetDlgItem( ui->hwnd, IDCANCEL ), MSI_RecordGetInteger( record, 2 ) ? SW_SHOW : SW_HIDE );
+        break;
+    default:
+        break;
+    }
+    process_pending_messages( ui->hwnd );
+    return ui->cancelled ? IDCANCEL : 0;
 }
 #endif
 

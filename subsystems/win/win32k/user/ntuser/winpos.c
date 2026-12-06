@@ -8,7 +8,7 @@
 
 #include <win32k.h>
 #include <immdev.h>
-#include <reactos/dwmframe.h>
+#include <libernt/dwmframe.h>
 DBG_DEFAULT_CHANNEL(UserWinpos);
 
 /* GLOBALS *******************************************************************/
@@ -427,6 +427,8 @@ co_WinPosActivatePreviousForeground(PWND Wnd, BOOL bDestroy)
 
    UserRefObjectCo(WndPrev, &Ref);
    Ret = co_WinPosSetOtherForegroundWindow(WndPrev);
+   if (Ret && !bDestroy && WndPrev->head.pti->ppi != Wnd->head.pti->ppi)
+      Wnd->head.pti->ppi->W32PF_flags |= W32PF_ALLOWFOREGROUNDACTIVATE;
    UserDerefObjectCo(WndPrev);
    return Ret;
 }
@@ -734,10 +736,10 @@ IntSetWindowPlacement(PWND Wnd, WINDOWPLACEMENT *wpl, UINT Flags)
    }
    else if (Wnd->style & WS_MAXIMIZE )
    {
-      if (Flags & PLACE_MAX)
+      if ((Flags & PLACE_MAX) && !EMPTYPOINT(Wnd->InternalPos.MaxPos))
       {
          co_WinPosSetWindowPos(Wnd, HWND_TOP,
-                               wpl->ptMaxPosition.x, wpl->ptMaxPosition.y, 0, 0,
+                               Wnd->InternalPos.MaxPos.x, Wnd->InternalPos.MaxPos.y, 0, 0,
                                SWP_NOSIZE | SWP_Flags);
          Wnd->InternalPos.flags |= WPF_MAXINIT;
       }
@@ -1573,6 +1575,81 @@ WinPosBatchAddOwnedGroups(PWINPOS_BATCH Batch, HWND *List, PWND Owner, PWND Skip
    }
 }
 
+static PWND FASTCALL
+WinPosRootOwner(PWND Window, BOOL bSkipTopmost)
+{
+   PWND Root = Window, Owner;
+   UINT Depth;
+
+   for (Depth = 0; Depth < 64; Depth++)
+   {
+      Owner = Root->spwndOwner;
+      if (!Owner || Owner->spwndParent != Window->spwndParent || (bSkipTopmost && (Owner->ExStyle & WS_EX_TOPMOST)))
+         break;
+      Root = Owner;
+   }
+   return Root;
+}
+
+static BOOL FASTCALL
+WinPosIsOwnedBy(PWND Window, PWND Owner)
+{
+   UINT Depth;
+
+   for (Depth = 0; Window && Depth < 64; Depth++, Window = Window->spwndOwner)
+   {
+      if (Window == Owner)
+         return TRUE;
+   }
+   return FALSE;
+}
+
+static UINT FASTCALL
+WinPosListIndex(HWND *List, PWND Window)
+{
+   UINT i;
+
+   for (i = 0; List[i]; i++)
+   {
+      if (List[i] == UserHMGetHandle(Window))
+         break;
+   }
+   return i;
+}
+
+static VOID FASTCALL
+WinPosBatchAddPathGroups(PWINPOS_BATCH Batch, HWND *List, PWND Window, UINT Pivot, BOOL bSkipTopmost)
+{
+   PWND Chain[64], Child;
+   UINT Depth = 1, k, i;
+
+   Chain[0] = Window;
+   while (Depth < ARRAYSIZE(Chain) && Chain[Depth - 1]->spwndOwner &&
+          Chain[Depth - 1]->spwndOwner->spwndParent == Window->spwndParent &&
+          !(bSkipTopmost && (Chain[Depth - 1]->spwndOwner->ExStyle & WS_EX_TOPMOST)))
+   {
+      Chain[Depth] = Chain[Depth - 1]->spwndOwner;
+      Depth++;
+   }
+
+   for (k = Depth - 1; k > 0; k--)
+   {
+      for (i = 0; List[i] && i < Pivot; i++)
+      {
+         Child = ValidateHwndNoErr(List[i]);
+         if (!Child || Child == Chain[k - 1] || Child->spwndOwner != Chain[k] ||
+             (bSkipTopmost && (Child->ExStyle & WS_EX_TOPMOST)))
+         {
+            continue;
+         }
+         WinPosBatchAddOwnerGroup(Batch, List, Child, NULL, bSkipTopmost, 1);
+      }
+   }
+   WinPosBatchAddOwnerGroup(Batch, List, Window, NULL, bSkipTopmost, 0);
+   for (k = 1; k < Depth; k++)
+      WinPosBatchAddOwnerGroup(Batch, List, Chain[k], Chain[k - 1], bSkipTopmost, 0);
+}
+
 static BOOL FASTCALL
 WinPosHasTopmostOwned(PWND Window)
 {
@@ -1671,6 +1748,7 @@ WinPosBatchAddRequest(PWINPOS_BATCH Batch, PWND Window, HWND hwndInsertAfter, IN
    BOOL bSkipTopmost = FALSE;
    BOOL bKeepPlace = FALSE;
    BOOL bAfterTopmost = FALSE;
+   BOOL bPathGroups = FALSE;
    PWND InsAfterWnd;
 
    if (hwndGroupAfter == (HWND)0xffff)
@@ -1732,8 +1810,41 @@ WinPosBatchAddRequest(PWINPOS_BATCH Batch, PWND Window, HWND hwndInsertAfter, IN
    else if (hwndGroupAfter != HWND_BOTTOM)
       bSkipTopmost = !(Window->ExStyle & WS_EX_TOPMOST);
 
+   if (bKeepPlace)
+   {
+      PWND Root = WinPosRootOwner(Window, TRUE), Prev;
+      BOOL bOwns = (Root == Window);
+
+      for (Prev = Window->spwndParent->spwndChild; Prev && !bOwns; Prev = Prev->spwndNext)
+         bOwns = (Prev->spwndOwner == Window);
+      for (Prev = Window->spwndPrev; Prev && WinPosIsOwnedBy(Prev, Root); Prev = Prev->spwndPrev)
+         ;
+      if (Prev != Window->spwndPrev && !bOwns)
+      {
+         HWND hwndPrev = UserHMGetHandle(Window->spwndPrev);
+
+         ExFreePoolWithTag(List, USERTAG_WINDOWLIST);
+         Entry = WinPosBatchAdd(Batch, Window);
+         if (Entry)
+            WinPosBatchSetRequest(Entry, hwndPrev, x, y, cx, cy, flags);
+         return;
+      }
+      if (Prev != Window->spwndPrev)
+      {
+         for (Prev = Window->spwndParent->spwndChild; Prev && !WinPosIsOwnedBy(Prev, Root); Prev = Prev->spwndNext)
+            ;
+         Prev = Prev ? Prev->spwndPrev : NULL;
+      }
+      hwndGroupAfter = (!Prev || (Prev->ExStyle & WS_EX_TOPMOST)) ? HWND_TOP : UserHMGetHandle(Prev);
+   }
+
    First = Batch->Count;
-   if (hwndGroupAfter == HWND_BOTTOM)
+   if (bKeepPlace)
+   {
+      WinPosBatchAddPathGroups(Batch, List, Window, WinPosListIndex(List, Window), TRUE);
+      bPathGroups = TRUE;
+   }
+   else if (hwndGroupAfter == HWND_BOTTOM)
    {
       PWND Chain[64];
       UINT Depth = 1, k;
@@ -1754,12 +1865,18 @@ WinPosBatchAddRequest(PWINPOS_BATCH Batch, PWND Window, HWND hwndInsertAfter, IN
             WinPosBatchAdd(Batch, Chain[k]);
       }
    }
+   else if (!hwndBand && hwndGroupAfter != HWND_TOP && !(Window->ExStyle & WS_EX_TOPMOST) &&
+            (InsAfterWnd = ValidateHwndNoErr(hwndGroupAfter)))
+   {
+      WinPosBatchAddPathGroups(Batch, List, Window, WinPosListIndex(List, InsAfterWnd), bSkipTopmost);
+      bPathGroups = TRUE;
+   }
    else
    {
       WinPosBatchAddOwnerGroup(Batch, List, Window, NULL, bSkipTopmost, 0);
    }
    GroupEnd = Batch->Count;
-   if (!bKeepPlace &&
+   if (!bPathGroups &&
        (hwndGroupAfter == HWND_TOP || hwndGroupAfter == HWND_TOPMOST || hwndGroupAfter == HWND_NOTOPMOST ||
         (hwndGroupAfter != HWND_BOTTOM && !(Window->ExStyle & WS_EX_TOPMOST))))
    {
@@ -1779,13 +1896,16 @@ WinPosBatchAddRequest(PWINPOS_BATCH Batch, PWND Window, HWND hwndInsertAfter, IN
    }
    ExFreePoolWithTag(List, USERTAG_WINDOWLIST);
 
-   if (bKeepPlace)
+   if (hwndGroupAfter == HWND_BOTTOM && Batch->Entries[First].Window != Window)
    {
-      PWND Prev;
+      PWND Last;
 
-      for (Prev = Window->spwndPrev; Prev && WinPosBatchHasFrom(Batch, First, Prev); Prev = Prev->spwndPrev)
+      for (Last = Window->spwndParent->spwndChild; Last && Last->spwndNext; Last = Last->spwndNext)
          ;
-      hwndGroupAfter = (!Prev || (Prev->ExStyle & WS_EX_TOPMOST)) ? HWND_TOP : UserHMGetHandle(Prev);
+      while (Last && WinPosBatchHasFrom(Batch, First, Last))
+         Last = Last->spwndPrev;
+      if (Last && !(Last->ExStyle & WS_EX_TOPMOST))
+         hwndGroupAfter = UserHMGetHandle(Last);
    }
    else if (hwndBand == HWND_NOTOPMOST)
    {
@@ -2085,6 +2205,14 @@ ForceNCPaintErase(PWND Wnd, HRGN hRgn, PREGION pRgn)
    }
 }
 
+static BOOL FASTCALL
+IntImeFollowsWindow(PWND Window)
+{
+    PWND pwndFocus = gptiCurrent->MessageQueue ? gptiCurrent->MessageQueue->spwndFocus : NULL;
+
+    return Window && pwndFocus && (pwndFocus == Window || IntIsChildWindow(Window, pwndFocus));
+}
+
 VOID FASTCALL IntImeWindowPosChanged(VOID)
 {
     HWND *phwnd;
@@ -2255,8 +2383,8 @@ co_WinPosBatchApply(PWINPOS_ENTRY Entry)
             (SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER))
       {
          VisBefore = CompositionSurfaceBefore ? VIS_ComputeRedirectedRegion(Window, FALSE) :
-                     VIS_ComputeVisibleRegion(Window, FALSE, FALSE,
-                                              (Window->style & WS_CLIPSIBLINGS) ? TRUE : FALSE);
+                     IntCompositionComputeVisibleRegion(Window, FALSE, FALSE,
+                                                        (Window->style & WS_CLIPSIBLINGS) ? TRUE : FALSE);
 
          if ( VisBefore != NULL &&
               REGION_Complexity(VisBefore) == NULLREGION )
@@ -2273,7 +2401,7 @@ co_WinPosBatchApply(PWINPOS_ENTRY Entry)
          if ((WinPos.flags & (SWP_NOSIZE | SWP_FRAMECHANGED)) != SWP_NOSIZE)
          {
              VisBeforeJustClient = CompositionSurfaceBefore ? VIS_ComputeRedirectedRegion(Window, TRUE) :
-                 VIS_ComputeVisibleRegion(Window, TRUE, FALSE,
+                 IntCompositionComputeVisibleRegion(Window, TRUE, FALSE,
                  (Window->style & WS_CLIPSIBLINGS) ? TRUE : FALSE);
 
              if ( VisBeforeJustClient != NULL &&
@@ -2389,7 +2517,7 @@ co_WinPosBatchApply(PWINPOS_ENTRY Entry)
          if ((Window->style & WS_POPUP) && (Window->ExStyle & WS_EX_APPWINDOW))
          {
             co_IntShellHookNotify(HSHELL_WINDOWCREATED, (WPARAM)UserHMGetHandle(Window), 0);
-            if (!(WinPos.flags & SWP_NOACTIVATE) && Window->head.pti->MessageQueue->spwndActive == Window)
+            if (Window->head.pti->MessageQueue->spwndActive == Window)
                UpdateShellHook(Window);
          }
       }
@@ -2400,7 +2528,7 @@ co_WinPosBatchApply(PWINPOS_ENTRY Entry)
          if (!UserIsDesktopWindow(Window))
          {
             co_IntShellHookNotify(HSHELL_WINDOWCREATED, (WPARAM)UserHMGetHandle(Window), 0);
-            if (!(WinPos.flags & SWP_NOACTIVATE) && Window->head.pti->MessageQueue->spwndActive == Window)
+            if (Window->head.pti->MessageQueue->spwndActive == Window)
                UpdateShellHook(Window);
          }
       }
@@ -2477,8 +2605,8 @@ co_WinPosBatchApply(PWINPOS_ENTRY Entry)
    {
       /* Determine the new visible region */
       VisAfter = bComposited ? VIS_ComputeRedirectedRegion(Window, FALSE) :
-                 VIS_ComputeVisibleRegion(Window, FALSE, FALSE,
-                                          (Window->style & WS_CLIPSIBLINGS) ? TRUE : FALSE);
+                 IntCompositionComputeVisibleRegion(Window, FALSE, FALSE,
+                                                    (Window->style & WS_CLIPSIBLINGS) ? TRUE : FALSE);
 
       if ( VisAfter != NULL &&
            REGION_Complexity(VisAfter) == NULLREGION )
@@ -2947,7 +3075,8 @@ co_WinPosBatchChanged(PWINPOS_ENTRY Entry)
    {
       /* A live move can produce hundreds of position changes. The tracking
        * loop sends one update after the final position has been selected. */
-      if (IS_IMM_MODE() && !(gptiCurrent->TIF_flags & TIF_MOVESIZETRACKING))
+      if (IS_IMM_MODE() && !(gptiCurrent->TIF_flags & TIF_MOVESIZETRACKING) &&
+          IntImeFollowsWindow(ValidateHwndNoErr(WinPos.hwnd)))
           IntImeWindowPosChanged();
    }
 
@@ -3210,7 +3339,6 @@ co_WinPosSendSizeMove(PWND Wnd, BOOL ForceRestored)
     else if (Wnd->style & WS_MINIMIZE)
     {
         wParam = SIZE_MINIMIZED;
-        lParam = 0;
     }
 
     co_IntSendSystemMessageNoWait(UserHMGetHandle(Wnd), WM_SIZE, wParam, lParam);
@@ -3420,14 +3548,68 @@ void IntForceMinimizeWindow(PWND pWnd)
         co_WinPosActivateOtherWindow(pWnd);
 }
 
+BOOL FASTCALL
+co_WinPosUpdateMaximized(PWND Wnd)
+{
+   POINT Size, Pos;
+
+   ASSERT_REFS_CO(Wnd);
+   if ((Wnd->style & (WS_MAXIMIZE | WS_MINIMIZE | WS_CHILD)) != WS_MAXIMIZE)
+      return FALSE;
+   co_WinPosGetMinMaxInfo(Wnd, &Size, &Pos, NULL, NULL);
+   return co_WinPosSetWindowPos(Wnd, NULL, Pos.x, Pos.y, Size.x, Size.y, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+VOID FASTCALL
+IntUpdateMaximizedWindows(PWND DesktopWindow)
+{
+   HWND *List;
+   PWND Child;
+   ULONG i;
+
+   List = IntWinListChildren(DesktopWindow);
+   if (!List)
+      return;
+   for (i = 0; List[i]; i++)
+   {
+      Child = UserGetWindowObject(List[i]);
+      if (Child && (Child->style & (WS_MAXIMIZE | WS_MINIMIZE | WS_CHILD)) == WS_MAXIMIZE)
+         co_IntSendMessageNoWait(List[i], WM_ASYNC_UPDATEMAXIMIZED, 0, 0);
+   }
+   ExFreePoolWithTag(List, USERTAG_WINDOWLIST);
+}
+
 /*
    ShowWindow does not set SWP_FRAMECHANGED!!! Fix wine msg test_SetParent:WmSetParentSeq_2:23 wParam bits!
  */
+static PWND
+IntMinimizeNextActive(PWND Wnd, PWND Active)
+{
+   PWND Desktop = UserGetDesktopWindow();
+   PWND Child;
+
+   ASSERT(Wnd != NULL);
+   if (Desktop == NULL)
+      return NULL;
+   for (Child = Desktop->spwndChild; Child != NULL; Child = Child->spwndNext)
+   {
+      if (Child == Active)
+         continue;
+      if (Child == Wnd)
+         return Wnd;
+      if (!(Child->ExStyle & WS_EX_TOOLWINDOW) && can_activate_window(Child))
+         return Child;
+   }
+   return NULL;
+}
+
 BOOLEAN FASTCALL
 co_WinPosShowWindow(PWND Wnd, INT Cmd)
 {
    BOOLEAN WasVisible;
    UINT Swp = 0, EventMsg = 0;
+   PWND MinimizeNext = NULL;
+   USER_REFERENCE_ENTRY NextRef;
    RECTL NewPos = {0, 0, 0, 0};
    BOOLEAN ShowFlag;
    LONG style;
@@ -3510,7 +3692,11 @@ co_WinPosShowWindow(PWND Wnd, INT Cmd)
             if (Cmd != SW_SHOWMINIMIZED)
             {
                Swp |= SWP_NOACTIVATE;
-               if ((style & (WS_CHILD | WS_POPUP)) != WS_CHILD) Swp |= SWP_NOZORDER;
+               if ((style & (WS_CHILD | WS_POPUP)) != WS_CHILD &&
+                   ((style & WS_MINIMIZE) || (Wnd->ExStyle & WS_EX_TOPMOST)))
+               {
+                  Swp |= SWP_NOZORDER;
+               }
             }
             if (!(style & WS_MINIMIZE))
             {
@@ -3652,6 +3838,15 @@ co_WinPosShowWindow(PWND Wnd, INT Cmd)
       Swp |= SWP_NOACTIVATE;
    }
 
+   if ((Cmd == SW_MINIMIZE || Cmd == SW_FORCEMINIMIZE) && (Swp & SWP_STATECHANGED) &&
+       UserIsDesktopWindow(Wnd->spwndParent) && pti->MessageQueue == gpqForeground &&
+       Wnd != pti->MessageQueue->spwndActive)
+   {
+      MinimizeNext = IntMinimizeNextActive(Wnd, pti->MessageQueue->spwndActive);
+      if (MinimizeNext != NULL)
+         UserRefObjectCo(MinimizeNext, &NextRef);
+   }
+
    if (IsChildVisible(Wnd) || Swp & SWP_STATECHANGED)
    {
        TRACE("Child is Vis %s or State changed %s. ShowFlag %s Swp %04x\n",
@@ -3659,7 +3854,7 @@ co_WinPosShowWindow(PWND Wnd, INT Cmd)
              (ShowFlag ? "TRUE" : "FALSE"),LOWORD(Swp));
    co_WinPosSetWindowPos( Wnd,
                           ((Swp & SWP_STATECHANGED) && Cmd != SW_SHOWMINIMIZED &&
-                           (Wnd->style & (WS_CHILD | WS_MINIMIZE)) == (WS_CHILD | WS_MINIMIZE)) ? HWND_BOTTOM :
+                           (Wnd->style & WS_MINIMIZE) && !(Wnd->ExStyle & WS_EX_TOPMOST)) ? HWND_BOTTOM :
                           0 != (Wnd->ExStyle & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_TOP,
                           NewPos.left,
                           NewPos.top,
@@ -3684,7 +3879,14 @@ co_WinPosShowWindow(PWND Wnd, INT Cmd)
     * window isn't compositable, or it is already redirected). */
    IntCompositionOnWindowCreate(Wnd);
 
-   if ((Cmd == SW_HIDE) || (Cmd == SW_MINIMIZE))
+   if (MinimizeNext != NULL)
+   {
+      if (MinimizeNext != Wnd && can_activate_window(MinimizeNext) && !(MinimizeNext->state2 & WNDS2_INDESTROY))
+         co_WinPosSetOtherForegroundWindow(MinimizeNext);
+      UserDerefObjectCo(MinimizeNext);
+   }
+
+   if ((Cmd == SW_HIDE) || (Cmd == SW_MINIMIZE) || (Cmd == SW_FORCEMINIMIZE))
    {
       if ( Wnd == pti->MessageQueue->spwndActive && pti->MessageQueue == IntGetFocusMessageQueue()  )
       {

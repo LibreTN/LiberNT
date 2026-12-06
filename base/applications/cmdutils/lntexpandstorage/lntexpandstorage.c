@@ -42,6 +42,7 @@
 #define MOUNTED_DEVICES_KEY         L"SYSTEM\\MountedDevices"
 #define MOUNTED_DEVICES_WAIT_MS     5000
 #define MBR_UNIQUE_ID_SIZE          12
+#define STORAGE_LOCK_NAME           L"Global\\LiberNTExpandStorage"
 
 typedef struct _DISK_CONTEXT
 {
@@ -56,6 +57,8 @@ typedef struct _BCD_DEVICE_VALUE
     DWORD Size;
     BYTE Data[BCD_MAX_DEVICE_SIZE];
 } BCD_DEVICE_VALUE;
+
+static HANDLE StorageLock;
 
 static void
 Print(const char* Format, ...)
@@ -122,6 +125,66 @@ DeviceRead(void* Context, uint64_t Offset, uint32_t Length, void* Buffer)
     }
 
     return 1;
+}
+
+static int
+DeviceWrite(void* Context, uint64_t Offset, uint32_t Length, const void* Buffer)
+{
+    DISK_CONTEXT* Disk = (DISK_CONTEXT*)Context;
+    LARGE_INTEGER Position;
+    DWORD Transferred;
+
+    if ((Offset % Disk->SectorSize) != 0 || (Length % Disk->SectorSize) != 0 || Length > SCRATCH_SIZE)
+        return 0;
+
+    memcpy(Disk->Scratch, Buffer, Length);
+    Position.QuadPart = (LONGLONG)Offset;
+    if (!SetFilePointerEx(Disk->Handle, Position, NULL, FILE_BEGIN))
+        return 0;
+    if (!WriteFile(Disk->Handle, Disk->Scratch, Length, &Transferred, NULL))
+        return 0;
+
+    return Transferred == Length;
+}
+
+static void
+ReleaseStorageLock(void)
+{
+    BOOL Released;
+
+    if (!StorageLock)
+        return;
+
+    Released = ReleaseMutex(StorageLock);
+    if (!Released)
+        Print("lntexpandstorage: cannot release the storage lock (error %lu)\n", GetLastError());
+    CloseHandle(StorageLock);
+    StorageLock = NULL;
+}
+
+static BOOL
+AcquireStorageLock(void)
+{
+    DWORD Wait;
+
+    StorageLock = CreateMutexExW(NULL, STORAGE_LOCK_NAME, 0, SYNCHRONIZE);
+    if (!StorageLock)
+    {
+        Print("lntexpandstorage: cannot create the storage lock (error %lu)\n", GetLastError());
+        return FALSE;
+    }
+
+    Wait = WaitForSingleObject(StorageLock, INFINITE);
+    if (Wait != WAIT_OBJECT_0 && Wait != WAIT_ABANDONED)
+    {
+        Print("lntexpandstorage: cannot wait for the storage lock (error %lu)\n", GetLastError());
+        CloseHandle(StorageLock);
+        StorageLock = NULL;
+        return FALSE;
+    }
+
+    atexit(ReleaseStorageLock);
+    return TRUE;
 }
 
 static HANDLE
@@ -922,6 +985,9 @@ main(int argc, char* argv[])
         }
     }
 
+    if (!AcquireStorageLock())
+        return 1;
+
     if (!HaveDrive)
     {
         if (!QuerySystemDrive(&DriveNumber, &SystemPartition))
@@ -1024,6 +1090,12 @@ main(int argc, char* argv[])
           (unsigned long long)Plan.OldClusters,
           (unsigned long long)Plan.NewClusters,
           Plan.ClusterSize);
+    for (Index = 0; Index < (int)Plan.StaleGptCount; Index++)
+    {
+        Print("  %-22s sector %llu (outside every partition, erased first)\n",
+              "leftover GPT header",
+              (unsigned long long)Plan.StaleGptLba[Index]);
+    }
 
     if (DryRun)
     {
@@ -1056,6 +1128,22 @@ main(int argc, char* argv[])
         VirtualFree(Disk.Scratch, 0, MEM_RELEASE);
         CloseHandle(Disk.Handle);
         return 1;
+    }
+
+    if (Plan.StaleGptCount != 0)
+    {
+        Device.Write = DeviceWrite;
+        Status = ExpandEraseStaleGpt(&Device, &Plan);
+        Device.Write = NULL;
+        if (Status != EXPAND_OK)
+        {
+            Print("lntexpandstorage: cannot erase the leftover GPT header: %s (error %lu)\n",
+                  ExpandStatusText(Status),
+                  GetLastError());
+            VirtualFree(Disk.Scratch, 0, MEM_RELEASE);
+            CloseHandle(Disk.Handle);
+            return 1;
+        }
     }
 
     if (Plan.RewritePartitionTable)

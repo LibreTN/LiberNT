@@ -56,8 +56,7 @@ PspSendJobMessageLocked(
     _In_ BOOLEAN Quota)
 {
     PAGED_CODE();
-
-    UNREFERENCED_PARAMETER(Quota);
+    ASSERT(ExIsResourceAcquiredSharedLite(&Job->JobLock));
 
     if (Job->CompletionPort == NULL) return STATUS_SUCCESS;
 
@@ -66,7 +65,7 @@ PspSendJobMessageLocked(
                              CompletionValue,
                              STATUS_SUCCESS,
                              Message,
-                             TRUE);
+                             Quota);
 }
 
 /*
@@ -424,6 +423,9 @@ PspDeleteJob(
 
     PAGED_CODE();
 
+    ASSERT(IsListEmpty(&Job->ProcessListHead));
+    ASSERT(IsListEmpty(&Job->ChildJobListHead));
+
     KeEnterCriticalRegion();
     ExAcquireResourceExclusiveLite(&PspJobListLock, TRUE);
     if (Job->JobLinks.Flink != NULL) RemoveEntryList(&Job->JobLinks);
@@ -468,6 +470,7 @@ PspTerminateJobObject(
 
     UNREFERENCED_PARAMETER(AccessMode);
 
+    /* FIXME: Terminating is written here and cleared below but never read, so concurrent NtTerminateJobObject calls are not serialised by it */
     KeEnterCriticalRegion();
     ExAcquireResourceExclusiveLite(&Job->JobLock, TRUE);
     Job->Terminating = TRUE;
@@ -558,7 +561,7 @@ PspAssignProcessToJob(
     {
         ExAcquireResourceSharedLite(&Job->JobLock, TRUE);
 
-        if (Job->CloseDone || Job->DisallowNewProcesses)
+        if (Job->DisallowNewProcesses)
         {
             Status = STATUS_INVALID_PARAMETER;
         }
@@ -997,56 +1000,82 @@ PspSetJobUiRestrictions(
 
 /* SYSTEM CALLS ***************************************************************/
 
+static
 NTSTATUS
-NTAPI
-NtCreateJobObject(
-    _Out_ PHANDLE JobHandle,
-    _In_ ACCESS_MASK DesiredAccess,
-    _In_opt_ POBJECT_ATTRIBUTES ObjectAttributes)
+PspProbeHandleOutput(
+    _In_ KPROCESSOR_MODE PreviousMode,
+    _In_ PHANDLE HandleOutput)
 {
-    KPROCESSOR_MODE PreviousMode = ExGetPreviousMode();
-    PEPROCESS Current = PsGetCurrentProcess();
-    HANDLE Handle;
+    if (PreviousMode == KernelMode)
+        return STATUS_SUCCESS;
+
+    _SEH2_TRY
+    {
+        ProbeForWriteHandle(HandleOutput);
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        _SEH2_YIELD(return _SEH2_GetExceptionCode());
+    }
+    _SEH2_END;
+
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+PspStoreHandleOutput(
+    _In_ KPROCESSOR_MODE PreviousMode,
+    _Out_ PHANDLE HandleOutput,
+    _In_ HANDLE Handle,
+    _In_ NTSTATUS SuccessStatus)
+{
+    NTSTATUS Status = SuccessStatus;
+
+    if (PreviousMode == KernelMode)
+    {
+        *HandleOutput = Handle;
+        return Status;
+    }
+
+    _SEH2_TRY
+    {
+        *HandleOutput = Handle;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Status = _SEH2_GetExceptionCode();
+    }
+    _SEH2_END;
+
+    return Status;
+}
+
+static
+NTSTATUS
+PspCreateJob(
+    _In_ KPROCESSOR_MODE PreviousMode,
+    _In_opt_ POBJECT_ATTRIBUTES ObjectAttributes,
+    _Out_ PEJOB *NewJob)
+{
     NTSTATUS Status;
     PEJOB Job;
 
-    PAGED_CODE();
+    Status = ObCreateObject(PreviousMode, PsJobType, ObjectAttributes, PreviousMode, NULL,
+                            sizeof(*Job), 0, 0, (PVOID *)&Job);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
-    if (PreviousMode != KernelMode)
-    {
-        _SEH2_TRY
-        {
-            ProbeForWriteHandle(JobHandle);
-        }
-        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-        {
-            _SEH2_YIELD(return _SEH2_GetExceptionCode());
-        }
-        _SEH2_END;
-    }
-
-    Status = ObCreateObject(PreviousMode,
-                            PsJobType,
-                            ObjectAttributes,
-                            PreviousMode,
-                            NULL,
-                            sizeof(EJOB),
-                            0,
-                            0,
-                            (PVOID*)&Job);
-    if (!NT_SUCCESS(Status)) return Status;
-
-    RtlZeroMemory(Job, sizeof(EJOB));
-
-    InitializeListHead(&Job->ProcessListHead);
+    RtlZeroMemory(Job, sizeof(*Job));
     InitializeListHead(&Job->JobLinks);
-    InitializeListHead(&Job->SiblingJobLinks);
+    InitializeListHead(&Job->ProcessListHead);
     InitializeListHead(&Job->ChildJobListHead);
+    InitializeListHead(&Job->SiblingJobLinks);
     InitializeListHead(&Job->IteratorListHead);
-    ExInitializePushLock(&Job->MemoryLimitsLock);
     KeInitializeEvent(&Job->Event, NotificationEvent, FALSE);
+    ExInitializePushLock(&Job->MemoryLimitsLock);
+    Job->SessionId = MmGetSessionId(PsGetCurrentProcess());
     Job->SchedulingClass = PSP_JOB_SCHEDULING_CLASS_DEFAULT;
-    Job->SessionId = MmGetSessionId(Current);
 
     Status = ExInitializeResourceLite(&Job->JobLock);
     if (!NT_SUCCESS(Status))
@@ -1061,27 +1090,31 @@ NtCreateJobObject(
     ExReleaseResourceLite(&PspJobListLock);
     KeLeaveCriticalRegion();
 
-    Status = ObInsertObject(Job, NULL, DesiredAccess, 0, NULL, &Handle);
-    if (!NT_SUCCESS(Status)) return Status;
+    *NewJob = Job;
+    return STATUS_SUCCESS;
+}
 
-    if (PreviousMode != KernelMode)
-    {
-        _SEH2_TRY
-        {
-            *JobHandle = Handle;
-        }
-        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-        {
-            Status = _SEH2_GetExceptionCode();
-        }
-        _SEH2_END;
-    }
-    else
-    {
-        *JobHandle = Handle;
-    }
+NTSTATUS
+NTAPI
+NtCreateJobObject(
+    _Out_ PHANDLE JobHandle,
+    _In_ ACCESS_MASK DesiredAccess,
+    _In_opt_ POBJECT_ATTRIBUTES ObjectAttributes)
+{
+    KPROCESSOR_MODE PreviousMode = ExGetPreviousMode();
+    HANDLE Handle = NULL;
+    PEJOB Job = NULL;
+    NTSTATUS Status;
 
-    return Status;
+    PAGED_CODE();
+
+    Status = PspProbeHandleOutput(PreviousMode, JobHandle);
+    if (NT_SUCCESS(Status))
+        Status = PspCreateJob(PreviousMode, ObjectAttributes, &Job);
+    if (NT_SUCCESS(Status))
+        Status = ObInsertObject(Job, NULL, DesiredAccess, 0, NULL, &Handle);
+
+    return NT_SUCCESS(Status) ? PspStoreHandleOutput(PreviousMode, JobHandle, Handle, Status) : Status;
 }
 
 NTSTATUS
@@ -1092,51 +1125,16 @@ NtOpenJobObject(
     _In_ POBJECT_ATTRIBUTES ObjectAttributes)
 {
     KPROCESSOR_MODE PreviousMode = ExGetPreviousMode();
-    HANDLE Handle;
+    HANDLE Handle = NULL;
     NTSTATUS Status;
 
     PAGED_CODE();
 
-    if (PreviousMode != KernelMode)
-    {
-        _SEH2_TRY
-        {
-            ProbeForWriteHandle(JobHandle);
-        }
-        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-        {
-            _SEH2_YIELD(return _SEH2_GetExceptionCode());
-        }
-        _SEH2_END;
-    }
+    Status = PspProbeHandleOutput(PreviousMode, JobHandle);
+    if (NT_SUCCESS(Status))
+        Status = ObOpenObjectByName(ObjectAttributes, PsJobType, PreviousMode, NULL, DesiredAccess, NULL, &Handle);
 
-    Status = ObOpenObjectByName(ObjectAttributes,
-                                PsJobType,
-                                PreviousMode,
-                                NULL,
-                                DesiredAccess,
-                                NULL,
-                                &Handle);
-    if (!NT_SUCCESS(Status)) return Status;
-
-    if (PreviousMode != KernelMode)
-    {
-        _SEH2_TRY
-        {
-            *JobHandle = Handle;
-        }
-        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
-        {
-            Status = _SEH2_GetExceptionCode();
-        }
-        _SEH2_END;
-    }
-    else
-    {
-        *JobHandle = Handle;
-    }
-
-    return Status;
+    return NT_SUCCESS(Status) ? PspStoreHandleOutput(PreviousMode, JobHandle, Handle, Status) : Status;
 }
 
 NTSTATUS
@@ -1925,7 +1923,7 @@ NtSetInformationJobObject(
                  JOB_OBJECT_LIMIT_AFFINITY) != 0 &&
                 (Extended.BasicLimitInformation.Affinity == 0 ||
                  (Extended.BasicLimitInformation.Affinity &
-                  ~(ULONG_PTR)KeActiveProcessors) != 0))
+                  ~KeQueryGroupAffinity(0)) != 0))
             {
                 Status = STATUS_INVALID_PARAMETER;
                 break;

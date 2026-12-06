@@ -570,7 +570,7 @@ static void testCertProperties(void)
          CERT_NCRYPT_KEY_HANDLE_PROP_ID, &retrievedHandle, &size);
         ok(ret, "CertGetCertificateContextProperty failed: %08lx\n", GetLastError());
         ok(retrievedHandle == keyContext.hNCryptKey,
-         "Expected handle %Ix, got %Ix\n", keyContext.hNCryptKey, retrievedHandle);
+         "Expected handle %Ix, got %Ix\n", (size_t)keyContext.hNCryptKey, (size_t)retrievedHandle);
         ok(size == sizeof(retrievedHandle),
          "Expected size %Iu, got %lu\n", sizeof(retrievedHandle), size);
 
@@ -4098,6 +4098,15 @@ static void testVerifyRevocation(void)
                                                        sizeof(ocsp_cert_issuer));
     ret = CertVerifyRevocation(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, (void **)&certs[0],
                                0, &revPara, &status);
+#ifdef __REACTOS__
+    if (!ret && GetLastError() == CRYPT_E_REVOCATION_OFFLINE)
+    {
+        skip("The revocation server cannot be reached\n");
+        CertFreeCertificateContext(revPara.pIssuerCert);
+        CertFreeCertificateContext(certs[0]);
+        return;
+    }
+#endif
     ok(ret, "got %08lx\n", GetLastError());
     ok(!status.dwError, "got %08lx\n", status.dwError);
     ok(!status.dwIndex, "got %ld\n", status.dwIndex);

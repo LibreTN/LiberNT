@@ -2663,7 +2663,11 @@ static void test_servicenotify(SC_HANDLE scm_handle, const char *servicename)
     dr = pNotifyServiceStatusChangeW(svc, SERVICE_NOTIFY_STOPPED | SERVICE_NOTIFY_RUNNING, &data.notify);
     ok(dr == ERROR_SUCCESS, "NotifyServiceStatusChangeW failed: %lu\n", dr);
 
+#ifdef __REACTOS__
+    dr = SleepEx(10000, TRUE);
+#else
     dr = SleepEx(100, TRUE);
+#endif
     ok(dr == WAIT_IO_COMPLETION, "Got wrong SleepEx result: %lu\n", dr);
     ok(data.was_called == TRUE, "APC wasn't called\n");
 
@@ -2677,7 +2681,11 @@ static void test_servicenotify(SC_HANDLE scm_handle, const char *servicename)
     dr = pNotifyServiceStatusChangeW(svc, SERVICE_NOTIFY_STOPPED | SERVICE_NOTIFY_RUNNING, &data.notify);
     ok(dr == ERROR_SUCCESS, "NotifyServiceStatusChangeW failed: %lu\n", dr);
 
+#ifdef __REACTOS__
+    dr = SleepEx(10000, TRUE);
+#else
     dr = SleepEx(100, TRUE);
+#endif
     ok(dr == WAIT_IO_COMPLETION, "Got wrong SleepEx result: %lu\n", dr);
     ok(data.was_called == TRUE, "APC wasn't called\n");
 
@@ -2699,7 +2707,11 @@ static void test_servicenotify(SC_HANDLE scm_handle, const char *servicename)
     ok(dr == ERROR_ALREADY_REGISTERED || !dr /* Win8+ */, "wrong error %lu\n", dr);
     if (!dr)
     {
+#ifdef __REACTOS__
+        dr = SleepEx(10000, TRUE);
+#else
         dr = SleepEx(100, TRUE);
+#endif
         ok(dr == WAIT_IO_COMPLETION, "got %lu\n", dr);
         ok(data2.was_called, "APC was not called\n");
     }
@@ -2727,8 +2739,14 @@ static void test_servicenotify(SC_HANDLE scm_handle, const char *servicename)
     br = ControlService(svc, SERVICE_CONTROL_STOP, &status);
     ok(br, "ControlService failed: %lu\n", GetLastError());
 
+#ifdef __REACTOS__
+    dr = dr2 = 0;
+    while (!(data.was_called && data2.was_called) && SleepEx(10000, TRUE) == WAIT_IO_COMPLETION)
+        dr = WAIT_IO_COMPLETION;
+#else
     dr = SleepEx(100, TRUE);
     dr2 = SleepEx(100, TRUE);
+#endif
     ok(dr == WAIT_IO_COMPLETION || dr2 == WAIT_IO_COMPLETION, "Got wrong SleepEx result: %lu\n", dr);
     ok(data.was_called == TRUE, "APC wasn't called\n");
     ok(data2.was_called == TRUE, "APC wasn't called\n");
@@ -2956,6 +2974,7 @@ static void test_EventLog(void)
     DWORD size;
     BOOL ret;
     QUERY_SERVICE_CONFIGA *config;
+    QUERY_SERVICE_CONFIGW *configW;
     SERVICE_STATUS_PROCESS status;
 
     scm_handle = OpenSCManagerA(NULL, NULL, GENERIC_READ);
@@ -2984,6 +3003,7 @@ static void test_EventLog(void)
     ok(!strcmpi(config->lpLoadOrderGroup, "Event Log"), "got %s\n", config->lpLoadOrderGroup);
     ok(config->dwTagId == 0, "Expected 0, got %ld\n", config->dwTagId);
     ok(!config->lpDependencies[0], "lpDependencies is not empty\n");
+    ok(!config->lpDependencies[1], "lpDependencies is not double-null terminated\n");
     ok(!strcmp(config->lpServiceStartName, "LocalSystem") /* XP */ ||
        !strcmp(config->lpServiceStartName, "NT AUTHORITY\\LocalService"),
        "got %s\n", config->lpServiceStartName);
@@ -2992,6 +3012,18 @@ static void test_EventLog(void)
        !strcmp(config->lpDisplayName, "Windows Event Log") /* Vista+ */, "got %s\n", config->lpDisplayName);
 
     free(config);
+
+    SetLastError(0xdeadbeef);
+    ret = QueryServiceConfigW(svc_handle, NULL, 0, &size);
+    ok(!ret, "QueryServiceConfigW should fail\n");
+    ok(GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %lu\n", GetLastError());
+
+    configW = malloc(size);
+    ret = QueryServiceConfigW(svc_handle, configW, size, &size);
+    ok(ret, "QueryServiceConfigW error %lu\n", GetLastError());
+    ok(!configW->lpDependencies[0], "lpDependencies is not empty\n");
+    ok(!configW->lpDependencies[1], "lpDependencies is not double-null terminated\n");
+    free(configW);
 
     memset(&status, 0, sizeof(status));
     size = sizeof(status);

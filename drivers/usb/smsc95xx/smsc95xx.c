@@ -256,6 +256,8 @@ VOID
 SmscAcquireRundownLocked(
     _Inout_ PSMSC_ADAPTER Adapter)
 {
+    ASSERT(Adapter != NULL);
+
     if (InterlockedIncrement(&Adapter->PendingIoCount) == 1)
     {
         KeClearEvent(&Adapter->RemoveEvent);
@@ -1249,6 +1251,41 @@ SmscGenerateFallbackMacAddress(
 }
 
 static
+VOID
+SmscReadNetworkAddress(
+    _Inout_ PSMSC_ADAPTER Adapter)
+{
+    NDIS_CONFIGURATION_OBJECT ConfigObject;
+    NDIS_HANDLE ConfigHandle;
+    NDIS_STATUS Status;
+    PVOID NetworkAddress;
+    UINT Length;
+
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    ASSERT(Adapter->MiniportAdapterHandle != NULL);
+
+    RtlZeroMemory(&ConfigObject, sizeof(ConfigObject));
+    ConfigObject.Header.Type = NDIS_OBJECT_TYPE_CONFIGURATION_OBJECT;
+    ConfigObject.Header.Revision = NDIS_CONFIGURATION_OBJECT_REVISION_1;
+    ConfigObject.Header.Size = NDIS_SIZEOF_CONFIGURATION_OBJECT_REVISION_1;
+    ConfigObject.NdisHandle = Adapter->MiniportAdapterHandle;
+    if (NdisOpenConfigurationEx(&ConfigObject, &ConfigHandle) != NDIS_STATUS_SUCCESS)
+    {
+        return;
+    }
+
+    NdisReadNetworkAddress(&Status, &NetworkAddress, &Length, ConfigHandle);
+    if (Status == NDIS_STATUS_SUCCESS &&
+        Length == SMSC_ETH_ADDRESS_LENGTH &&
+        SmscIsValidMacAddress(NetworkAddress))
+    {
+        RtlCopyMemory(Adapter->CurrentMacAddress, NetworkAddress, SMSC_ETH_ADDRESS_LENGTH);
+    }
+
+    NdisCloseConfiguration(ConfigHandle);
+}
+
+static
 NTSTATUS
 SmscGetMacAddress(
     _Inout_ PSMSC_ADAPTER Adapter)
@@ -1296,6 +1333,7 @@ SmscGetMacAddress(
     RtlCopyMemory(Adapter->CurrentMacAddress,
                   Adapter->PermanentMacAddress,
                   SMSC_ETH_ADDRESS_LENGTH);
+    SmscReadNetworkAddress(Adapter);
     return STATUS_SUCCESS;
 }
 
@@ -2132,6 +2170,8 @@ NDIS_STATUS
 SmscStoppedSendStatusLocked(
     _In_ PSMSC_ADAPTER Adapter)
 {
+    ASSERT(Adapter != NULL);
+
     if (Adapter->Halting)
     {
         return NDIS_STATUS_FAILURE;
@@ -2156,6 +2196,9 @@ SmscDetachActiveSendLocked(
     PNET_BUFFER_LIST Nbl;
 
     Nbl = Adapter->TxActiveNbl;
+
+    ASSERT(Adapter != NULL);
+
     if (!Nbl)
     {
         return NULL;
@@ -2284,6 +2327,9 @@ SmscRxResubmitDpc(
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(Arg1);
     UNREFERENCED_PARAMETER(Arg2);
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+
     (VOID)SmscStartBulkRead((PSMSC_ADAPTER)Context);
     SmscReleaseRundown((PSMSC_ADAPTER)Context);
 }
@@ -2300,6 +2346,9 @@ SmscInterruptResubmitDpc(
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(Arg1);
     UNREFERENCED_PARAMETER(Arg2);
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+
     (VOID)SmscStartInterruptRead((PSMSC_ADAPTER)Context);
     SmscReleaseRundown((PSMSC_ADAPTER)Context);
 }
@@ -3871,7 +3920,7 @@ SmscMiniportInitializeEx(
         goto Cleanup;
     }
 
-    DPRINT1("SMSC95XX: VID %04x PID %04x ID_REV %08lx initialized, MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
+    DPRINT("SMSC95XX: VID %04x PID %04x ID_REV %08lx initialized, MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
             Adapter->DeviceDescriptor->idVendor,
             Adapter->DeviceDescriptor->idProduct,
             Adapter->DeviceIdRevision,

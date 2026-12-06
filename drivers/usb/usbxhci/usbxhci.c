@@ -6,7 +6,7 @@
 
 #include "usbxhci.h"
 #if defined(_M_ARM64)
-#include <reactos/arm64/sysreg.h>
+#include <libernt/arm64/sysreg.h>
 #endif
 
 /*
@@ -28,6 +28,15 @@ static VOID XHCI_ReleaseSpinLock(_Inout_ PKSPIN_LOCK SpinLock, _In_ KIRQL OldIrq
     if (OldIrql < HIGH_LEVEL)
         KeReleaseSpinLock(SpinLock, OldIrql);
 }
+
+#if DBG
+static inline BOOLEAN XHCI_IsLockIrql(VOID)
+{
+    KIRQL Irql = KeGetCurrentIrql();
+
+    return Irql == DISPATCH_LEVEL || Irql == HIGH_LEVEL;
+}
+#endif
 
 #undef KeAcquireSpinLock
 #undef KeReleaseSpinLock
@@ -259,6 +268,7 @@ static MPSTATUS XHCI_ResetController(PXHCI_EXTENSION Extension);
 static BOOLEAN XHCI_WaitForRegisterBits(volatile ULONG *Reg, ULONG Mask, BOOLEAN WaitSet, ULONG TimeoutUs);
 static VOID XHCI_HandleControllerError(PXHCI_EXTENSION Extension, ULONG PendingStatus);
 static VOID XHCI_HandleCommandTimeout(PXHCI_EXTENSION Extension, PXHCI_COMMAND_CONTEXT CommandContext);
+static BOOLEAN XHCI_AbortCommand(PXHCI_EXTENSION Extension);
 static VOID XHCI_GetRegistryParameters(PXHCI_EXTENSION Extension);
 static BOOLEAN XHCI_ValidateContextLayout(PXHCI_EXTENSION Extension);
 static VOID NTAPI XHCI_RH_GetRootHubData(PVOID MiniPortExtension, PVOID RootHubData);
@@ -743,8 +753,14 @@ static VOID NTAPI XHCI_Ep0BringupCallback(IN PVOID MiniportExtension,
 static VOID NTAPI XHCI_Ep0BringupWorker(IN PVOID Context);
 static VOID XHCI_DrainDeferredTransferCompletions(PXHCI_EXTENSION Extension);
 static VOID XHCI_FlushDeferredCompletionsForSlot(PXHCI_EXTENSION Extension, UCHAR SlotId);
+static VOID XHCI_CompleteDeferredTransfer(PXHCI_EXTENSION Extension, PXHCI_TRANSFER Transfer,
+                                          USBD_STATUS TransferStatus);
 static VOID XHCI_CompleteDeferredTransferLocked(PXHCI_EXTENSION Extension, PXHCI_TRANSFER Transfer,
                                                 USBD_STATUS TransferStatus);
+static VOID NTAPI XHCI_DeferredDrainDpc(PKDPC Dpc,
+                                        PVOID DeferredContext,
+                                        PVOID SystemArg1,
+                                        PVOID SystemArg2);
 #define XHCI_EP0_STALL_HELD 1
 #define XHCI_EP0_STALL_HELD_SUBMIT_REFUSED 2
 typedef struct _XHCI_EP0_RESET_LIST
@@ -823,6 +839,7 @@ static ULONG XHCI_CalculateAverageTrbLength(PUSBPORT_ENDPOINT_PROPERTIES Endpoin
                                             ULONG EndpointType,
                                             ULONG MaxPacketSize);
 static MEMORY_CACHING_TYPE XHCI_GetDmaCacheType(PXHCI_EXTENSION Extension);
+static ULONGLONG XHCI_GetDmaHighestAddress(PXHCI_EXTENSION Extension);
 static PXHCI_DEVICE_SLOT XHCI_FindSlotByAddress(PXHCI_EXTENSION Extension, USHORT DeviceAddress);
 static PXHCI_DEVICE_SLOT XHCI_FindSlotByPort(PXHCI_EXTENSION Extension, USHORT PortNumber);
 static PXHCI_DEVICE_SLOT XHCI_FindSlotByTopology(PXHCI_EXTENSION Extension, PUSBPORT_ENDPOINT_PROPERTIES EndpointProperties);
@@ -1541,9 +1558,6 @@ XHCI_ConfigurePortLpm(
     _Inout_ PXHCI_EXTENSION Extension,
     _In_ USHORT Port)
 {
-    ULONG U1Timeout;
-    ULONG U2Timeout;
-
     if (!Extension)
         return;
 
@@ -1555,22 +1569,8 @@ XHCI_ConfigurePortLpm(
     if (!XHCI_PortIsSuperSpeed(Extension, Port))
         return;
 
-    /*
-     * Use the hardware-advertised maximum exit latencies from HCS3 as a
-     * conservative baseline for per-port U1/U2 timeouts.  These fields
-     * describe the host controller's contribution; the actual link exit
-     * latencies also depend on downstream hubs and devices, but larger
-     * timeout values are always safe (they simply reduce LPM aggressiveness).
-     */
-    U1Timeout = Extension->MaxU1ExitLatency;
-    U2Timeout = Extension->MaxU2ExitLatency;
-
-    if (U1Timeout > 0xFF)
-        U1Timeout = 0xFF;
-    if (U2Timeout > 0xFFFF)
-        U2Timeout = 0xFFFF;
-
-    XHCI_SetPortLpmTimeouts(Extension, Port, U1Timeout, U2Timeout);
+    /* TODO: U1/U2 need SET_SEL, per-device exit latencies, the slot Max Exit Latency and no-LPM device quirks; until then timeouts of 0 keep them disabled */
+    XHCI_SetPortLpmTimeouts(Extension, Port, 0, 0);
 }
 
 static
@@ -1664,68 +1664,6 @@ XHCI_ResumePorts(
     }
 
     XHCI_ConfigureAllPortsLpm(Extension);
-}
-
-static
-VOID
-XHCI_ApplyEndpointLpmPolicy(
-    _Inout_ PXHCI_EXTENSION Extension,
-    _In_ const USBPORT_ENDPOINT_PROPERTIES *EndpointProperties)
-{
-    ULONG LpmInfo;
-    ULONG U1Timeout;
-    ULONG U2Timeout;
-    UCHAR U1ExitLatency;
-    USHORT U2ExitLatency;
-    BOOLEAN AllowU1;
-    BOOLEAN AllowU2;
-
-    if (!Extension || !EndpointProperties)
-        return;
-
-    if (EndpointProperties->DeviceSpeed != UsbSuperSpeed)
-        return;
-
-    LpmInfo = EndpointProperties->Reserved3;
-    if ((LpmInfo & USBPORT_EP_LPM_VALID) == 0)
-        return;
-
-    if (Extension->Quirks & XHCI_QUIRK_LIMIT_U1U2)
-        return;
-
-    if (Extension->MaxU1ExitLatency == 0 && Extension->MaxU2ExitLatency == 0)
-        return;
-
-    AllowU1 = (LpmInfo & USBPORT_EP_LPM_ALLOW_U1) != 0;
-    AllowU2 = (LpmInfo & USBPORT_EP_LPM_ALLOW_U2) != 0;
-    U1ExitLatency = (UCHAR)((LpmInfo & USBPORT_EP_LPM_U1_MASK) >> USBPORT_EP_LPM_U1_SHIFT);
-    U2ExitLatency = (USHORT)((LpmInfo & USBPORT_EP_LPM_U2_MASK) >> USBPORT_EP_LPM_U2_SHIFT);
-
-    U1Timeout = 0;
-    U2Timeout = 0;
-
-    if (AllowU1 && Extension->MaxU1ExitLatency != 0)
-    {
-        U1Timeout = (U1ExitLatency != 0) ? U1ExitLatency : 1;
-        if (U1Timeout > Extension->MaxU1ExitLatency)
-            U1Timeout = Extension->MaxU1ExitLatency;
-        if (U1Timeout > 0xFF)
-            U1Timeout = 0xFF;
-    }
-
-    if (AllowU2 && Extension->MaxU2ExitLatency != 0)
-    {
-        U2Timeout = (U2ExitLatency != 0) ? U2ExitLatency : 1;
-        if (U2Timeout > Extension->MaxU2ExitLatency)
-            U2Timeout = Extension->MaxU2ExitLatency;
-        if (U2Timeout > 0xFFFF)
-            U2Timeout = 0xFFFF;
-    }
-
-    XHCI_SetPortLpmTimeouts(Extension,
-                            EndpointProperties->PortNumber,
-                            U1Timeout,
-                            U2Timeout);
 }
 
 static
@@ -2264,6 +2202,8 @@ BOOLEAN
 XHCI_HasActiveTransfersLocked(
     _In_ PXHCI_ENDPOINT Endpoint)
 {
+    ASSERT(XHCI_IsLockIrql());
+
     if (!Endpoint)
         return FALSE;
 
@@ -2279,6 +2219,8 @@ XHCI_GetActiveTransferHeadLocked(
     _In_ PXHCI_ENDPOINT Endpoint)
 {
     PLIST_ENTRY Entry;
+
+    ASSERT(XHCI_IsLockIrql());
 
     if (!Endpoint)
         return NULL;
@@ -2300,6 +2242,8 @@ VOID
 XHCI_UpdateActiveTransferHeadLocked(
     _Inout_ PXHCI_ENDPOINT Endpoint)
 {
+    ASSERT(XHCI_IsLockIrql());
+
     if (!Endpoint)
         return;
 
@@ -2313,6 +2257,8 @@ XHCI_IsTransferActiveLocked(
     _In_opt_ PXHCI_TRANSFER Transfer)
 {
     PLIST_ENTRY Entry;
+
+    ASSERT(XHCI_IsLockIrql());
 
     if (!Endpoint || !Transfer)
         return FALSE;
@@ -2339,6 +2285,8 @@ XHCI_InsertActiveTransferLocked(
     _Inout_ PXHCI_ENDPOINT Endpoint,
     _Inout_ PXHCI_TRANSFER Transfer)
 {
+    ASSERT(XHCI_IsLockIrql());
+
     if (!Endpoint || !Transfer)
         return;
 
@@ -2359,6 +2307,8 @@ XHCI_RemoveActiveTransferLocked(
     _Inout_ PXHCI_TRANSFER Transfer)
 {
     PLIST_ENTRY Entry;
+
+    ASSERT(XHCI_IsLockIrql());
 
     if (!Endpoint || !Transfer)
         return;
@@ -2416,6 +2366,8 @@ VOID
 XHCI_ClearActiveTransfersLocked(
     _Inout_ PXHCI_ENDPOINT Endpoint)
 {
+    ASSERT(XHCI_IsLockIrql());
+
     if (!Endpoint)
         return;
 
@@ -2453,6 +2405,8 @@ XHCI_FindActiveTransferByEventLocked(
     PXHCI_TRANSFER RangeMatch = NULL;
 
     UNREFERENCED_PARAMETER(CompletionCode);
+
+    ASSERT(XHCI_IsLockIrql());
 
     if (!Endpoint)
         return NULL;
@@ -3035,15 +2989,7 @@ XHCI_AllocateStreamResources(
 
         LowAddress.QuadPart = 0;
         BoundaryAddress.QuadPart = 0;
-        if (Extension && Extension->Supports64Bit &&
-            !(Extension->Quirks & XHCI_QUIRK_FORCE_32BIT_DMA))
-        {
-            HighAddress.QuadPart = 0xFFFFFFFFFFFFFFFFULL;
-        }
-        else
-        {
-            HighAddress.QuadPart = 0xFFFFFFFFULL;
-        }
+        HighAddress.QuadPart = (LONGLONG)XHCI_GetDmaHighestAddress(Extension);
 
         StreamCtxBuffer = MmAllocateContiguousMemorySpecifyCache(AllocationSize,
                                                                 LowAddress,
@@ -3185,7 +3131,27 @@ XHCI_GetDmaCacheType(
     if (Extension && (Extension->Quirks & XHCI_QUIRK_NON_COHERENT_DMA))
         return MmNonCached;
 
-    return MmNonCached;
+    return MmCached;
+}
+
+static ULONGLONG
+XHCI_GetDmaHighestAddress(
+    _In_ PXHCI_EXTENSION Extension)
+{
+    ULONGLONG Highest;
+    ULONG Width;
+
+    ASSERT(Extension != NULL);
+    Highest = (Extension->Supports64Bit && !(Extension->Quirks & XHCI_QUIRK_FORCE_32BIT_DMA)) ?
+              0xFFFFFFFFFFFFFFFFULL : 0xFFFFFFFFULL;
+    if (!Extension->Resources)
+        return Highest;
+
+    Width = (ULONG)((Extension->Resources->Reserved & USBPORT_RES_DMA_WIDTH_MASK) >> USBPORT_RES_DMA_WIDTH_SHIFT);
+    ASSERT(Width < 64);
+    if (Width != 0 && Width < 64 && ((1ULL << Width) - 1) < Highest)
+        Highest = (1ULL << Width) - 1;
+    return Highest;
 }
 
 static MPSTATUS
@@ -3227,15 +3193,7 @@ XHCI_AllocateTransferRing(
 
     LowAddress.QuadPart = 0;
     SkipBytes.QuadPart = 0;
-    if (Extension && Extension->Supports64Bit &&
-        !(Extension->Quirks & XHCI_QUIRK_FORCE_32BIT_DMA))
-    {
-        HighAddress.QuadPart = 0xFFFFFFFFFFFFFFFFULL;
-    }
-    else
-    {
-        HighAddress.QuadPart = 0xFFFFFFFFULL;
-    }
+    HighAddress.QuadPart = (LONGLONG)XHCI_GetDmaHighestAddress(Extension);
 
     XHCI_ASSERT_PASSIVE("XHCI_AllocateTransferRing before MmAllocateContiguousMemorySpecifyCache");
     XHCI_LOG_IRQL("AllocateTransferRing before MmAllocateContiguousMemorySpecifyCache");
@@ -3255,6 +3213,7 @@ XHCI_AllocateTransferRing(
     RtlZeroMemory(Buffer, Length);
     Ring->Base = Buffer;
     Ring->PhysicalAddress = MmGetPhysicalAddress(Buffer);
+    ASSERT((ULONGLONG)Ring->PhysicalAddress.QuadPart + Length - 1 <= XHCI_GetDmaHighestAddress(Extension));
 
     LinkTrb = &Ring->Base[TrbCount - 1];
     LinkTrb->Parameter1 = (ULONG)(Ring->PhysicalAddress.QuadPart & 0xFFFFFFFF);
@@ -3422,7 +3381,7 @@ XHCI_FindSlotByTopology(
     for (SlotIndex = 1; SlotIndex <= Extension->MaxSlots && SlotIndex <= XHCI_MAX_SLOTS; SlotIndex++)
     {
         PXHCI_DEVICE_SLOT Slot = &Extension->DeviceSlots[SlotIndex];
-        if (!Slot->InUse)
+        if (!Slot->InUse || Slot->UsbDeviceAddress != 0)
             continue;
 
         if (Slot->RouteString == RouteString && Slot->RootPortNumber == RootPort)
@@ -4713,11 +4672,8 @@ XHCI_SgListBouncedByHal(
 
         Physical = MmGetPhysicalAddress((PUCHAR)SgList->MappedSystemVa +
                                         SgList->SgElement[Index].SgOffset);
-        if ((Physical.QuadPart >> 32) != 0 &&
-            (SgList->SgElement[Index].SgPhysicalAddress.QuadPart >> 32) == 0)
-        {
+        if (Physical.QuadPart != SgList->SgElement[Index].SgPhysicalAddress.QuadPart)
             return TRUE;
-        }
     }
 
     return FALSE;
@@ -4732,7 +4688,7 @@ XHCI_UsesNonCoherentBounce(
     if (!(Extension->Quirks & XHCI_QUIRK_NON_COHERENT_DMA))
         return FALSE;
 
-    return !(XHCI_Requires32BitDma(Extension) && XHCI_SgListBouncedByHal(SgList));
+    return !XHCI_SgListBouncedByHal(SgList);
 }
 
 static
@@ -4965,7 +4921,7 @@ XHCI_PrepareBounceBuffer(
     }
 
     Lowest.QuadPart = 0;
-    Highest.QuadPart = XHCI_Requires32BitDma(Extension) ? 0xFFFFFFFFull : 0xFFFFFFFFFFFFFFFFull;
+    Highest.QuadPart = (LONGLONG)XHCI_GetDmaHighestAddress(Extension);
     Boundary.QuadPart = 0;
 
     CacheType = XHCI_GetDmaCacheType(Extension);
@@ -5169,7 +5125,7 @@ XHCI_InitBouncePool(
     KeInitializeSpinLock(&Extension->BounceBufferLock);
 
     Low.QuadPart = 0;
-    High.QuadPart = XHCI_Requires32BitDma(Extension) ? 0xFFFFFFFFull : 0xFFFFFFFFFFFFFFFFull;
+    High.QuadPart = (LONGLONG)XHCI_GetDmaHighestAddress(Extension);
     Boundary.QuadPart = 0;
     CacheType = XHCI_GetDmaCacheType(Extension);
 
@@ -5190,6 +5146,9 @@ XHCI_InitBouncePool(
     if (Extension->BouncePoolBase)
     {
         PHYSICAL_ADDRESS Base = MmGetPhysicalAddress(Extension->BouncePoolBase);
+
+        ASSERT((ULONGLONG)Base.QuadPart + (ULONGLONG)Extension->BounceBufferSize * XHCI_BOUNCE_POOL_SLOTS - 1 <=
+               XHCI_GetDmaHighestAddress(Extension));
 
         for (Index = 0; Index < XHCI_BOUNCE_POOL_SLOTS; Index++)
         {
@@ -6302,14 +6261,14 @@ XHCI_ServiceEventRing(
 
     if (!Extension || !Extension->RuntimeRegisters ||
         !Extension->EventRing || Extension->EventRingTrbCount == 0 ||
-        Extension->FatalError)
+        !Extension->EventTicketOnCpu || Extension->FatalError)
         return;
 
     PassiveResets.Count = 0;
     KeAcquireSpinLock(&Extension->EventRingLock, &OldIrql);
     Frozen = (OldIrql == HIGH_LEVEL);
     Cpu = KeGetCurrentProcessorNumberEx(NULL);
-    ASSERT(Cpu < MAXIMUM_PROCESSORS);
+    ASSERT(Cpu < Extension->EventTicketCpuCount);
 
     /*
      * Clear IMAN.IP before consuming events. If it is cleared after ERDP.EHB,
@@ -6552,19 +6511,19 @@ XHCI_WaitForClaimedEvents(
     ULONG Self;
     ULONG Count;
 
-    if (KeGetCurrentIrql() == HIGH_LEVEL)
+    if (KeGetCurrentIrql() == HIGH_LEVEL || !Extension->EventTicketOnCpu)
         return;
 
     KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
     Self = KeGetCurrentProcessorNumberEx(NULL);
-    ASSERT(Self < MAXIMUM_PROCESSORS);
+    ASSERT(Self < Extension->EventTicketCpuCount);
     ASSERT(Extension->EventTicketOnCpu[Self] == 0);
 
     KeAcquireSpinLockAtDpcLevel(&Extension->EventRingLock);
     Snapshot = (ULONG)Extension->EventClaimTicket;
     KeReleaseSpinLockFromDpcLevel(&Extension->EventRingLock);
 
-    Count = min((ULONG)KeNumberProcessors, (ULONG)MAXIMUM_PROCESSORS);
+    Count = Extension->EventTicketCpuCount;
     for (Cpu = 0; Cpu < Count; Cpu++)
     {
         if (Cpu == Self)
@@ -7330,6 +7289,9 @@ XHCI_HandleCommandCompletion(
              SlotId,
              CommandPointer);
 
+    if (!CommandContext && CompletionCode == XHCI_COMPLETION_COMMAND_RING_STOPPED)
+        return;
+
     /* Log ALL command completions, especially errors */
     if (CommandContext)
     {
@@ -7669,6 +7631,8 @@ XHCI_TransferPollDpc(
     UNREFERENCED_PARAMETER(SystemArg1);
     UNREFERENCED_PARAMETER(SystemArg2);
 
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+
     if (!Extension)
         return;
 
@@ -7772,7 +7736,7 @@ XHCI_QueueDeferredTransferCompletion(
 
 static
 VOID
-XHCI_CompleteDeferredTransferLocked(
+XHCI_CompleteDeferredTransfer(
     _Inout_ PXHCI_EXTENSION Extension,
     _Inout_ PXHCI_TRANSFER Transfer,
     _In_ USBD_STATUS TransferStatus)
@@ -7780,12 +7744,17 @@ XHCI_CompleteDeferredTransferLocked(
     PXHCI_ENDPOINT Endpoint;
     PUSBPORT_TRANSFER_PARAMETERS TransferParameters;
     ULONG BytesTransferred;
+
     BOOLEAN IsIsochronous;
+
+    ASSERT(Extension != NULL);
+    ASSERT(Transfer != NULL);
 
     Endpoint = Transfer->Endpoint;
     TransferParameters = Transfer->TransferParameters;
     BytesTransferred = Transfer->BytesTransferred;
     IsIsochronous = Transfer->IsIsochronous;
+
     if (!Endpoint || !TransferParameters)
         return;
 
@@ -7795,6 +7764,10 @@ XHCI_CompleteDeferredTransferLocked(
         return;
     }
 
+    /* The usbport completion callback re-enters the miniport submit path, which
+     * acquires DeferredTransferLock; it must therefore run with that lock NOT
+     * held. Every caller detaches Transfer from the deferred list first, so the
+     * transfer is owned by us here and needs no lock. */
     if (IsIsochronous && XhciRegPacket.UsbPortCompleteIsoTransfer)
     {
         XhciRegPacket.UsbPortCompleteIsoTransfer(Extension, Endpoint, TransferParameters, BytesTransferred);
@@ -7803,6 +7776,21 @@ XHCI_CompleteDeferredTransferLocked(
     {
         XhciRegPacket.UsbPortCompleteTransfer(Extension, Endpoint, TransferParameters, TransferStatus, BytesTransferred);
     }
+}
+
+static
+VOID
+XHCI_CompleteDeferredTransferLocked(
+    _Inout_ PXHCI_EXTENSION Extension,
+    _Inout_ PXHCI_TRANSFER Transfer,
+    _In_ USBD_STATUS TransferStatus)
+{
+    /* FIXME: callers here still invoke the usbport completion callback with
+     * DeferredTransferLock held; these are the cold cancel/flush/teardown paths.
+     * The hot drain path uses XHCI_CompleteDeferredTransfer with the lock
+     * released. */
+    ASSERT(XHCI_IsLockIrql());
+    XHCI_CompleteDeferredTransfer(Extension, Transfer, TransferStatus);
 }
 
 static
@@ -7860,6 +7848,16 @@ XHCI_DrainDeferredTransferCompletions(
     if (!Extension || Extension->FatalError || Extension->StoppingOrRemoved)
         return;
 
+    /* Run the completion callbacks non-re-entrantly. A usbport completion
+     * callback below resubmits the next transfer, whose submit path can call
+     * back into this drain; only the outermost drain runs, and its loop re-reads
+     * the list so any completion queued by a callback is still processed. This
+     * bounds the kernel stack: on a USB-backed boot volume an NtCreateFile drives
+     * a synchronous FS -> storage -> USB submit chain, and completing+resubmitting
+     * inline on top of it overflows the 24 KB kernel stack (bugcheck 0x7F). */
+    if (InterlockedCompareExchange(&Extension->DeferredDrainActive, 1, 0) != 0)
+        return;
+
     for (;;)
     {
         PXHCI_TRANSFER Transfer;
@@ -7875,9 +7873,33 @@ XHCI_DrainDeferredTransferCompletions(
         Transfer = CONTAINING_RECORD(RemoveHeadList(&Extension->DeferredTransferList), XHCI_TRANSFER, ListEntry);
         TransferStatus = Transfer->UsbdStatus;
         InitializeListHead(&Transfer->ListEntry);
-        XHCI_CompleteDeferredTransferLocked(Extension, Transfer, TransferStatus);
         KeReleaseSpinLock(&Extension->DeferredTransferLock, OldIrql);
+
+        /* Lock released: the callback re-enters the submit path (same lock). */
+        XHCI_CompleteDeferredTransfer(Extension, Transfer, TransferStatus);
     }
+
+    InterlockedExchange(&Extension->DeferredDrainActive, 0);
+}
+
+static
+VOID
+NTAPI
+XHCI_DeferredDrainDpc(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID DeferredContext,
+    _In_opt_ PVOID SystemArg1,
+    _In_opt_ PVOID SystemArg2)
+{
+    PXHCI_EXTENSION Extension = (PXHCI_EXTENSION)DeferredContext;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArg1);
+    UNREFERENCED_PARAMETER(SystemArg2);
+
+    /* Transfer completions deferred by XHCI_PollEndpoint run here, on the DPC
+     * stack, instead of inline on usbport's deep transfer-submit stack. */
+    XHCI_DrainDeferredTransferCompletions(Extension);
 }
 
 static
@@ -9322,7 +9344,7 @@ XHCI_InitializeScratchpads(
     if (Extension->ScratchpadCount == 0)
     {
         Extension->Dcbaa[0] = 0;
-
+        return MP_STATUS_SUCCESS;
     }
 
     BufferBase = Extension->ScratchpadBuffersPhysical.QuadPart;
@@ -10354,15 +10376,7 @@ XHCI_BuildCommonBufferLayout(
             MEMORY_CACHING_TYPE CacheType = XHCI_GetDmaCacheType(Extension);
 
             Low.QuadPart = 0;
-            if (Extension && Extension->Supports64Bit &&
-                !(Extension->Quirks & XHCI_QUIRK_FORCE_32BIT_DMA))
-            {
-                High.QuadPart = 0xFFFFFFFFFFFFFFFFULL;
-            }
-            else
-            {
-                High.QuadPart = 0xFFFFFFFFULL;
-            }
+            High.QuadPart = (LONGLONG)XHCI_GetDmaHighestAddress(Extension);
             Skip.QuadPart = 0;
 
             /*
@@ -11024,7 +11038,7 @@ XHCI_SendCommand(
      *
      * The polling is bounded to prevent excessive DPC time:
      * - Standard commands: max 5ms at DISPATCH_LEVEL
-     * - RESET_EP/SET_DEQ: max 50ms (hardware may need 10-25ms)
+     * - RESET_EP/SET_DEQ/CONFIG_EP: max 50ms (hardware may need 10-25ms)
      * - Total iterations = timeout_ms * 1000 / XHCI_COMMAND_POLL_INTERVAL_US
      */
     if (!Extension)
@@ -11054,7 +11068,9 @@ XHCI_SendCommand(
          * - 5ms timeout = 100 iterations max
          * - 50ms timeout = 1000 iterations max
          */
-        if (TrbType == XHCI_TRB_TYPE_RESET_EP || TrbType == XHCI_TRB_TYPE_SET_DEQ)
+        if (TrbType == XHCI_TRB_TYPE_RESET_EP ||
+            TrbType == XHCI_TRB_TYPE_SET_DEQ ||
+            TrbType == XHCI_TRB_TYPE_CONFIG_EP)
         {
             if (EffectiveTimeout > 50)
                 EffectiveTimeout = 50;
@@ -11308,19 +11324,21 @@ XHCI_WaitForCommandCompletion(
             XHCI_ServiceEventRing(Extension, TRUE, FALSE);
             XHCI_DrainDeferredTransferCompletions(Extension);
             if (CommandContext->Completed)
-            {
                 DPRINT1("usbxhci: command completed after manual event ring drain\n");
-                goto CheckCompletion;
-            }
         }
 
-        if (Irql <= PASSIVE_LEVEL)
-            XHCI_HandleCommandTimeout(Extension, CommandContext);
-        Result = MP_STATUS_HW_ERROR;
-        goto Exit;
+        if (!CommandContext->Completed && Irql <= PASSIVE_LEVEL)
+            (VOID)XHCI_AbortCommand(Extension);
+
+        if (!CommandContext->Completed)
+        {
+            if (Irql <= PASSIVE_LEVEL)
+                XHCI_HandleCommandTimeout(Extension, CommandContext);
+            Result = MP_STATUS_HW_ERROR;
+            goto Exit;
+        }
     }
 
-CheckCompletion:
     KeMemoryBarrier();
     if (SlotIdOut)
         *SlotIdOut = CommandContext->SlotId;
@@ -11399,6 +11417,39 @@ XHCI_DebugEndpointsRunning(
     }
 
     return FALSE;
+}
+
+/* xHCI 4.6.1.2: abort the executing command and stop the ring; only CRCR's low dword is written, the pointer stays untouched */
+static
+BOOLEAN
+XHCI_AbortCommand(
+    _Inout_ PXHCI_EXTENSION Extension)
+{
+    volatile ULONG *CrcrLow = &Extension->OperationalRegisters->CrCrLow;
+    BOOLEAN Pending;
+    KIRQL OldIrql;
+
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+
+    if (!(XHCI_READ_REGISTER_ULONG(CrcrLow) & XHCI_CRCR_CRR))
+        return FALSE;
+
+    KeAcquireSpinLock(&Extension->CommandLock, &OldIrql);
+    XHCI_WRITE_REGISTER_ULONG(CrcrLow, (ULONG)(XHCI_GetCommandRingPointer(Extension) & ~0x3FULL) | XHCI_CRCR_CA);
+    KeReleaseSpinLock(&Extension->CommandLock, OldIrql);
+
+    if (!XHCI_WaitForRegisterBits(CrcrLow, XHCI_CRCR_CRR, FALSE, XHCI_WAIT_HALT_US))
+        return FALSE;
+
+    XHCI_ServiceEventRing(Extension, TRUE, FALSE);
+    XHCI_DrainDeferredTransferCompletions(Extension);
+
+    KeAcquireSpinLock(&Extension->CommandLock, &OldIrql);
+    Pending = !IsListEmpty(&Extension->CommandContextList);
+    KeReleaseSpinLock(&Extension->CommandLock, OldIrql);
+    if (Pending)
+        XHCI_RingCommandDoorbell(Extension);
+    return TRUE;
 }
 
 static
@@ -13696,7 +13747,6 @@ XHCI_PerformEndpointOpen(PXHCI_EXTENSION Extension,
     XHCI_InitEndpointTransferState(XhciEndpoint);
     XhciEndpoint->Extension = Extension;
     XhciEndpoint->EndpointProperties = *EndpointProperties;
-    XHCI_ApplyEndpointLpmPolicy(Extension, EndpointProperties);
     IsDefaultPipe = (EndpointProperties->EndpointAddress == 0 &&
                      EndpointProperties->TransferType == USBPORT_TRANSFER_TYPE_CONTROL);
 
@@ -14386,11 +14436,23 @@ XHCI_StartController(PVOID MiniPortExtension,
         return MP_STATUS_NO_RESOURCES;
     }
 
+    if (!Extension->EventTicketOnCpu)
+    {
+        Extension->EventTicketCpuCount = KeQueryMaximumProcessorCountEx(ALL_PROCESSOR_GROUPS);
+        Extension->EventTicketOnCpu = ExAllocatePoolZero(NonPagedPool,
+                                                         Extension->EventTicketCpuCount * sizeof(LONG),
+                                                         XHCI_TAG);
+        if (!Extension->EventTicketOnCpu)
+            return MP_STATUS_NO_RESOURCES;
+    }
+
     KeInitializeSpinLock(&Extension->CommandLock);
     KeInitializeSpinLock(&Extension->EventRingLock);
     InitializeListHead(&Extension->CommandContextList);
     KeInitializeSpinLock(&Extension->DeferredTransferLock);
     InitializeListHead(&Extension->DeferredTransferList);
+    KeInitializeDpc(&Extension->DeferredDrainDpc, XHCI_DeferredDrainDpc, Extension);
+    Extension->DeferredDrainActive = 0;
 
     HcsParams1 = XHCI_READ_REGISTER_ULONG(&Extension->CapabilityRegisters->HcsParams1);
     HcsParams2 = XHCI_READ_REGISTER_ULONG(&Extension->CapabilityRegisters->HcsParams2);
@@ -14622,7 +14684,6 @@ XHCI_StartController(PVOID MiniPortExtension,
         return Status;
 
     XHCI_ProgramInterrupterState(Extension);
-    XHCI_EnableInterrupts(Extension);
 
     Status = XHCI_RunController(Extension);
     if (Status != MP_STATUS_SUCCESS)
@@ -14653,7 +14714,6 @@ XHCI_StartController(PVOID MiniPortExtension,
             return Status;
 
         XHCI_ProgramInterrupterState(Extension);
-        XHCI_EnableInterrupts(Extension);
 
         Status = XHCI_RunController(Extension);
         if (Status != MP_STATUS_SUCCESS)
@@ -14696,7 +14756,6 @@ XHCI_StartController(PVOID MiniPortExtension,
             return Status;
 
         XHCI_ProgramInterrupterState(Extension);
-        XHCI_EnableInterrupts(Extension);
 
         Status = XHCI_RunController(Extension);
         if (Status != MP_STATUS_SUCCESS)
@@ -14774,6 +14833,12 @@ XHCI_StopController(PVOID MiniPortExtension,
     KeAcquireSpinLock(&Extension->WorkerRundownLock, &OldIrql);
     InterlockedExchange(&Extension->StoppingOrRemoved, 1);
     KeReleaseSpinLock(&Extension->WorkerRundownLock, OldIrql);
+
+    /* The deferred-completion drain DPC may be queued; remove it and flush so it
+     * cannot run against a torn-down extension. StoppingOrRemoved is set, so any
+     * drain still in flight returns without touching the controller. */
+    KeRemoveQueueDpc(&Extension->DeferredDrainDpc);
+    KeFlushQueuedDpcs();
 
     KeAcquireSpinLock(&Extension->TransferPollLock, &OldIrql);
     if (Extension->TransferPollScheduled != 0 &&
@@ -14923,6 +14988,14 @@ XHCI_StopController(PVOID MiniPortExtension,
     Extension->EventRingDequeueIndex = 0;
     Extension->EventRingCycleState = 0;
     Extension->EventRingDequeuePointer = 0;
+    if (Extension->EventTicketOnCpu)
+    {
+        volatile LONG *Tickets = Extension->EventTicketOnCpu;
+
+        XHCI_WaitForClaimedEvents(Extension);
+        Extension->EventTicketOnCpu = NULL;
+        ExFreePoolWithTag((PVOID)Tickets, XHCI_TAG);
+    }
     Extension->ErstTable = NULL;
     Extension->ErstTablePhysical.QuadPart = 0;
     Extension->ErstEntryCount = 0;
@@ -16105,13 +16178,26 @@ XHCI_PollEndpoint(PVOID MiniPortExtension,
     PXHCI_EXTENSION Extension = (PXHCI_EXTENSION)MiniPortExtension;
     UNREFERENCED_PARAMETER(EndpointHandle);
 
-    if (!Extension || Extension->FatalError)
+    if (!Extension || Extension->FatalError || Extension->StoppingOrRemoved)
         return;
 
+    /* usbport calls PollEndpoint from inside its transfer-submit path. Running
+     * transfer-completion callbacks inline here resubmits the next transfer
+     * deeper on an already-deep FS -> storage -> USB submit stack and overflows
+     * the 24 KB kernel stack (bugcheck 0x7F) on a USB-backed boot volume.
+     * Discover and queue completions, then drain them on the DPC (shallow
+     * stack) rather than on this caller's stack. */
     if (XHCI_EventRingHasPendingTrb(Extension))
-        XHCI_ServiceEventRing(Extension, FALSE, TRUE);
-    else
+        XHCI_ServiceEventRing(Extension, FALSE, FALSE);
+
+    /* The frozen crash owner polls at HIGH_LEVEL on its own stack: a DPC queued now could never run before it gives up. */
+    if (KeGetCurrentIrql() == HIGH_LEVEL)
+    {
         XHCI_DrainDeferredTransferCompletions(Extension);
+        return;
+    }
+
+    KeInsertQueueDpc(&Extension->DeferredDrainDpc, NULL, NULL);
 }
 
 static VOID NTAPI

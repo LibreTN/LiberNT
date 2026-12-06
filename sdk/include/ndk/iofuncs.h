@@ -81,6 +81,50 @@ IoReportHalResourceUsage(
 );
 
 NTKERNELAPI
+NTSTATUS
+NTAPI
+IoSetIoPriorityHintIntoThread(
+    _In_ PETHREAD Thread,
+    _In_ IO_PRIORITY_HINT PriorityHint
+);
+
+NTKERNELAPI
+NTSTATUS
+NTAPI
+IoSetIoPriorityHintIntoFileObject(
+    _In_ PFILE_OBJECT FileObject,
+    _In_ IO_PRIORITY_HINT PriorityHint
+);
+
+NTKERNELAPI
+NTSTATUS
+NTAPI
+IoAdjustStackSizeForRedirection(
+    _In_ PDEVICE_OBJECT SourceDevice,
+    _In_ PDEVICE_OBJECT TargetDevice,
+    _Out_opt_ PCHAR SourceDeviceStackSizeIncrement
+);
+
+NTKERNELAPI
+NTSTATUS
+NTAPI
+IoPropagateIrpExtension(
+    _In_ PIRP SourceIrp,
+    _Inout_ PIRP TargetIrp,
+    _In_ ULONG Flags
+);
+
+NTKERNELAPI
+NTSTATUS
+NTAPI
+IoPropagateIrpExtensionEx(
+    _In_ PIRP SourceIrp,
+    _Inout_ PIRP TargetIrp,
+    _In_ LONGLONG Offset,
+    _In_ ULONG Flags
+);
+
+NTKERNELAPI
 ULONG
 NTAPI
 IoPnPDeliverServicePowerNotification(
@@ -99,15 +143,15 @@ NTSTATUS
 NTAPI
 NtAddBootEntry(
     _In_ PBOOT_ENTRY BootEntry,
-    _In_ ULONG Id
+    _Out_opt_ PULONG Id
 );
 
 NTSYSCALLAPI
 NTSTATUS
 NTAPI
 NtAddDriverEntry(
-    _In_ PEFI_DRIVER_ENTRY BootEntry,
-    _In_ ULONG Id
+    _In_ PEFI_DRIVER_ENTRY DriverEntry,
+    _Out_opt_ PULONG Id
 );
 
 NTSYSCALLAPI
@@ -134,6 +178,22 @@ NtCancelSynchronousIoFile(
     _In_ HANDLE ThreadHandle,
     _In_opt_ PIO_STATUS_BLOCK IoRequestToCancel,
     _Out_ PIO_STATUS_BLOCK IoStatusBlock
+);
+
+NTSYSCALLAPI
+NTSTATUS
+NTAPI
+NtCopyFileChunk(
+    _In_ HANDLE SourceHandle,
+    _In_ HANDLE DestHandle,
+    _In_opt_ HANDLE Event,
+    _Out_ PIO_STATUS_BLOCK IoStatusBlock,
+    _In_ ULONG Length,
+    _In_ PLARGE_INTEGER SourceOffset,
+    _In_ PLARGE_INTEGER DestOffset,
+    _In_opt_ PULONG SourceKey,
+    _In_opt_ PULONG DestKey,
+    _In_ ULONG Flags
 );
 
 __kernel_entry
@@ -241,16 +301,16 @@ NTSYSCALLAPI
 NTSTATUS
 NTAPI
 NtEnumerateBootEntries(
-    _In_ PVOID Buffer,
-    _In_ PULONG BufferLength
+    _Out_writes_bytes_opt_(*BufferLength) PVOID Buffer,
+    _Inout_ PULONG BufferLength
 );
 
 NTSYSCALLAPI
 NTSTATUS
 NTAPI
 NtEnumerateDriverEntries(
-    _In_ PVOID Buffer,
-    _In_ PULONG BufferLength
+    _Out_writes_bytes_opt_(*BufferLength) PVOID Buffer,
+    _Inout_ PULONG BufferLength
 );
 
 NTSYSCALLAPI
@@ -361,7 +421,9 @@ NtNotifyChangeDirectoryFile(
 typedef enum _DIRECTORY_NOTIFY_INFORMATION_CLASS
 {
     DirectoryNotifyInformation = 1,
-    DirectoryNotifyExtendedInformation
+    DirectoryNotifyExtendedInformation,
+    DirectoryNotifyFullInformation = 3,
+    DirectoryNotifyMaximumInformation = 4,
 } DIRECTORY_NOTIFY_INFORMATION_CLASS, *PDIRECTORY_NOTIFY_INFORMATION_CLASS;
 #endif
 
@@ -414,24 +476,24 @@ NtQueryAttributesFile(
 NTSTATUS
 NTAPI
 NtQueryDriverEntryOrder(
-    _In_ PULONG Ids,
-    _In_ PULONG Count
+    _Out_writes_opt_(*Count) PULONG Ids,
+    _Inout_ PULONG Count
 );
 
 NTSYSCALLAPI
 NTSTATUS
 NTAPI
 NtQueryBootEntryOrder(
-    _In_ PULONG Ids,
-    _In_ PULONG Count
+    _Out_writes_opt_(*Count) PULONG Ids,
+    _Inout_ PULONG Count
 );
 
 NTSYSCALLAPI
 NTSTATUS
 NTAPI
 NtQueryBootOptions(
-    _In_ PBOOT_OPTIONS BootOptions,
-    _In_ PULONG BootOptionsLength
+    _Out_writes_bytes_opt_(*BootOptionsLength) PBOOT_OPTIONS BootOptions,
+    _Inout_ PULONG BootOptionsLength
 );
 
 __kernel_entry
@@ -613,8 +675,8 @@ NTSYSCALLAPI
 NTSTATUS
 NTAPI
 NtSetBootEntryOrder(
-    _In_ PULONG Ids,
-    _In_ PULONG Count
+    _In_reads_(Count) PULONG Ids,
+    _In_ ULONG Count
 );
 
 NTSYSCALLAPI
@@ -628,8 +690,8 @@ NtSetBootOptions(
 NTSTATUS
 NTAPI
 NtSetDriverEntryOrder(
-    _In_ PULONG Ids,
-    _In_ PULONG Count
+    _In_reads_(Count) PULONG Ids,
+    _In_ ULONG Count
 );
 
 NTSYSCALLAPI
@@ -703,10 +765,10 @@ NTSYSCALLAPI
 NTSTATUS
 NTAPI
 NtTranslateFilePath(
-    PFILE_PATH InputFilePath,
-    ULONG OutputType,
-    PFILE_PATH OutputFilePath,
-    ULONG OutputFilePathLength
+    _In_ PFILE_PATH InputFilePath,
+    _In_ ULONG OutputType,
+    _Out_writes_bytes_opt_(*OutputFilePathLength) PFILE_PATH OutputFilePath,
+    _Inout_opt_ PULONG OutputFilePathLength
 );
 
 NTSYSCALLAPI
@@ -763,8 +825,8 @@ NTSYSAPI
 NTSTATUS
 NTAPI
 ZwAddBootEntry(
-    _In_ PUNICODE_STRING EntryName,
-    _In_ PUNICODE_STRING EntryValue
+    _In_ PBOOT_ENTRY BootEntry,
+    _Out_opt_ PULONG Id
 );
 
 NTSYSAPI
@@ -850,8 +912,7 @@ NTSYSAPI
 NTSTATUS
 NTAPI
 ZwDeleteBootEntry(
-    _In_ PUNICODE_STRING EntryName,
-    _In_ PUNICODE_STRING EntryValue
+    _In_ ULONG Id
 );
 
 NTSYSAPI

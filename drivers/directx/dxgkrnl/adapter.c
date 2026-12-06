@@ -52,6 +52,7 @@
 /* dxgkrnl_private.h includes NDEBUG, <debug.h>, and "debug.h" via PCH. */
 #include "dxgkrnl_private.h"
 #include "vidmm.h"
+#include "init_data_core.h"
 #include "vidsch.h"
 #include "present.h"
 #include "pnp.h"
@@ -64,15 +65,17 @@
 #include <ndk/exfuncs.h>
 #include <ndk/mmfuncs.h>
 #include "adapter_start_core.h"
+#include "stopscreen_core.h"
 
 #include <ndk/inbvfuncs.h>
+#include <drivers/bootvid/bootvid.h>
 #include <ntpoapi.h>
 #include <wdmguid.h>
 #include <drivers/acpi/acpi.h>
 #include <drivers/acpi/acpisystem.h>
-#include <reactos/arc/arc.h>
-#include <reactos/drivers/acpi/acpipci.h>
-#include <reactos/drivers/cmreslist.h>
+#include <libernt/arc/arc.h>
+#include <libernt/drivers/acpi/acpipci.h>
+#include <libernt/drivers/cmreslist.h>
 #define DXGKP_BUGCHECK_VIDEO_DXGKRNL_FATAL_ERROR 0x113
 #define DXGKP_FATAL_SURPRISE_REMOVAL_SUBTYPE 0x19
 #define DXGKP_FATAL_MMS2_LIFECYCLE_SUBTYPE 0x1A
@@ -107,6 +110,28 @@ NTAPI
 InbvGetGopFrameBufferInfo(
     _Out_ PLOADER_PARAMETER_FRAMEBUFFER FrameBufferInfo);
 
+BOOLEAN
+NTAPI
+InbvGetGopPciLocation(
+    _Out_ PULONG Segment,
+    _Out_ PULONG BusNumber,
+    _Out_ PULONG Address);
+
+NTSTATUS
+NTAPI
+InbvSetVirtualFrameBuffer(
+    _In_opt_ PINBV_VIRTUAL_FRAME_BUFFER VirtualFrameBuffer);
+
+NTSTATUS
+NTAPI
+InbvSetDisplayWriteRoutine(
+    _In_opt_ PVID_DISPLAY_WRITE_ROUTINE Routine);
+
+VOID
+NTAPI
+InbvNotifyDisplayOwnershipChange(
+    _In_ BOOLEAN DisplayOwned);
+
 /* ========================================================================
  * POST (boot) display ownership
  *
@@ -124,6 +149,109 @@ static KMUTEX g_PostDisplayOwnershipMutex;
 static KMUTEX g_MiniportRegistrationMutex;
 static UCHAR g_MiniportContextClientId;
 static PDXGKRNL_ADAPTER g_PostDisplayOwnerAdapter = NULL;
+
+static PVOID g_BootScreenCopy;
+static volatile LONG g_BootScreenDetached;
+
+BOOLEAN
+DxgkBootScreenDrawsToCopy(VOID)
+{
+    return InterlockedCompareExchange(&g_BootScreenDetached, 0, 0) != 0;
+}
+
+static
+NTSTATUS
+DxgkpDetachBootScreenToCopy(
+    _In_ CONST LOADER_PARAMETER_FRAMEBUFFER *FrameBuffer)
+{
+    LOADER_PARAMETER_FRAMEBUFFER Fb = *FrameBuffer;
+    INBV_VIRTUAL_FRAME_BUFFER Shadow;
+    PVOID Copy;
+    PVOID Installed;
+    NTSTATUS Status;
+
+    PAGED_CODE();
+    ASSERT(Fb.FrameBufferBase.QuadPart > 0);
+
+    ASSERT(Fb.FrameBufferSize != 0);
+    Copy = ExAllocatePoolWithTag(NonPagedPool, Fb.FrameBufferSize, TAG_DXGK_DISPLAY);
+    if (Copy == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(Copy, Fb.FrameBufferSize);
+    Installed = InterlockedCompareExchangePointer(&g_BootScreenCopy, Copy, NULL);
+    if (Installed != NULL)
+    {
+        ExFreePoolWithTag(Copy, TAG_DXGK_DISPLAY);
+        Copy = Installed;
+    }
+
+    Shadow.Buffer = Copy;
+    Shadow.Size = Fb.FrameBufferSize;
+    Status = InbvSetVirtualFrameBuffer(&Shadow);
+    if (!NT_SUCCESS(Status))
+    {
+        DXGKRNL_ERR("DxgkDetachBootScreen: the boot video driver keeps the window at 0x%I64x, status 0x%08lX\n",
+                    Fb.FrameBufferBase.QuadPart, Status);
+        return Status;
+    }
+    if (InterlockedExchange(&g_BootScreenDetached, 1) == 0)
+    {
+        DXGKRNL_INFO("DISPLAY_BRIDGE: the boot screen left its window at 0x%I64x for a %lu-byte copy\n",
+                     Fb.FrameBufferBase.QuadPart, Fb.FrameBufferSize);
+    }
+    return STATUS_SUCCESS;
+}
+
+/* The boot video driver keeps drawing at the firmware framebuffer's address, for the boot log and at a debugger stop; once the miniport shows other memory there it draws to a copy. */
+NTSTATUS
+DxgkDetachBootScreen(
+    _In_ PHYSICAL_ADDRESS ApertureBase,
+    _In_ ULONG AperturePageSize,
+    _In_ ULONG FirstPage,
+    _In_ ULONG PageCount)
+{
+    LOADER_PARAMETER_FRAMEBUFFER Fb;
+
+    PAGED_CODE();
+    ASSERT(ApertureBase.QuadPart >= 0);
+
+    /* TODO: a swizzling range or a CPU-visible segment placed in that window is not covered */
+    if (InterlockedCompareExchange(&g_BootScreenDetached, 0, 0) != 0 ||
+        !InbvIsBootDriverInstalled() ||
+        !InbvHasValidGopFrameBuffer() ||
+        !InbvGetGopFrameBufferInfo(&Fb) ||
+        Fb.FrameBufferBase.QuadPart <= 0 ||
+        !DxgkPostDisplayCoreApertureRunTakesBootWindow((ULONGLONG)ApertureBase.QuadPart,
+                                                       AperturePageSize,
+                                                       FirstPage,
+                                                       PageCount,
+                                                       (ULONGLONG)Fb.FrameBufferBase.QuadPart,
+                                                       Fb.FrameBufferSize))
+    {
+        return STATUS_SUCCESS;
+    }
+
+    return DxgkpDetachBootScreenToCopy(&Fb);
+}
+
+static
+NTSTATUS
+DxgkpDetachWholeBootScreen(VOID)
+{
+    LOADER_PARAMETER_FRAMEBUFFER Fb;
+
+    PAGED_CODE();
+
+    if (InterlockedCompareExchange(&g_BootScreenDetached, 0, 0) != 0 ||
+        !InbvIsBootDriverInstalled() ||
+        !InbvHasValidGopFrameBuffer() ||
+        !InbvGetGopFrameBufferInfo(&Fb) ||
+        Fb.FrameBufferBase.QuadPart <= 0)
+    {
+        return STATUS_SUCCESS;
+    }
+    return DxgkpDetachBootScreenToCopy(&Fb);
+}
 
 static NTSTATUS
 DxgkpAdapterStopInternal(
@@ -217,6 +345,255 @@ DxgkpReleaseAdapterResources(
     }
 }
 
+static volatile LONG DxgkpSessionStarted;
+
+static
+ULONG
+DxgkpMiniportServiceStartType(
+    _In_ PDXGKRNL_ADAPTER Adapter)
+{
+    UCHAR Buffer[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(ULONG)];
+    PKEY_VALUE_PARTIAL_INFORMATION Information = (PKEY_VALUE_PARTIAL_INFORMATION)Buffer;
+    UNICODE_STRING ValueName = RTL_CONSTANT_STRING(L"Start");
+    OBJECT_ATTRIBUTES ObjectAttributes;
+    ULONG StartType = SERVICE_BOOT_START;
+    ULONG Length;
+    HANDLE Key;
+
+    PAGED_CODE();
+
+    if (Adapter->MiniportContext == NULL || Adapter->MiniportContext->RegistryPath.Buffer == NULL)
+        return StartType;
+
+    InitializeObjectAttributes(&ObjectAttributes,
+                               &Adapter->MiniportContext->RegistryPath,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               NULL,
+                               NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&Key, KEY_QUERY_VALUE, &ObjectAttributes)))
+        return StartType;
+
+    if (NT_SUCCESS(ZwQueryValueKey(Key, &ValueName, KeyValuePartialInformation, Information, sizeof(Buffer), &Length)) &&
+        Information->Type == REG_DWORD && Information->DataLength == sizeof(ULONG))
+    {
+        StartType = *(PULONG)Information->Data;
+    }
+
+    ZwClose(Key);
+    return StartType;
+}
+
+static
+VOID
+DxgkpFreeDeferredResources(
+    _In_opt_ PCM_RESOURCE_LIST Resources,
+    _In_opt_ PCM_RESOURCE_LIST TranslatedResources)
+{
+    if (Resources != NULL)
+        ExFreePoolWithTag(Resources, TAG_DXGK_RESOURCES);
+    if (TranslatedResources != NULL)
+        ExFreePoolWithTag(TranslatedResources, TAG_DXGK_RESOURCES);
+}
+
+typedef struct _DXGKP_ADAPTER_START_THREAD
+{
+    PDXGKRNL_ADAPTER Adapter;
+    PCM_RESOURCE_LIST AllocatedResources;
+    PCM_RESOURCE_LIST TranslatedResources;
+    NTSTATUS Status;
+    KEVENT Done;
+} DXGKP_ADAPTER_START_THREAD, *PDXGKP_ADAPTER_START_THREAD;
+
+static KSTART_ROUTINE DxgkpAdapterStartThread;
+
+static
+VOID
+NTAPI
+DxgkpAdapterStartThread(
+    _In_ PVOID Context)
+{
+    PDXGKP_ADAPTER_START_THREAD Start = (PDXGKP_ADAPTER_START_THREAD)Context;
+
+    PAGED_CODE();
+    ASSERT(Start != NULL);
+    ASSERT(Start->Adapter != NULL);
+    ASSERT(PsGetCurrentProcess() == PsInitialSystemProcess);
+
+    Start->Status = DxgkAdapterStart(Start->Adapter,
+                                     Start->AllocatedResources,
+                                     Start->TranslatedResources);
+    KeSetEvent(&Start->Done, IO_NO_INCREMENT, FALSE);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* The miniport starts on a system thread of its own, whose stack is free, not on the stack of the PnP or session request that asked for it. */
+static
+NTSTATUS
+DxgkpStartAdapterOnOwnThread(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_opt_ PCM_RESOURCE_LIST AllocatedResources,
+    _In_opt_ PCM_RESOURCE_LIST TranslatedResources)
+{
+    DXGKP_ADAPTER_START_THREAD Start;
+    OBJECT_ATTRIBUTES Attributes;
+    HANDLE Thread;
+    NTSTATUS Status;
+
+    PAGED_CODE();
+    ASSERT(Adapter != NULL);
+
+    Start.Adapter = Adapter;
+    Start.AllocatedResources = AllocatedResources;
+    Start.TranslatedResources = TranslatedResources;
+    Start.Status = STATUS_UNSUCCESSFUL;
+    KeInitializeEvent(&Start.Done, NotificationEvent, FALSE);
+    InitializeObjectAttributes(&Attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+
+    Status = PsCreateSystemThread(&Thread,
+                                  THREAD_ALL_ACCESS,
+                                  &Attributes,
+                                  NULL,
+                                  NULL,
+                                  DxgkpAdapterStartThread,
+                                  &Start);
+    if (!NT_SUCCESS(Status))
+    {
+        DXGKRNL_ERR("DxgkpStartAdapterOnOwnThread: adapter %p start thread not created 0x%08lX\n", Adapter, Status);
+        return Status;
+    }
+    ZwClose(Thread);
+
+    KeWaitForSingleObject(&Start.Done, Executive, KernelMode, FALSE, NULL);
+    return Start.Status;
+}
+
+static
+BOOLEAN
+DxgkpDeferAdapterStart(
+    _In_ PDXGKRNL_ADAPTER Adapter,
+    _In_opt_ PCM_RESOURCE_LIST AllocatedResources,
+    _In_opt_ PCM_RESOURCE_LIST TranslatedResources)
+{
+    PCM_RESOURCE_LIST Resources, Translated;
+    BOOLEAN Deferred = FALSE;
+    KIRQL OldIrql;
+
+    PAGED_CODE();
+
+    if (!DxgkStartCoreDefersToSession(Adapter->IsBasicDisplayFallback,
+                                      DxgkpMiniportServiceStartType(Adapter),
+                                      InterlockedCompareExchange(&DxgkpSessionStarted, 0, 0) != 0))
+    {
+        return FALSE;
+    }
+
+    Resources = DxgkpCloneResourceList(AllocatedResources);
+    Translated = DxgkpCloneResourceList(TranslatedResources);
+    if ((AllocatedResources != NULL && Resources == NULL) || (TranslatedResources != NULL && Translated == NULL))
+    {
+        DxgkpFreeDeferredResources(Resources, Translated);
+        return FALSE;
+    }
+
+    KeAcquireSpinLock(&DxgkAdapterGlobalListLock, &OldIrql);
+    if (DxgkpSessionStarted == 0)
+    {
+        ASSERT(!Adapter->StartDeferred);
+        ASSERT(Adapter->DeferredResources == NULL && Adapter->DeferredTranslatedResources == NULL);
+        Adapter->DeferredResources = Resources;
+        Adapter->DeferredTranslatedResources = Translated;
+        Adapter->StartDeferred = TRUE;
+        Deferred = TRUE;
+    }
+    KeReleaseSpinLock(&DxgkAdapterGlobalListLock, OldIrql);
+
+    if (!Deferred)
+        DxgkpFreeDeferredResources(Resources, Translated);
+    else
+        DXGKRNL_INFO("DxgkpDeferAdapterStart: adapter %p starts when the first session is created\n", Adapter);
+    return Deferred;
+}
+
+static
+VOID
+DxgkpDropDeferredStart(
+    _In_ PDXGKRNL_ADAPTER Adapter)
+{
+    PCM_RESOURCE_LIST Resources, Translated;
+    KIRQL OldIrql;
+
+    KeAcquireSpinLock(&DxgkAdapterGlobalListLock, &OldIrql);
+    Resources = Adapter->DeferredResources;
+    Translated = Adapter->DeferredTranslatedResources;
+    Adapter->DeferredResources = NULL;
+    Adapter->DeferredTranslatedResources = NULL;
+    Adapter->StartDeferred = FALSE;
+    KeReleaseSpinLock(&DxgkAdapterGlobalListLock, OldIrql);
+
+    DxgkpFreeDeferredResources(Resources, Translated);
+}
+
+VOID
+DxgkStartDeferredAdapters(VOID)
+{
+    PCM_RESOURCE_LIST Resources, Translated;
+    PDEVICE_OBJECT DeviceObject;
+    PDXGKRNL_ADAPTER Adapter;
+    PLIST_ENTRY Entry;
+    NTSTATUS Status;
+    KIRQL OldIrql;
+
+    PAGED_CODE();
+
+    for (;;)
+    {
+        Adapter = NULL;
+        Resources = Translated = NULL;
+        DeviceObject = NULL;
+
+        KeAcquireSpinLock(&DxgkAdapterGlobalListLock, &OldIrql);
+        InterlockedExchange(&DxgkpSessionStarted, 1);
+        for (Entry = DxgkAdapterGlobalListHead.Flink; Entry != &DxgkAdapterGlobalListHead; Entry = Entry->Flink)
+        {
+            PDXGKRNL_ADAPTER Candidate = CONTAINING_RECORD(Entry, DXGKRNL_ADAPTER, GlobalAdapterListEntry);
+
+            if (Candidate->StartDeferred && Candidate->FunctionalDeviceObject != NULL)
+            {
+                Adapter = Candidate;
+                DeviceObject = Candidate->FunctionalDeviceObject;
+                ObReferenceObject(DeviceObject);
+                Resources = Candidate->DeferredResources;
+                Translated = Candidate->DeferredTranslatedResources;
+                Candidate->DeferredResources = NULL;
+                Candidate->DeferredTranslatedResources = NULL;
+                Candidate->StartDeferred = FALSE;
+                break;
+            }
+        }
+        KeReleaseSpinLock(&DxgkAdapterGlobalListLock, OldIrql);
+
+        if (Adapter == NULL)
+            break;
+
+        /* FIXME: a PnP stop is not serialized with a deferred start in progress */
+        if (InterlockedCompareExchange(&Adapter->RemoveRundownStarted, 0, 0) == 0 &&
+            ExAcquireRundownProtection(&Adapter->RemoveRundownRef))
+        {
+            Status = DxgkpStartAdapterOnOwnThread(Adapter, Resources, Translated);
+            if (!NT_SUCCESS(Status))
+            {
+                DXGKRNL_ERR("DxgkStartDeferredAdapters: adapter %p did not start (0x%08lX)\n", Adapter, Status);
+                if (InterlockedCompareExchange(&Adapter->MiniportStartFailed, 0, 0) != 0)
+                    IoInvalidateDeviceState(Adapter->PhysicalDeviceObject);
+            }
+            ExReleaseRundownProtection(&Adapter->RemoveRundownRef);
+        }
+
+        DxgkpFreeDeferredResources(Resources, Translated);
+        ObDereferenceObject(DeviceObject);
+    }
+}
+
 static NTSTATUS
 DxgkpCaptureAdapterResources(
     _In_ PDXGKRNL_ADAPTER Adapter,
@@ -262,6 +639,32 @@ DxgkpReferencePostDisplayOwner(
     KeReleaseSpinLock(&g_PostDisplayOwnerLock, OldIrql);
     *OwnerDeviceObject = DeviceObject;
     return Owner;
+}
+
+BOOLEAN
+DxgkpIsPostDisplayOwner(
+    _In_ PDXGKRNL_ADAPTER Adapter)
+{
+    BOOLEAN Owner;
+    KIRQL OldIrql;
+
+    ASSERT(Adapter != NULL);
+    KeAcquireSpinLock(&g_PostDisplayOwnerLock, &OldIrql);
+    Owner = (g_PostDisplayOwnerAdapter == Adapter);
+    KeReleaseSpinLock(&g_PostDisplayOwnerLock, OldIrql);
+    return Owner;
+}
+
+DXGK_POST_DISPLAY_ROLE
+DxgkpPostDisplayRole(
+    _In_ PDXGKRNL_ADAPTER Adapter)
+{
+    ASSERT(Adapter != NULL);
+    ASSERT(!Adapter->IsBasicDisplayFallback || Adapter->MiniportContext != NULL);
+    return DxgkPostDisplayCoreRole(Adapter->MiniportContext != NULL,
+                                   Adapter->MiniportContext != NULL &&
+                                       Adapter->MiniportContext->IsBasicDisplayFallback,
+                                   Adapter->IsBasicDisplayFallback);
 }
 
 static VOID
@@ -353,7 +756,10 @@ DxgkpSetBasicDisplayUiSuppressed(
 
     ASSERT(Adapter != NULL);
     ASSERT(Adapter->MiniportContext != NULL);
-    ASSERT(Adapter->IsBasicDisplayFallback);
+    ASSERT(Adapter->MiniportContext->IsBasicDisplayFallback);
+
+    if (!Adapter->IsBasicDisplayFallback)
+        return;
 
     Previous = InterlockedExchange(&Adapter->BasicDisplayUiSuppressed,
                                    Suppressed ? 1 : 0);
@@ -361,7 +767,7 @@ DxgkpSetBasicDisplayUiSuppressed(
         return;
 
     IoInvalidateDeviceState(Adapter->PhysicalDeviceObject);
-    DXGKRNL_INFO("BASICDISPLAY_UI: adapter %p device UI %s\n",
+    DXGKRNL_TRACE("BASICDISPLAY_UI: adapter %p device UI %s\n",
                  Adapter,
                  Suppressed ? "suppressed" : "restored");
 }
@@ -384,15 +790,18 @@ DxgkpRetainAndStopBasicDisplayFallback(
 {
     BOOLEAN Armed;
     BOOLEAN OwnerInUse;
+    ULONG InheritedWidth;
+    ULONG InheritedHeight;
     NTSTATUS RestoreStatus;
     NTSTATUS Status;
 
     ASSERT(Claimant != NULL);
     ASSERT(Claimant->MiniportContext != NULL);
-    ASSERT(!Claimant->IsBasicDisplayFallback);
     ASSERT(Owner != NULL);
     ASSERT(Owner->MiniportContext != NULL);
-    ASSERT(Owner->IsBasicDisplayFallback);
+    ASSERT(Owner->MiniportContext->IsBasicDisplayFallback);
+    ASSERT(DxgkPostDisplayCoreOutranks(DxgkpPostDisplayRole(Claimant),
+                                       DxgkpPostDisplayRole(Owner)));
     ASSERT(OwnerDeviceObject != NULL);
     ASSERT(*OwnerDeviceObject != NULL);
 
@@ -445,6 +854,11 @@ DxgkpRetainAndStopBasicDisplayFallback(
         }
     }
 
+    (VOID)KeWaitForSingleObject(&Owner->VidPnMutex, Executive, KernelMode, FALSE, NULL);
+    InheritedWidth = Owner->CommittedWidth;
+    InheritedHeight = Owner->CommittedHeight;
+    KeReleaseMutex(&Owner->VidPnMutex, FALSE);
+
     Status = DxgkpStopPostDisplayOwner(Owner,
                                        ReleasedPostDisplayInformation,
                                        ReleasedByDriver);
@@ -475,6 +889,8 @@ DxgkpRetainAndStopBasicDisplayFallback(
     Claimant->PostDisplayFallbackAdapter = Owner;
     Claimant->PostDisplayFallbackDeviceObject = *OwnerDeviceObject;
     Claimant->PostDisplayFallbackRemoveRundownHeld = TRUE;
+    Claimant->InheritedDesktopWidth = InheritedWidth;
+    Claimant->InheritedDesktopHeight = InheritedHeight;
     *OwnerDeviceObject = NULL;
     /* Native DpiFdoStartAdapterThreadImpl disables MSBDD at this point and
      * enables it again on the failure path.  Do the same before the rest of
@@ -536,8 +952,9 @@ DxgkpShouldRegisterDisplayBridge(
      */
     TakeOverFromFallback = !RegisterDisplayBridge &&
                            Owner != NULL &&
-                           Owner->MiniportContext != NULL &&
-                           Owner->IsBasicDisplayFallback;
+                           DxgkPostDisplayCoreOutranks(DxgkpPostDisplayRole(Claimant),
+                                                       DxgkpPostDisplayRole(Owner)) &&
+                           DxgkAdapterHasMemoryResources(Claimant->TranslatedResources);
 
     if (OwnerDeviceObject != NULL)
         ObDereferenceObject(OwnerDeviceObject);
@@ -576,6 +993,9 @@ DxgkpShouldRegisterDisplayBridge(
         KeReleaseMutex(&g_PostDisplayOwnershipMutex, FALSE);
     }
 
+    /* Source displays skip display-only adapters, so each of them gets a bridge of its own */
+    if (Claimant->MiniportContext->IsDisplayOnlyDriver)
+        RegisterDisplayBridge = TRUE;
     if (!RegisterDisplayBridge)
     {
         DXGKRNL_WARN("DISPLAY_BRIDGE: adapter %p did not claim POST ownership; "
@@ -764,24 +1184,109 @@ DxgkpRemoveMiniportDevice(
 
 static KBUGCHECK_CALLBACK_RECORD g_DxgkBugCheckRecord;
 
+#define DXGK_STOP_SCREEN_ROW_PIXELS 4096
+
+static PDXGKDDI_SYSTEM_DISPLAY_WRITE g_DxgkStopScreenWrite;
+static PVOID g_DxgkStopScreenDevice;
+static DXGK_STOP_SCREEN_FORMAT g_DxgkStopScreenFormat;
+static LONG g_DxgkStopScreenOriginX;
+static LONG g_DxgkStopScreenOriginY;
+static ULONG g_DxgkStopScreenWidth;
+static ULONG g_DxgkStopScreenHeight;
+static ULONG g_DxgkStopScreenRow[DXGK_STOP_SCREEN_ROW_PIXELS];
+
 static VOID
 NTAPI
-DxgkpBugCheckCallback(
-    _In_opt_ PVOID Buffer,
-    _In_ ULONG Length)
+DxgkpStopScreenWrite(
+    _In_ PVOID Pixels,
+    _In_ ULONG Stride,
+    _In_ ULONG Left,
+    _In_ ULONG Top,
+    _In_ ULONG Width,
+    _In_ ULONG Height)
+{
+    ULONG BytesPerPixel = g_DxgkStopScreenFormat.BytesPerPixel;
+    ULONG FirstLeft = Left;
+    ULONG FirstTop = Top;
+    ULONG PositionX;
+    ULONG PositionY;
+    ULONG Row;
+    ULONG Done;
+    ULONG Count;
+    const UCHAR *Line;
+
+    ASSERT(g_DxgkStopScreenWrite != NULL);
+    ASSERT(BytesPerPixel >= 2 && BytesPerPixel <= 4);
+    ASSERT(Stride >= Width * BytesPerPixel);
+
+    if (!DxgkStopScreenCoreClip(g_DxgkStopScreenOriginX, g_DxgkStopScreenWidth, &Left, &Width, &PositionX) ||
+        !DxgkStopScreenCoreClip(g_DxgkStopScreenOriginY, g_DxgkStopScreenHeight, &Top, &Height, &PositionY))
+    {
+        return;
+    }
+
+    Line = (const UCHAR *)Pixels + (SIZE_T)(Top - FirstTop) * Stride + (SIZE_T)(Left - FirstLeft) * BytesPerPixel;
+    for (Row = 0; Row < Height; Row++, Line += Stride)
+    {
+        for (Done = 0; Done < Width; Done += Count)
+        {
+            Count = min(Width - Done, (ULONG)DXGK_STOP_SCREEN_ROW_PIXELS);
+            DxgkStopScreenCoreConvertRow(&g_DxgkStopScreenFormat,
+                                         Line + (SIZE_T)Done * BytesPerPixel,
+                                         Count,
+                                         g_DxgkStopScreenRow);
+            g_DxgkStopScreenWrite(g_DxgkStopScreenDevice,
+                                  g_DxgkStopScreenRow,
+                                  Count,
+                                  1,
+                                  Count * sizeof(ULONG),
+                                  PositionX + Done,
+                                  PositionY + Row);
+        }
+    }
+}
+
+static VOID
+DxgkpStartStopScreen(
+    _In_ PVOID MiniportDeviceContext,
+    _In_ PDXGKDDI_SYSTEM_DISPLAY_WRITE PfnWrite,
+    _In_ UINT Width,
+    _In_ UINT Height)
+{
+    LOADER_PARAMETER_FRAMEBUFFER Fb;
+
+    if (Width == 0 || Height == 0 ||
+        !InbvIsBootDriverInstalled() ||
+        !InbvGetGopFrameBufferInfo(&Fb) ||
+        Fb.HorizontalResolution == 0 || Fb.VerticalResolution == 0 ||
+        !DxgkStopScreenCoreInitFormat(&g_DxgkStopScreenFormat, Fb.PixelFormat, Fb.RedMask, Fb.GreenMask, Fb.BlueMask))
+    {
+        return;
+    }
+
+    g_DxgkStopScreenWrite = PfnWrite;
+    g_DxgkStopScreenDevice = MiniportDeviceContext;
+    g_DxgkStopScreenWidth = Width;
+    g_DxgkStopScreenHeight = Height;
+    g_DxgkStopScreenOriginX = DxgkStopScreenCoreOrigin(Fb.HorizontalResolution, Width);
+    g_DxgkStopScreenOriginY = DxgkStopScreenCoreOrigin(Fb.VerticalResolution, Height);
+    (VOID)InbvSetDisplayWriteRoutine(DxgkpStopScreenWrite);
+}
+
+static VOID
+DxgkpEnableSystemDisplay(VOID)
 {
     PDXGKRNL_ADAPTER Owner;
     PDXGKDDI_SYSTEM_DISPLAY_ENABLE PfnEnable;
+    PDXGKDDI_SYSTEM_DISPLAY_WRITE PfnWrite;
     DXGKARG_SYSTEM_DISPLAY_ENABLE_FLAGS Flags;
+    NTSTATUS Status;
     UINT Width = 0;
     UINT Height = 0;
     D3DDDIFORMAT ColorFormat = D3DDDIFMT_UNKNOWN;
     KIRQL CurrentIrql;
     KIRQL OldIrql = PASSIVE_LEVEL;
     BOOLEAN LockAtDpcLevel;
-
-    UNREFERENCED_PARAMETER(Buffer);
-    UNREFERENCED_PARAMETER(Length);
 
     CurrentIrql = KeGetCurrentIrql();
     LockAtDpcLevel = (CurrentIrql >= DISPATCH_LEVEL);
@@ -804,7 +1309,10 @@ DxgkpBugCheckCallback(
         goto ReleaseLock;
 
     RtlZeroMemory(&Flags, sizeof(Flags));
-    (VOID)PfnEnable(Owner->MiniportDeviceContext, 0, &Flags, &Width, &Height, &ColorFormat);
+    Status = PfnEnable(Owner->MiniportDeviceContext, 0, &Flags, &Width, &Height, &ColorFormat);
+    PfnWrite = DXGK_CB(Owner, DxgkDdiSystemDisplayWrite);
+    if (NT_SUCCESS(Status) && PfnWrite != NULL)
+        DxgkpStartStopScreen(Owner->MiniportDeviceContext, PfnWrite, Width, Height);
 
 ReleaseLock:
     if (LockAtDpcLevel)
@@ -813,7 +1321,18 @@ ReleaseLock:
         KeReleaseSpinLock(&g_PostDisplayOwnerLock, OldIrql);
 }
 
-/* Marks the boot frame buffer as no longer scanned out; DxgkpBugCheckCallback brings it back. */
+static VOID
+NTAPI
+DxgkpBugCheckCallback(
+    _In_opt_ PVOID Buffer,
+    _In_ ULONG Length)
+{
+    UNREFERENCED_PARAMETER(Buffer);
+    UNREFERENCED_PARAMETER(Length);
+
+    DxgkpEnableSystemDisplay();
+}
+
 static
 BOOLEAN
 NTAPI
@@ -824,6 +1343,9 @@ DxgkpInbvResetDisplay(
     UNREFERENCED_PARAMETER(Cols);
     UNREFERENCED_PARAMETER(Rows);
 
+    /* Only a stop (debugger, NMI) takes the display; a reboot comes after the adapter was powered down */
+    if (DxgkPostDisplayCoreResetTakesDisplay(KeGetCurrentIrql()))
+        DxgkpEnableSystemDisplay();
     return TRUE;
 }
 
@@ -876,6 +1398,9 @@ DxgkpTdrDdiDpcRoutine(
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+
     if (Adapter != NULL && InterlockedCompareExchange(&Adapter->TdrDdiTimerArmed, 1, 1) != 0)
         DxgkpBugCheckTdrFailure(Adapter, STATUS_IO_TIMEOUT);
 }
@@ -1129,9 +1654,16 @@ DxgkpTdrWorker(
         TimedOutDevice = DxgkpReferenceTimedOutDevice(Adapter, WorkNode, WorkFence);
         if (Adapter->SupportPerEngineTdr)
         {
-            Status = VidSchResetEngine(Adapter, WorkNode, TRUE);
+            BOOLEAN PagingAborted = FALSE;
+
+            Status = VidSchResetEngine(Adapter, WorkNode, TRUE, &PagingAborted);
             DdiDeadlineArmed = FALSE;
-            if (NT_SUCCESS(Status))
+            if (NT_SUCCESS(Status) && PagingAborted)
+            {
+                DXGKRNL_ERR("DxgkpTdrWorker: engine reset of node %lu aborted a paging packet, following with an adapter reset\n", WorkNode);
+                Status = STATUS_UNSUCCESSFUL;
+            }
+            else if (NT_SUCCESS(Status))
             {
                 DXGKRNL_ERR("DxgkpTdrWorker: engine reset recovered node %lu on adapter %p\n", WorkNode, Adapter);
                 if (TimedOutDevice != NULL)
@@ -1140,7 +1672,8 @@ DxgkpTdrWorker(
                 DxgkpRecordTdrRecovery(Adapter, KeQueryInterruptTime());
                 goto Exit;
             }
-            DXGKRNL_ERR("DxgkpTdrWorker: engine reset of node %lu failed 0x%08lX, promoting to an adapter reset\n", WorkNode, Status);
+            if (!PagingAborted)
+                DXGKRNL_ERR("DxgkpTdrWorker: engine reset of node %lu failed 0x%08lX, promoting to an adapter reset\n", WorkNode, Status);
             DxgkpArmTdrDdiDeadline(Adapter);
             DdiDeadlineArmed = TRUE;
         }
@@ -1264,6 +1797,9 @@ DxgkpTdrWorker(
         goto Exit;
     }
     DxgkVidMmResumeAdapter(Adapter);
+    Status = DxgkGpuVaRestorePagingProcess(Adapter);
+    if (!NT_SUCCESS(Status))
+        DXGKRNL_ERR("DxgkpTdrWorker: paging address space restore after reset failed 0x%08lX\n", Status);
     if (SchedulerPrepared)
     {
         Status = VidSchResumeScheduler(Adapter);
@@ -1468,6 +2004,8 @@ DxgkpTdrDpcRoutine(
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
 
     if (Adapter == NULL || InterlockedCompareExchange(&Adapter->TdrTimerActive, 0, 0) == 0)
         return;
@@ -3534,6 +4072,8 @@ DxgkpStampTrackedDmaReferencesLocked(
 {
     UINT RefIndex;
 
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+
     if (Entry->NodeOrdinal >= DXGK_MAX_TRACKED_NODES ||
         Entry->AllocationReferenceList == NULL)
     {
@@ -3988,7 +4528,7 @@ DxgkpProgramTrackedScanout(
     PrimaryAddress = DxgkVidMmGetAllocationPrimaryAddress(Allocation);
     Status = DxgkpProgramSharedPrimaryScanout(Adapter, Allocation, Entry->RefreshVidPnSourceId, (D3DKMT_HANDLE)(ULONG_PTR)AllocationHandle, Entry->RefreshPresentId, Entry->FlipInterval,
                  Entry->CddPresent ? NULL : Entry->Device,
-                 Entry->ScanoutWindow, Entry->CompositorGeneration);
+                 Entry->ScanoutWindow, Entry->CompositorGeneration, !SharedPrimaryRefresh);
     if (!NT_SUCCESS(Status))
     {
         DXGKRNL_WARN("DxgkpProgramTrackedScanout: SetVidPnSourceAddress failed 0x%08lX fence=%u alloc=%p seg=%u addr=0x%I64x\n", Status, Entry->SubmissionFenceId, AllocationHandle, Allocation->SegmentId, PrimaryAddress.QuadPart);
@@ -4415,6 +4955,7 @@ DxgkpEnsureGlobalInitialization(VOID)
     KeInitializeSpinLock(&g_PostDisplayOwnerLock);
     KeInitializeMutex(&g_PostDisplayOwnershipMutex, 0);
     KeInitializeMutex(&g_MiniportRegistrationMutex, 0);
+    DxgkDisplayInitializeGlobals();
     ExInitializeFastMutex(&DxgkpMapMemoryMutex);
     InitializeListHead(&DxgkpMapMemoryList);
     ExInitializeFastMutex(&DxgkpSleepDisableMutex);
@@ -4874,6 +5415,8 @@ DxgkpAdapterDpcRoutine(
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
 
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+
     if (Adapter == NULL)
         return;
     if (!DxgkpAcquireVidSchCallback(Adapter))
@@ -4935,6 +5478,8 @@ DxgkpNotifyDpcRoutine(
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
 
     if (Adapter == NULL)
         return;
@@ -5793,12 +6338,16 @@ DxgkpSetPowerComponentFState(
     if (!DxgkAcquireKmdCall(Adapter))
         return STATUS_DEVICE_NOT_READY;
 
+    DxgkpSharedPowerNotifyFState(Adapter, Component, FState, TRUE);
     Status = DXGK_CB_FULL(Adapter, DxgkDdiSetPowerComponentFState)(
                  Adapter->MiniportDeviceContext, (UINT)Component, (UINT)FState);
     DxgkReleaseKmdCall(Adapter);
 
     if (NT_SUCCESS(Status))
+    {
         InterlockedExchange(&Adapter->PowerComponents[Component].LastFState, (LONG)FState);
+        DxgkpSharedPowerNotifyFState(Adapter, Component, FState, FALSE);
+    }
     return Status;
 }
 
@@ -6053,7 +6602,7 @@ DxgkpInitializePowerManagement(
         /* A miniport with no runtime power components answers with a failure
          * status; BasicDisplay returns STATUS_NOT_IMPLEMENTED.  That is not
          * an adapter-start error. */
-        DXGKRNL_INFO("PoFx: no runtime power components 0x%08lX\n", Status);
+        DXGKRNL_TRACE("PoFx: no runtime power components 0x%08lX\n", Status);
         return STATUS_SUCCESS;
     }
     if (ComponentCount == 0)
@@ -6291,6 +6840,8 @@ DxgkpStopRuntimePowerManagement(
     POHANDLE Handle;
 
     PAGED_CODE();
+
+    DxgkpSharedPowerShutdown(Adapter);
 
     Handle = Adapter->PoFxHandle;
     if (Handle == NULL)
@@ -6540,8 +7091,9 @@ DxgkCbMapContextAllocation(
                                            &Address);
     Count = InterlockedIncrement(&Adapter->ContextAllocationMapCount);
     if (!NT_SUCCESS(Status))
-        DXGKRNL_WARN("DxgkCbMapContextAllocation: allocation=%p pages=%I64u failed 0x%08lx\n",
-                     Args->hAllocation, (ULONGLONG)Args->SizeInPages, Status);
+        DXGKRNL_WARN("DxgkCbMapContextAllocation: allocation=%p base=0x%I64x min=0x%I64x max=0x%I64x offset=%I64u pages=%I64u failed 0x%08lx\n",
+                     Args->hAllocation, Args->BaseAddress, Args->MinimumAddress, Args->MaximumAddress,
+                     (ULONGLONG)Args->OffsetInPages, (ULONGLONG)Args->SizeInPages, Status);
     {
         DXGKRNL_VERBOSE("DxgkCbMapContextAllocation #%ld seq=#%I64d: alloc=%p base=0x%I64x min=0x%I64x max=0x%I64x offset=%I64u pages=%I64u prot=0x%I64x -> status=0x%08lx va=0x%I64x\n",
                     Count, DxgkDiagSequence(), Args->hAllocation, Args->BaseAddress, Args->MinimumAddress, Args->MaximumAddress,
@@ -6749,12 +7301,48 @@ DxgkCbIndicateConnectorChange(
         ExReleaseRundownProtection(&Adapter->ReverseCallbackRundownRef);
         return STATUS_SUCCESS;
     }
-    InterlockedExchange(&Adapter->ConnectorChangePending, 1);
-    Status = DxgkVidPnQueueHotPlugRebuild(Adapter);
+    Status = DxgkVidPnQueueConnectionChangeDrain(Adapter);
     if (Status == STATUS_DELETE_PENDING && Adapter->State == DxgkAdapterStateStarting)
         Status = STATUS_SUCCESS;
     ExReleaseRundownProtection(&Adapter->ReverseCallbackRundownRef);
     return Status;
+}
+
+typedef struct _DXGKP_UEFI_UNBLOCK_WORK
+{
+    WORK_QUEUE_ITEM         Item;
+    PDXGKRNL_ADAPTER        Adapter;
+    HANDLE                  DeviceHandle;
+    DXGK_SEGMENTMEMORYSTATE State;
+    DXGK_MEMORYRANGE        Ranges[DXGKP_MAX_UEFI_FB_RANGES];
+} DXGKP_UEFI_UNBLOCK_WORK, *PDXGKP_UEFI_UNBLOCK_WORK;
+
+static NTSTATUS
+APIENTRY
+DxgkCbUnblockUEFIFrameBufferRanges(
+    IN_CONST_HANDLE DeviceHandle,
+    IN_CONST_PDXGK_SEGMENTMEMORYSTATE SegmentMemoryState);
+
+static
+VOID
+NTAPI
+DxgkpUnblockUEFIFrameBufferRangesWorker(
+    _In_ PVOID Context)
+{
+    PDXGKP_UEFI_UNBLOCK_WORK Work = Context;
+    PDXGKRNL_ADAPTER Adapter;
+    NTSTATUS Status;
+
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    ASSERT(Work != NULL);
+    ASSERT(Work->State.pMemoryRanges == (Work->State.NumUEFIFrameBufferRanges != 0 ? Work->Ranges : NULL));
+    Adapter = Work->Adapter;
+    Status = DxgkCbUnblockUEFIFrameBufferRanges(Work->DeviceHandle, &Work->State);
+    if (!NT_SUCCESS(Status))
+        DXGKRNL_WARN("DxgkCbUnblockUEFIFrameBufferRanges: deferred release on driver segment %u failed 0x%08lx\n",
+                     Work->State.DriverSegmentId, Status);
+    ExFreePoolWithTag(Work, TAG_DXGK_ADAPTER);
+    ExReleaseRundownProtection(&Adapter->ReverseCallbackRundownRef);
 }
 
 /*
@@ -6779,6 +7367,7 @@ DxgkCbUnblockUEFIFrameBufferRanges(
     PDXGKRNL_SEGMENT  Segment;
     NTSTATUS          Status = STATUS_SUCCESS;
     UINT              Named, Blocked;
+    ULONG             SegmentIndex;
     ULONG             SegmentId;
     ULONGLONG         Released[DXGKP_MAX_UEFI_FB_RANGES];
     UINT              ReleasedCount = 0;
@@ -6801,15 +7390,45 @@ DxgkCbUnblockUEFIFrameBufferRanges(
         return STATUS_INVALID_PARAMETER;
     }
 
-    /* DriverSegmentId is the miniport's 1-based segment id. */
-    SegmentId = SegmentMemoryState->DriverSegmentId;
     if (Adapter->Segments == NULL ||
-        SegmentId == 0 || SegmentId > Adapter->SegmentCount)
+        !DxgkPostDisplayCoreUefiRangeSegmentIndex(SegmentMemoryState->DriverSegmentId, Adapter->SegmentCount, &SegmentIndex))
     {
         ExReleaseRundownProtection(&Adapter->ReverseCallbackRundownRef);
         return STATUS_INVALID_PARAMETER;
     }
-    Segment = &((PDXGKRNL_SEGMENT)Adapter->Segments)[SegmentId - 1];
+    Segment = &((PDXGKRNL_SEGMENT)Adapter->Segments)[SegmentIndex];
+    SegmentId = Segment->SegmentId;
+    ASSERT(SegmentId == SegmentIndex + 1);
+
+    if (DxgkPostDisplayCoreUefiUnblockDeferred(KeGetCurrentIrql()))
+    {
+        PDXGKP_UEFI_UNBLOCK_WORK Work;
+
+        if (SegmentMemoryState->NumUEFIFrameBufferRanges > DXGKP_MAX_UEFI_FB_RANGES)
+        {
+            ExReleaseRundownProtection(&Adapter->ReverseCallbackRundownRef);
+            return STATUS_INVALID_PARAMETER;
+        }
+        Work = ExAllocatePoolZero(NonPagedPoolNx, sizeof(*Work), TAG_DXGK_ADAPTER);
+        if (Work == NULL)
+        {
+            ExReleaseRundownProtection(&Adapter->ReverseCallbackRundownRef);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        Work->Adapter = Adapter;
+        Work->DeviceHandle = (HANDLE)DeviceHandle;
+        Work->State = *SegmentMemoryState;
+        Work->State.pMemoryRanges = NULL;
+        if (SegmentMemoryState->NumUEFIFrameBufferRanges != 0)
+        {
+            RtlCopyMemory(Work->Ranges, SegmentMemoryState->pMemoryRanges,
+                          SegmentMemoryState->NumUEFIFrameBufferRanges * sizeof(DXGK_MEMORYRANGE));
+            Work->State.pMemoryRanges = Work->Ranges;
+        }
+        ExInitializeWorkItem(&Work->Item, DxgkpUnblockUEFIFrameBufferRangesWorker, Work);
+        ExQueueWorkItem(&Work->Item, DelayedWorkQueue);
+        return STATUS_SUCCESS;
+    }
 
     ExAcquireFastMutex(&Segment->Lock);
 
@@ -7510,7 +8129,8 @@ DxgkpReportAcpiEval(
     }
 
     if (!NT_SUCCESS(Status) && Status != STATUS_BUFFER_TOO_SMALL &&
-        Status != STATUS_BUFFER_OVERFLOW && Status != STATUS_OBJECT_NAME_NOT_FOUND)
+        Status != STATUS_BUFFER_OVERFLOW && Status != STATUS_OBJECT_NAME_NOT_FOUND &&
+        Status != STATUS_NOT_FOUND && Status != STATUS_INVALID_DEVICE_REQUEST)
         DXGKRNL_WARN("DxgkCbEvalAcpiMethod: adapter=%p uid=0x%lx method=%s failed 0x%08lx\n",
                      Adapter, DeviceUid, MethodName, Status);
 
@@ -9162,6 +9782,8 @@ DxgkpFindPhysicalMemoryObjectLocked(
 {
     PLIST_ENTRY Link;
 
+    ASSERT(KeGetCurrentIrql() == APC_LEVEL);
+
     for (Link = DxgkpPhysicalMemoryList.Flink;
          Link != &DxgkpPhysicalMemoryList;
          Link = Link->Flink)
@@ -9183,6 +9805,8 @@ DxgkpFindAdapterMemoryObjectLocked(
     _In_ HANDLE Handle)
 {
     PLIST_ENTRY ObjectLink;
+
+    ASSERT(KeGetCurrentIrql() == APC_LEVEL);
 
     for (ObjectLink = DxgkpPhysicalMemoryList.Flink;
          ObjectLink != &DxgkpPhysicalMemoryList;
@@ -9217,6 +9841,8 @@ DxgkpAdapterMemoryObjectHasAdlLocked(
 {
     PLIST_ENTRY Link;
 
+    ASSERT(KeGetCurrentIrql() == APC_LEVEL);
+
     for (Link = AdapterObject->PhysicalObject->AdlList.Flink;
          Link != &AdapterObject->PhysicalObject->AdlList;
          Link = Link->Flink)
@@ -9239,6 +9865,9 @@ DxgkpDetachAdapterMemoryObjectAdlsLocked(
     PLIST_ENTRY Link;
 
     Link = AdapterObject->PhysicalObject->AdlList.Flink;
+
+    ASSERT(KeGetCurrentIrql() == APC_LEVEL);
+
     while (Link != &AdapterObject->PhysicalObject->AdlList)
     {
         PLIST_ENTRY Next = Link->Flink;
@@ -9370,6 +9999,8 @@ static VOID
 DxgkpDetachPhysicalMemoryObjectLocked(
     _In_ PDXGKP_PHYSICAL_MEMORY_OBJECT Object)
 {
+    ASSERT(Object != NULL);
+
     RemoveEntryList(&Object->ListEntry);
 }
 
@@ -10597,13 +11228,13 @@ DxgkCbMapMemory(
     Adapter = DxgkpHandleToAdapter(DeviceHandle);
     if (Adapter == NULL)
         return STATUS_INVALID_HANDLE;
-    if (CacheType < MmNonCached || CacheType > MmWriteCombined || !DxgkAdapterMapRangeAssigned(Adapter->TranslatedResources, TranslatedAddress, Length, InIoSpace))
+    if (CacheType < MmNonCached || CacheType > MmWriteCombined || !DxgkAdapterMapRangeAssigned(Adapter->TranslatedResources, TranslatedAddress, Length, InIoSpace, MapToUserMode))
     {
         /* A refused mapping is how a miniport loses an aperture it needs, and
          * the caller only sees STATUS_INVALID_PARAMETER. */
         DXGKRNL_ERR("DxgkCbMapMemory: refused adapter %p PA=0x%I64X len=0x%lX "
-                    "io=%d cache=%d (not in the adapter's translated resources)\n",
-                    Adapter, TranslatedAddress.QuadPart, Length, InIoSpace, CacheType);
+                    "io=%d user=%d cache=%d (invalid range or not in the adapter's translated resources)\n",
+                    Adapter, TranslatedAddress.QuadPart, Length, InIoSpace, MapToUserMode, CacheType);
         ExReleaseRundownProtection(&Adapter->ReverseCallbackRundownRef);
         return STATUS_INVALID_PARAMETER;
     }
@@ -12319,7 +12950,16 @@ DxgkpIsPostDisplayDevice(
     ULONG BytesPerPixel;
     ULONG ResultLength;
     GUID BusType;
+    BOOLEAN HasBusType;
     BOOLEAN AcpiEnumerated;
+    BOOLEAN FirmwareKnown;
+    BOOLEAN AdapterKnown = FALSE;
+    ULONG FirmwareSegment = 0;
+    ULONG FirmwareBus = 0;
+    ULONG FirmwareAddress = 0;
+    ULONG AdapterBus = 0;
+    ULONG AdapterAddress = 0;
+    DXGK_POST_LOCATION Location;
 
     PAGED_CODE();
 
@@ -12331,15 +12971,49 @@ DxgkpIsPostDisplayDevice(
     }
 
     BytesPerPixel = (Fb.PixelFormat < 8) ? 4 : (Fb.PixelFormat + 7) / 8;
-    AcpiEnumerated = Adapter->PhysicalDeviceObject != NULL &&
-                     NT_SUCCESS(IoGetDeviceProperty(Adapter->PhysicalDeviceObject,
-                                                    DevicePropertyBusTypeGuid,
-                                                    sizeof(BusType),
-                                                    &BusType,
-                                                    &ResultLength)) &&
+    HasBusType = Adapter->PhysicalDeviceObject != NULL &&
+                 NT_SUCCESS(IoGetDeviceProperty(Adapter->PhysicalDeviceObject,
+                                                DevicePropertyBusTypeGuid,
+                                                sizeof(BusType),
+                                                &BusType,
+                                                &ResultLength));
+    AcpiEnumerated = HasBusType &&
                      (IsEqualGUID(&BusType, &GUID_BUS_TYPE_ACPI) ||
                       /* Device-tree platform devices are enumerated by the HAL the way ACPI ones are on Windows. */
                       IsEqualGUID(&BusType, &GUID_BUS_TYPE_INTERNAL));
+    FirmwareKnown = InbvGetGopPciLocation(&FirmwareSegment, &FirmwareBus, &FirmwareAddress);
+    if (FirmwareKnown && HasBusType && IsEqualGUID(&BusType, &GUID_BUS_TYPE_PCI))
+    {
+        AdapterKnown = NT_SUCCESS(IoGetDeviceProperty(Adapter->PhysicalDeviceObject,
+                                                      DevicePropertyBusNumber,
+                                                      sizeof(AdapterBus),
+                                                      &AdapterBus,
+                                                      &ResultLength)) &&
+                       NT_SUCCESS(IoGetDeviceProperty(Adapter->PhysicalDeviceObject,
+                                                      DevicePropertyAddress,
+                                                      sizeof(AdapterAddress),
+                                                      &AdapterAddress,
+                                                      &ResultLength));
+    }
+    Location = DxgkAdapterPostLocation(FirmwareKnown,
+                                       FirmwareSegment,
+                                       FirmwareBus,
+                                       FirmwareAddress,
+                                       AdapterKnown,
+                                       AdapterBus,
+                                       AdapterAddress);
+    DXGKRNL_INFO("DxgkpIsPostDisplayDevice: adapter %p firmware %lu:%02lx:%02lx.%lx (%d) adapter %02lx:%02lx.%lx (%d) location %d\n",
+                  Adapter,
+                  FirmwareSegment,
+                  FirmwareBus,
+                  FirmwareAddress >> 16,
+                  FirmwareAddress & 0xFFFF,
+                  FirmwareKnown,
+                  AdapterBus,
+                  AdapterAddress >> 16,
+                  AdapterAddress & 0xFFFF,
+                  AdapterKnown,
+                  Location);
     if (AcpiEnumerated)
     {
         RTL_QUERY_REGISTRY_TABLE QueryTable[2];
@@ -12359,7 +13033,8 @@ DxgkpIsPostDisplayDevice(
     return DxgkAdapterIsPostDevice(Adapter->TranslatedResources,
                                    Fb.FrameBufferBase,
                                    (ULONGLONG)Fb.PixelsPerScanLine * BytesPerPixel * Fb.VerticalResolution,
-                                   AcpiEnumerated);
+                                   AcpiEnumerated,
+                                   Location);
 }
 
 /*
@@ -12392,6 +13067,8 @@ DxgkpAcquirePostDisplayOwnership(
     ULONGLONG                    GopQueryUs = 0;
     ULONGLONG                    StepStart100ns;
     BOOLEAN                      ReleasedByDriver = FALSE;
+    BOOLEAN                      ClaimantOwnsFramebuffer;
+    DXGK_POST_DISPLAY_CLAIM      Claim;
     NTSTATUS                     Status = STATUS_SUCCESS;
 
     PAGED_CODE();
@@ -12414,17 +13091,35 @@ DxgkpAcquirePostDisplayOwnership(
     RtlZeroMemory(&ReleasedDisplayInformation,
                   sizeof(ReleasedDisplayInformation));
 
-    if (!DxgkpIsPostDisplayDevice(Claimant))
+    ClaimantOwnsFramebuffer = DxgkpIsPostDisplayDevice(Claimant);
+
+    (VOID)KeWaitForSingleObject(&g_PostDisplayOwnershipMutex, Executive, KernelMode, FALSE, NULL);
+
+    {
+        PDEVICE_OBJECT OwnerDeviceObject;
+        PDXGKRNL_ADAPTER Owner = DxgkpReferencePostDisplayOwner(&OwnerDeviceObject);
+
+        Claim = DxgkPostDisplayCoreClaim(ClaimantOwnsFramebuffer,
+                                         DxgkpPostDisplayRole(Claimant),
+                                         Owner != NULL,
+                                         Owner == Claimant,
+                                         Owner != NULL ? DxgkpPostDisplayRole(Owner) :
+                                                         DxgkPostDisplayRoleNone);
+        if (OwnerDeviceObject != NULL)
+            ObDereferenceObject(OwnerDeviceObject);
+    }
+    if (Claim == DxgkPostDisplayClaimEmpty)
     {
         DXGKRNL_INFO("DxgkCbAcquirePostDisplayOwnership: adapter %p is not the "
                      "POST device; it gets an empty descriptor\n",
                      Claimant);
         DisplayInformation->TargetId = D3DDDI_ID_UNINITIALIZED;
+        KeReleaseMutex(&g_PostDisplayOwnershipMutex, FALSE);
         ExReleaseRundownProtection(&Claimant->ReverseCallbackRundownRef);
         return STATUS_SUCCESS;
     }
-
-    (VOID)KeWaitForSingleObject(&g_PostDisplayOwnershipMutex, Executive, KernelMode, FALSE, NULL);
+    ASSERT(Claim == DxgkPostDisplayClaimFramebuffer ||
+           Claim == DxgkPostDisplayClaimTakeOver);
 
     /*
      * Boot display ownership policy (the MSBDD handover, see
@@ -12444,9 +13139,10 @@ DxgkpAcquirePostDisplayOwnership(
         {
             RetainFallback =
                 Claimant->MiniportContext != NULL &&
-                !Claimant->IsBasicDisplayFallback &&
                 Owner->MiniportContext != NULL &&
-                Owner->IsBasicDisplayFallback;
+                Owner->MiniportContext->IsBasicDisplayFallback &&
+                DxgkPostDisplayCoreOutranks(DxgkpPostDisplayRole(Claimant),
+                                            DxgkpPostDisplayRole(Owner));
             if (!RetainFallback)
             {
                 DXGKRNL_TRACE("DxgkCbAcquirePostDisplayOwnership: boot display "
@@ -12485,7 +13181,8 @@ DxgkpAcquirePostDisplayOwnership(
             ObDereferenceObject(OwnerDeviceObject);
     }
 
-    if (ReleasedByDriver)
+    /* The firmware framebuffer of a taken-over holder lives in that holder's device, so the new owner cold-starts. */
+    if (ReleasedByDriver && Claim == DxgkPostDisplayClaimFramebuffer)
     {
         if (!DxgkpValidatePostDisplayInformation(
                  &ReleasedDisplayInformation))
@@ -12508,10 +13205,10 @@ DxgkpAcquirePostDisplayOwnership(
      * miniport must initialise its pipeline from scratch.  Return a
      * zeroed structure with STATUS_SUCCESS.
      */
-    if (!InbvHasValidGopFrameBuffer())
+    if (Claim != DxgkPostDisplayClaimFramebuffer || !InbvHasValidGopFrameBuffer())
     {
         DXGKRNL_TRACE("DxgkCbAcquirePostDisplayOwnership: "
-                      "no firmware framebuffer; miniport must cold-start\n");
+                      "no firmware framebuffer on this device; miniport must cold-start\n");
         goto TransferOwnership;
     }
 
@@ -12703,7 +13400,7 @@ Complete:
     AcquireCount = InterlockedIncrement(&Claimant->PostDisplayAcquireCount);
     if (AcquireCount <= 8 || !NT_SUCCESS(Status))
     {
-        DXGKRNL_INFO("DxgkCbAcquirePostDisplayOwnership #%ld: claimant=%p "
+        DXGKRNL_TRACE("DxgkCbAcquirePostDisplayOwnership #%ld: claimant=%p "
                     "owner=%p -> status=0x%08lx %lux%lu pitch=%lu fmt=%d "
                     "pa=0x%I64x fbstate=%d\n",
                     AcquireCount, Claimant, PreviousOwner, Status,
@@ -13415,7 +14112,7 @@ DxgkpCompleteAdapterStart(
     DxgkpCompletePostDisplayHandoff(Adapter, Status, Restartable);
     if (QueueHotPlug)
     {
-        (VOID)DxgkGpuVaInitializePageTablePool(Adapter);
+        DxgkpSharedPowerEnableInterface(Adapter);
         (VOID)DxgkVidPnQueueHotPlugRebuild(Adapter);
     }
 }
@@ -13842,6 +14539,16 @@ DxgkVsyncPowerDemand(
     PAGED_CODE();
     ASSERT(Adapter != NULL);
 
+    if (InterlockedCompareExchange(&Adapter->VsyncEnableDeferred, 0, 0) != 0)
+    {
+        Status = DxgkpSetVsyncInterruptState(Adapter, DXGK_VSYNC_ENABLE);
+        DXGKRNL_TRACE("DxgkVsyncPowerDemand: deferred CRTC_VSYNC enable -> 0x%08lX\n", Status);
+        if (NT_SUCCESS(Status))
+        {
+            ASSERT(InterlockedCompareExchange(&Adapter->VsyncInterruptEnabled, 0, 0) != 0);
+            InterlockedExchange(&Adapter->VsyncEnableDeferred, 0);
+        }
+    }
     if (!DxgkVsyncPowerCoreDemand(&Adapter->VsyncPower))
         return;
     KeWaitForSingleObject(&Adapter->VsyncControlMutex, Executive, KernelMode, FALSE, NULL);
@@ -14018,6 +14725,7 @@ DxgkAdapterStart(
     ULONG           StartGeneration;
     DXGK_ADAPTER_START_ROLE Role;
     DXGKP_ADAPTER_START_PROGRESS Progress;
+    DXGK_BOOT_SCREEN_ACTION BootScreenAction;
     BOOLEAN         Restartable;
 
     PAGED_CODE();
@@ -14321,7 +15029,17 @@ DxgkAdapterStart(
         }
     }
 
-    if (!Adapter->IsBasicDisplayFallback && DxgkpIsPostDisplayDevice(Adapter) && !DxgkpScreenLogRequested())
+    BootScreenAction = DxgkPostDisplayCoreBootScreenAction(Adapter->IsBasicDisplayFallback,
+                                                           DxgkpIsPostDisplayDevice(Adapter),
+                                                           DxgkpScreenLogRequested());
+    if (BootScreenAction == DxgkBootScreenDrawToCopy && !NT_SUCCESS(DxgkpDetachWholeBootScreen()))
+        BootScreenAction = DxgkBootScreenRelease;
+    if (BootScreenAction == DxgkBootScreenDrawToCopy && !Adapter->MiniportContext->IsBasicDisplayFallback)
+    {
+        InbvNotifyDisplayOwnershipLost(DxgkpInbvResetDisplay);
+        InbvNotifyDisplayOwnershipChange(TRUE);
+    }
+    if (BootScreenAction == DxgkBootScreenRelease)
     {
         /* TODO: keep boot output in a virtual frame buffer for the boot image relay instead of dropping it */
         DXGKRNL_TRACE("DxgkAdapterStart: POST display adapter %p takes the display from the boot screen\n", Adapter);
@@ -14331,6 +15049,7 @@ DxgkAdapterStart(
     /* Call miniport start. */
     DXGKRNL_TRACE("DxgkAdapterStart: calling DxgkDdiStartDevice MiniportCtx=%p\n",
                   Adapter->MiniportDeviceContext);
+    ASSERT(PsGetCurrentProcess() == PsInitialSystemProcess);
     InterlockedExchange(&Adapter->MiniportStartFailed, 0);
     StepStart100ns = DxgkpTraceNow100ns();
     Status = Adapter->MiniportContext->InitData.s.DxgkDdiStartDevice(
@@ -14392,6 +15111,8 @@ DxgkAdapterStart(
      * memory working set. Capture the potential connectors now, before the
      * paging context and desktop allocate persistent GPU resources. */
     Status = DxgkPnpCacheInitialChildRelations(Adapter);
+    if (NT_SUCCESS(Status))
+        Status = DxgkPnpEnableHotPlugDetection(Adapter);
     DxgkpEnablePeriodicInterruptHandoff(Adapter);
     DxgkEndKmdExclusive(Adapter, TRUE);
     DxgkUnblockInterruptCallbacks(Adapter);
@@ -14559,6 +15280,9 @@ DxgkAdapterStart(
                     Adapter->IndependentVidPnVSyncControl =
                         DxgkCapsCoreInterfaceVersionAtLeast(Adapter->MiniportContext->InitData.s.Version, DXGK_CAPS_CORE_LEVEL_WDDM_2_7) &&
                         Caps->MiscCaps.IndependentVidPnVSyncControl;
+                    Adapter->SupportContextlessPresent =
+                        DxgkCapsCoreInterfaceVersionAtLeast(Adapter->MiniportContext->InitData.s.Version, DXGK_CAPS_CORE_LEVEL_WDDM_2_4) &&
+                        Caps->MiscCaps.SupportContextlessPresent;
                     Adapter->DisplayableSupport =
                         DxgkCapsCoreInterfaceVersionAtLeast(Adapter->MiniportContext->InitData.s.Version, DXGK_CAPS_CORE_LEVEL_WDDM_3_0) &&
                         Caps->MiscCaps.DisplayableSupport;
@@ -14643,7 +15367,10 @@ DxgkAdapterStart(
         NTSTATUS PowerStatus = DxgkpInitializePowerManagement(Adapter);
 
         if (NT_SUCCESS(PowerStatus))
+        {
+            DxgkpSharedPowerRegisterInterface(Adapter);
             DxgkpStartRuntimePowerManagement(Adapter);
+        }
         else
         {
             DXGKRNL_WARN("DxgkAdapterStart: runtime power management unavailable 0x%08lX\n",
@@ -14826,6 +15553,7 @@ DxgkAdapterStart(
     {
         InterlockedExchange(&Adapter->SubmitDmaStopping, 0);
         InterlockedExchange(&Adapter->VidSchStopping, 0);
+        (VOID)DxgkGpuVaInitializePageTablePool(Adapter);
     }
     if (DxgkAdapterStartRoleRequiresDisplayPipeline(Role))
         DxgkPresentResume(Adapter);
@@ -14849,10 +15577,9 @@ DxgkAdapterStart(
         NTSTATUS VsyncStatus = DxgkpSetVsyncInterruptState(Adapter, DXGK_VSYNC_ENABLE);
 
         DXGKRNL_TRACE("DxgkAdapterStart: CRTC_VSYNC enable -> 0x%08lX\n", VsyncStatus);
+        InterlockedExchange(&Adapter->VsyncEnableDeferred, DxgkVsyncPowerCoreDeferStartEnable(VsyncStatus) ? 1 : 0);
         if (NT_SUCCESS(VsyncStatus))
             Progress.VsyncEnabled = TRUE;
-        else if (VsyncStatus != STATUS_NOT_SUPPORTED)
-            DXGKRNL_ERR("DxgkAdapterStart: miniport refused the vsync interrupt 0x%08lX\n", VsyncStatus);
     }
 
     /* Enable the GUID_DISPLAY_DEVICE_ARRIVAL device interface.
@@ -14948,6 +15675,11 @@ DxgkAdapterStart(
             }
             Progress.DisplayRegistered = TRUE;
         }
+        else
+        {
+            DxgkDisplayRegisterSourceDisplays(Adapter);
+            Progress.DisplayRegistered = TRUE;
+        }
         DisplayUs = DxgkpTraceElapsedUs(StepStart100ns);
     }
 
@@ -14971,10 +15703,13 @@ DxgkAdapterStart(
     Status = STATUS_SUCCESS;
     DxgkpCompleteAdapterStart(Adapter, StartGeneration, Status, TRUE);
 
-    /* A link that failed to train during the initial commit could not be
-     * retried while the adapter was still starting. */
+    /* A link that failed to train during the initial commit, or a connector
+     * change the driver indicated, could not be handled while the adapter
+     * was still starting. */
     if (InterlockedExchange(&Adapter->LinkRetrainPending, 0) != 0)
         (VOID)DxgkVidPnQueueHotPlugRebuild(Adapter);
+    if (InterlockedCompareExchange(&Adapter->ConnectorChangePending, 0, 0) != 0)
+        (VOID)DxgkVidPnQueueConnectionChangeDrain(Adapter);
     return Status;
 
 StartRollback:
@@ -15019,6 +15754,7 @@ DxgkpStopMiniportForTeardown(
         return STATUS_DELETE_PENDING;
     }
 
+    DxgkPnpDisableHotPlugDetection(Adapter);
     Status = Adapter->MiniportContext->InitData.s.DxgkDdiStopDevice(Adapter->MiniportDeviceContext);
     if (NT_SUCCESS(Status))
     {
@@ -15692,6 +16428,7 @@ DxgkpAdapterStopInternal(
      * stops referencing the PoFx handle it was given at start. */
     DxgkpStopRuntimePowerManagement(Adapter);
 
+    InterlockedExchange(&Adapter->VsyncEnableDeferred, 0);
     VsyncStatus =
         DxgkpSetVsyncInterruptState(
             Adapter,
@@ -16124,6 +16861,12 @@ DxgkAdapterRemove(
         ExFreePoolWithTag(Adapter->ChildDescriptors, TAG_DXGK_RESOURCES);
         Adapter->ChildDescriptors = NULL;
     }
+    if (Adapter->ChildConnectionRecords != NULL)
+    {
+        ExFreePoolWithTag(Adapter->ChildConnectionRecords, TAG_DXGK_RESOURCES);
+        Adapter->ChildConnectionRecords = NULL;
+        Adapter->ChildConnectionRecordCount = 0;
+    }
     /*
      * Adapter->Segments (DXGKRNL_SEGMENT array) is freed by
      * DxgkVidMmTeardownAdapter which is called earlier in DxgkAdapterStop.
@@ -16273,8 +17016,8 @@ DxgkpMiniportPnpDispatch(
      */
 
     /* Route \Device\Video0 PnP IRPs to the display handler. */
-    if (DxgkDisplayDispatchPnp(DeviceObject, Irp))
-        return STATUS_SUCCESS;
+    if (DxgkDisplayDispatchPnp(DeviceObject, Irp, &Status))
+        return Status;
 
     /* Route \Device\DxgKrnl PnP IRPs — complete with success (no-op). */
     if (GDxgControlDeviceObject != NULL && DeviceObject == GDxgControlDeviceObject)
@@ -16351,10 +17094,15 @@ DxgkpMiniportPnpDispatch(
             if (NT_SUCCESS(Status))
             {
                 LowerStart100ns = DxgkpTraceNow100ns();
-                Status = DxgkAdapterStart(
-                             Adapter,
-                             Stack->Parameters.StartDevice.AllocatedResources,
-                             Stack->Parameters.StartDevice.AllocatedResourcesTranslated);
+                if (!DxgkpDeferAdapterStart(Adapter,
+                                            Stack->Parameters.StartDevice.AllocatedResources,
+                                            Stack->Parameters.StartDevice.AllocatedResourcesTranslated))
+                {
+                    Status = DxgkpStartAdapterOnOwnThread(
+                                 Adapter,
+                                 Stack->Parameters.StartDevice.AllocatedResources,
+                                 Stack->Parameters.StartDevice.AllocatedResourcesTranslated);
+                }
                 AdapterStartUs = DxgkpTraceElapsedUs(LowerStart100ns);
                 if (!NT_SUCCESS(Status) &&
                     InterlockedCompareExchange(&Adapter->MiniportStartFailed, 0, 0) != 0 &&
@@ -16377,12 +17125,18 @@ DxgkpMiniportPnpDispatch(
 
         case IRP_MN_QUERY_REMOVE_DEVICE:
         {
-            if (DxgkIsDisplayAdapter(Adapter))
+            if (DxgkIsDisplayAdapter(Adapter) && !DxgkDisplayBeginRemove(Adapter))
             {
                 Irp->IoStatus.Status = STATUS_DEVICE_BUSY;
                 IoCompleteRequest(Irp, IO_NO_INCREMENT);
                 return STATUS_DEVICE_BUSY;
             }
+            return DxgkpForwardIrp(Adapter, Irp);
+        }
+
+        case IRP_MN_CANCEL_REMOVE_DEVICE:
+        {
+            DxgkDisplaySetRemovePending(Adapter, FALSE);
             return DxgkpForwardIrp(Adapter, Irp);
         }
 
@@ -16515,6 +17269,7 @@ DxgkpMiniportPnpDispatch(
 
         case IRP_MN_STOP_DEVICE:
         {
+            DxgkpDropDeferredStart(Adapter);
             Status = DxgkAdapterStop(Adapter);
             if (!NT_SUCCESS(Status))
             {
@@ -16528,6 +17283,8 @@ DxgkpMiniportPnpDispatch(
         case IRP_MN_REMOVE_DEVICE:
         {
             PDEVICE_OBJECT LowerDevice = Adapter->LowerDeviceObject;
+
+            DxgkpDropDeferredStart(Adapter);
 
             if (LowerDevice != NULL)
                 ObReferenceObject(LowerDevice);
@@ -16561,6 +17318,7 @@ DxgkpMiniportPnpDispatch(
             NTSTATUS NotifyStatus = STATUS_UNSUCCESSFUL;
             NTSTATUS StopStatus = STATUS_SUCCESS;
 
+            DxgkDisplaySetRemovePending(Adapter, TRUE);
             DxgkpAcquireAdapterMutexAfterStart(Adapter);
             PreviousState = Adapter->State;
             WaitForStop = (InterlockedCompareExchange(&Adapter->AdapterStopInProgress, 0, 0) != 0);
@@ -16981,15 +17739,12 @@ DxgkpMiniportPowerDispatch(
     }
 
     /* Check for display device (\Device\Video0) — not a real power device. */
+    if (DxgkIsDisplayBridgeDevice(DeviceObject))
     {
-        extern PDEVICE_OBJECT g_DisplayDeviceObject;
-        if (g_DisplayDeviceObject != NULL && DeviceObject == g_DisplayDeviceObject)
-        {
-            PoStartNextPowerIrp(Irp);
-            Irp->IoStatus.Status = STATUS_SUCCESS;
-            IoCompleteRequest(Irp, IO_NO_INCREMENT);
-            return STATUS_SUCCESS;
-        }
+        PoStartNextPowerIrp(Irp);
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
     }
 
     Adapter = DXGKRNL_ADAPTER_FROM_DEVOBJ(DeviceObject);
@@ -17521,6 +18276,8 @@ DxgkpAddDeviceRegistered(
     KeInitializeSpinLock(&Adapter->SubmitDmaLock);
     KeInitializeSpinLock(&Adapter->DmaBufferCacheLock);
     KeInitializeSpinLock(&Adapter->TdrHistoryLock);
+    KeInitializeSpinLock(&Adapter->SharedPowerLock);
+    InitializeListHead(&Adapter->SharedPowerRegistrations);
     KeInitializeMutex(&Adapter->AdapterMutex, 0);
     KeInitializeMutex(&Adapter->StablePowerMutex, 0);
     KeInitializeMutex(&Adapter->VidPnMutex, 0);
@@ -17611,6 +18368,7 @@ DxgkpAddDeviceRegistered(
     Adapter->VidMmDestroyWorkerCount = 0;
     Adapter->VidMmDestroyQueuesBlocked = 1;
     Adapter->HotPlugGeneration = 0;
+    Adapter->HotPlugRebuiltGeneration = 0;
     Adapter->HotPlugWorkActive = 0;
     Adapter->ChildEnumerationEpoch = 0;
     Adapter->ChildRelationsEnumerated = 0;
@@ -17680,6 +18438,22 @@ DxgkpAddDeviceRegistered(
     }
 
     InterlockedExchange(&Adapter->MiniportCallbacksValid, 1);
+
+    if (!MpCtx->UseDodLayout &&
+        DxgkCapsCoreInterfaceVersionAtLeast(MpCtx->InitData.s.Version, DXGK_CAPS_CORE_LEVEL_WDDM_2_2) &&
+        MpCtx->InitData.s.DxgkDdiExchangePreStartInfo != NULL)
+    {
+        DXGK_PRE_START_INFO PreStartInfo;
+        NTSTATUS PreStartStatus;
+
+        RtlZeroMemory(&PreStartInfo, sizeof(PreStartInfo));
+        PreStartStatus = MpCtx->InitData.s.DxgkDdiExchangePreStartInfo(Adapter->MiniportDeviceContext, &PreStartInfo);
+        /* TODO: keep the boot image on screen through DxgkDdiStartDevice when the driver reports SupportPreserveBootDisplay */
+        DPRINT1("DxgkpAddDevice: pre-start exchange 0x%08lX preserve-boot-display=%u uefi-fb-cpu-accessible=%u\n",
+                PreStartStatus,
+                (UINT)PreStartInfo.SupportPreserveBootDisplay,
+                (UINT)PreStartInfo.IsUEFIFrameBufferCpuAccessibleDuringStartup);
+    }
 
     DXGKRNL_TRACE("DxgkpAddDevice: MiniportDeviceContext = %p\n",
                   Adapter->MiniportDeviceContext);
@@ -18266,50 +19040,25 @@ DxgkpInitializeMiniport(
         return STATUS_INVALID_PARAMETER;
     }
 
-    /* The four PnP lifecycle callbacks are required as one transaction. */
-    if (DriverInitializationData->DxgkDdiAddDevice == NULL ||
-        DriverInitializationData->DxgkDdiStartDevice == NULL ||
-        DriverInitializationData->DxgkDdiStopDevice == NULL ||
-        DriverInitializationData->DxgkDdiRemoveDevice == NULL)
+    if (UseDodLayout)
     {
-        DXGKRNL_ERR("DxgkpInitializeMiniport: mandatory lifecycle callback missing (AddDevice=%p StartDevice=%p StopDevice=%p RemoveDevice=%p)\n",
-                    DriverInitializationData->DxgkDdiAddDevice,
-                    DriverInitializationData->DxgkDdiStartDevice,
-                    DriverInitializationData->DxgkDdiStopDevice,
-                    DriverInitializationData->DxgkDdiRemoveDevice);
-        return STATUS_INVALID_PARAMETER;
+        if (DriverInitializationData->DxgkDdiAddDevice == NULL ||
+            DriverInitializationData->DxgkDdiStartDevice == NULL ||
+            DriverInitializationData->DxgkDdiStopDevice == NULL ||
+            DriverInitializationData->DxgkDdiRemoveDevice == NULL)
+        {
+            DXGKRNL_ERR("DxgkpInitializeMiniport: mandatory lifecycle callback missing (AddDevice=%p StartDevice=%p StopDevice=%p RemoveDevice=%p)\n",
+                        DriverInitializationData->DxgkDdiAddDevice,
+                        DriverInitializationData->DxgkDdiStartDevice,
+                        DriverInitializationData->DxgkDdiStopDevice,
+                        DriverInitializationData->DxgkDdiRemoveDevice);
+            return STATUS_INVALID_PARAMETER;
+        }
     }
-
-    /*
-     * WDDM 2.3 replaces CommitVidPn with SetTimingsFromVidPn for full
-     * display miniports. Render-only full-table drivers have no CommitVidPn
-     * surface and are therefore not forced into a display contract.
-     */
-    if (!UseDodLayout &&
-        DxgkCapsCoreInterfaceVersionAtLeast(
-            Version, DXGK_CAPS_CORE_LEVEL_WDDM_2_3) &&
-        DriverInitializationData->DxgkDdiCommitVidPn != NULL &&
-        DriverInitializationData->DxgkDdiSetTimingsFromVidPn == NULL)
+    else if (!DxgkInitDataCoreHasRequiredMembers(DriverInitializationData, DriverInitDataSize))
     {
-        DXGKRNL_ERR("DxgkpInitializeMiniport: WDDM 2.3 display miniport "
-                    "is missing mandatory SetTimingsFromVidPn\n");
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    /*
-     * CollectDiagnosticInfo is a WDDM 2.6 core requirement for full graphics
-     * miniports. Its AddDevice failure form explicitly permits a NULL adapter
-     * context, so registration must establish the callback before any PDO is
-     * handed to the driver.
-     */
-    if (!UseDodLayout &&
-        DxgkCapsCoreInterfaceVersionAtLeast(
-            Version, DXGK_CAPS_CORE_LEVEL_WDDM_2_6) &&
-        DriverInitializationData->DxgkDdiCollectDiagnosticInfo == NULL)
-    {
-        DXGKRNL_ERR("DxgkpInitializeMiniport: WDDM 2.6 miniport "
-                    "is missing mandatory CollectDiagnosticInfo\n");
-        return STATUS_INVALID_PARAMETER;
+        DXGKRNL_ERR("DxgkpInitializeMiniport: a member every full miniport must supply is missing\n");
+        return STATUS_REVISION_MISMATCH;
     }
 
     /* --- One-time global init ------------------------------------------- */

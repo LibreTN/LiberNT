@@ -86,6 +86,7 @@ set(_fex_common_cmake_args
     -DDBG:BOOL=${DBG}
     -DBISON_EXECUTABLE:FILEPATH=${BISON_EXECUTABLE}
     -DFLEX_EXECUTABLE:FILEPATH=${FLEX_EXECUTABLE}
+    -DENABLE_CCACHE:BOOL=${ENABLE_CCACHE}
     -DENABLE_FEX_ARM64EC:BOOL=OFF
     -DENABLE_ROSTESTS:BOOL=OFF
     -DENABLE_WOW64:BOOL=OFF
@@ -98,8 +99,8 @@ set(_fex_common_cmake_args
     -DREACTOS_GRAPHICS_DRIVER_MODEL:STRING=${REACTOS_GRAPHICS_DRIVER_MODEL}
     -DREACTOS_TARGET_NT:STRING=${REACTOS_TARGET_NT}
     -DREACTOS_WDDM_LEVEL:STRING=${REACTOS_WDDM_LEVEL}
-    -DROSCONFIG_PROFILE:STRING=generic
-    -DROSCONFIG_SKIP_OVERRIDES:BOOL=ON
+    -DLNTCONFIG_PROFILE:STRING=generic
+    -DLNTCONFIG_SKIP_OVERRIDES:BOOL=ON
     -DSEPARATE_DBG:BOOL=${SEPARATE_DBG}
     -DUSE_DUMMY_PSEH:BOOL=${USE_DUMMY_PSEH}
     -DWITH_DEBUG_SYMBOLS:BOOL=${WITH_DEBUG_SYMBOLS})
@@ -224,8 +225,8 @@ endforeach()
 
 add_custom_target(arm64x_runtime ALL DEPENDS ${_arm64x_files})
 add_dependencies(arm64x_runtime fex_arm64ec_runtime)
-add_dependencies(bootcd arm64x_runtime)
-add_dependencies(preinstall_partition arm64x_runtime)
+add_dependencies(liberntiso arm64x_runtime)
+add_dependencies(preinstall_files arm64x_runtime)
 
 if(_arm64ec_system_files)
     add_cd_file(TARGET fex_arm64ec_runtime FILE ${_arm64ec_system_files}

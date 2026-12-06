@@ -56,7 +56,9 @@ list(APPEND SOURCE
     d2d1_1.idl
     d2d1_2.idl
     d2d1_3.idl
+    d2d1svg.idl
     d2d1effectauthor.idl
+    d2d1effectauthor_1.idl
     d2d1effects.idl
     d2d1effects_1.idl
     d2d1effects_2.idl
@@ -76,6 +78,7 @@ list(APPEND SOURCE
     filter.idl
     fusion.idl
     gameinput.idl
+    gameux.idl
     hlink.idl
     holographicspaceinterop.idl
     hstring.idl
@@ -181,6 +184,7 @@ list(APPEND SOURCE
     tuner.idl
     txcoord.idl
     txdtc.idl
+    uianimation.idl
     uiautomationclient.idl
     uiautomationcore.idl
     unknwn.idl
@@ -262,6 +266,7 @@ list(APPEND SOURCE
     windows.security.authorization.appcapabilityaccess.idl
     windows.security.credentials.idl
     windows.security.credentials.ui.idl
+    windows.security.cryptography.certificates.idl
     windows.security.cryptography.core.idl
     windows.security.cryptography.idl
     windows.security.enterprisedata.idl
@@ -292,6 +297,7 @@ list(APPEND SOURCE
     windows.ui.xaml.hosting.desktopwindowxamlsource.idl
     windows.ui.xaml.idl
     windows.ui.xaml.interop.idl
+    windows.web.http.idl
     windowscontracts.idl
     wincodec.idl
     wincodecsdk.idl

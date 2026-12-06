@@ -30,7 +30,7 @@ BEGIN
     IDS_STARTUP "Käynnistä-valikko\\Kaikki ohjelmat\\Käynnistys"
     IDS_LOCALSETTINGS "Paikalliset asetukset"
     IDS_LOCALAPPDATA "Paikalliset asetukset\\Ohjelmien tiedot"
-    IDS_TEMP "Paikalliset asetukset\\Tilapäiset tiedostot" /* See also TEMP_DIR in boot/bootdata/hivedef.inf */
+    IDS_TEMP "Paikalliset asetukset\\Tilapäiset tiedostot" /* See also TEMP_DIR in image/data/hivedef.inf */
     IDS_CACHE "Paikalliset asetukset\\Väliaikaiset Internet-tiedostot"
     IDS_HISTORY "Paikalliset asetukset\\Historia"
     IDS_COOKIES "Evästeet"

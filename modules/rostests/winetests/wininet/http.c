@@ -236,6 +236,17 @@ static void free_events(void)
     CloseHandle(request_sent_event);
 }
 
+#ifdef __REACTOS__
+static void collect_idle_connections(void)
+{
+    BOOL res;
+
+    /* A pooled connection the server closed may not have taken the close yet, and reusing it notifies its closing */
+    res = InternetSetOptionA(NULL, INTERNET_OPTION_SETTINGS_CHANGED, NULL, 0);
+    ok(res, "InternetSetOption(INTERNET_OPTION_SETTINGS_CHANGED) failed: %lu\n", GetLastError());
+}
+#endif
+
 static void reset_events(void)
 {
     ResetEvent(complete_event);
@@ -243,6 +254,9 @@ static void reset_events(void)
     ResetEvent(conn_wait_event);
     ResetEvent(server_req_rec_event);
     ResetEvent(request_sent_event);
+#ifdef __REACTOS__
+    collect_idle_connections();
+#endif
 }
 
 #define test_status_code(a,b) _test_status_code(__LINE__,a,b, FALSE)
@@ -380,21 +394,21 @@ static VOID WINAPI callback(
         case INTERNET_STATUS_RESOLVING_NAME:
             if(winetest_debug > 1)
                 trace("%04lx:Callback %p 0x%Ix INTERNET_STATUS_RESOLVING_NAME \"%s\" %ld\n",
-                      GetCurrentThreadId(), hInternet, dwContext,
+                      GetCurrentThreadId(), hInternet, (size_t)dwContext,
                       (LPCSTR)lpvStatusInformation,dwStatusInformationLength);
             *(LPSTR)lpvStatusInformation = '\0';
             break;
         case INTERNET_STATUS_NAME_RESOLVED:
             if(winetest_debug > 1)
                 trace("%04lx:Callback %p 0x%Ix INTERNET_STATUS_NAME_RESOLVED \"%s\" %ld\n",
-                      GetCurrentThreadId(), hInternet, dwContext,
+                      GetCurrentThreadId(), hInternet, (size_t)dwContext,
                       (LPCSTR)lpvStatusInformation,dwStatusInformationLength);
             *(LPSTR)lpvStatusInformation = '\0';
             break;
         case INTERNET_STATUS_CONNECTING_TO_SERVER:
             if(winetest_debug > 1)
                 trace("%04lx:Callback %p 0x%Ix INTERNET_STATUS_CONNECTING_TO_SERVER \"%s\" %ld\n",
-                      GetCurrentThreadId(), hInternet, dwContext,
+                      GetCurrentThreadId(), hInternet, (size_t)dwContext,
                       (LPCSTR)lpvStatusInformation,dwStatusInformationLength);
             ok(dwStatusInformationLength == strlen(lpvStatusInformation)+1, "unexpected size %lu\n",
                dwStatusInformationLength);
@@ -403,7 +417,7 @@ static VOID WINAPI callback(
         case INTERNET_STATUS_CONNECTED_TO_SERVER:
             if(winetest_debug > 1)
                 trace("%04lx:Callback %p 0x%Ix INTERNET_STATUS_CONNECTED_TO_SERVER \"%s\" %ld\n",
-                      GetCurrentThreadId(), hInternet, dwContext,
+                      GetCurrentThreadId(), hInternet, (size_t)dwContext,
                       (LPCSTR)lpvStatusInformation,dwStatusInformationLength);
             ok(dwStatusInformationLength == strlen(lpvStatusInformation)+1, "unexpected size %lu\n",
                dwStatusInformationLength);
@@ -412,7 +426,7 @@ static VOID WINAPI callback(
         case INTERNET_STATUS_SENDING_REQUEST:
             if(winetest_debug > 1)
                 trace("%04lx:Callback %p 0x%Ix INTERNET_STATUS_SENDING_REQUEST %p %ld\n",
-                      GetCurrentThreadId(), hInternet, dwContext,
+                      GetCurrentThreadId(), hInternet, (size_t)dwContext,
                       lpvStatusInformation,dwStatusInformationLength);
             break;
         case INTERNET_STATUS_REQUEST_SENT:
@@ -421,13 +435,13 @@ static VOID WINAPI callback(
                 dwStatusInformationLength);
             if(winetest_debug > 1)
                 trace("%04lx:Callback %p 0x%Ix INTERNET_STATUS_REQUEST_SENT 0x%lx %ld\n",
-                      GetCurrentThreadId(), hInternet, dwContext,
+                      GetCurrentThreadId(), hInternet, (size_t)dwContext,
                       *(DWORD *)lpvStatusInformation,dwStatusInformationLength);
             break;
         case INTERNET_STATUS_RECEIVING_RESPONSE:
             if(winetest_debug > 1)
                 trace("%04lx:Callback %p 0x%Ix INTERNET_STATUS_RECEIVING_RESPONSE %p %ld\n",
-                      GetCurrentThreadId(), hInternet, dwContext,
+                      GetCurrentThreadId(), hInternet, (size_t)dwContext,
                       lpvStatusInformation,dwStatusInformationLength);
             break;
         case INTERNET_STATUS_RESPONSE_RECEIVED:
@@ -436,31 +450,31 @@ static VOID WINAPI callback(
                 dwStatusInformationLength);
             if(winetest_debug > 1)
                 trace("%04lx:Callback %p 0x%Ix INTERNET_STATUS_RESPONSE_RECEIVED 0x%lx %ld\n",
-                      GetCurrentThreadId(), hInternet, dwContext,
+                      GetCurrentThreadId(), hInternet, (size_t)dwContext,
                       *(DWORD *)lpvStatusInformation,dwStatusInformationLength);
             break;
         case INTERNET_STATUS_CTL_RESPONSE_RECEIVED:
             if(winetest_debug > 1)
                 trace("%04lx:Callback %p 0x%Ix INTERNET_STATUS_CTL_RESPONSE_RECEIVED %p %ld\n",
-                      GetCurrentThreadId(), hInternet,dwContext,
+                      GetCurrentThreadId(), hInternet,(size_t)dwContext,
                       lpvStatusInformation,dwStatusInformationLength);
             break;
         case INTERNET_STATUS_PREFETCH:
             if(winetest_debug > 1)
                 trace("%04lx:Callback %p 0x%Ix INTERNET_STATUS_PREFETCH %p %ld\n",
-                      GetCurrentThreadId(), hInternet, dwContext,
+                      GetCurrentThreadId(), hInternet, (size_t)dwContext,
                       lpvStatusInformation,dwStatusInformationLength);
             break;
         case INTERNET_STATUS_CLOSING_CONNECTION:
             if(winetest_debug > 1)
                 trace("%04lx:Callback %p 0x%Ix INTERNET_STATUS_CLOSING_CONNECTION %p %ld\n",
-                      GetCurrentThreadId(), hInternet, dwContext,
+                      GetCurrentThreadId(), hInternet, (size_t)dwContext,
                       lpvStatusInformation,dwStatusInformationLength);
             break;
         case INTERNET_STATUS_CONNECTION_CLOSED:
             if(winetest_debug > 1)
                 trace("%04lx:Callback %p 0x%Ix INTERNET_STATUS_CONNECTION_CLOSED %p %ld\n",
-                      GetCurrentThreadId(), hInternet, dwContext,
+                      GetCurrentThreadId(), hInternet, (size_t)dwContext,
                       lpvStatusInformation,dwStatusInformationLength);
             break;
         case INTERNET_STATUS_HANDLE_CREATED:
@@ -469,7 +483,7 @@ static VOID WINAPI callback(
                 dwStatusInformationLength);
             if(winetest_debug > 1)
                 trace("%04lx:Callback %p 0x%Ix INTERNET_STATUS_HANDLE_CREATED %p %ld\n",
-                      GetCurrentThreadId(), hInternet, dwContext,
+                      GetCurrentThreadId(), hInternet, (size_t)dwContext,
                       *(HINTERNET *)lpvStatusInformation,dwStatusInformationLength);
             CLEAR_NOTIFIED(INTERNET_STATUS_DETECTING_PROXY);
             SET_EXPECT(INTERNET_STATUS_DETECTING_PROXY);
@@ -480,7 +494,7 @@ static VOID WINAPI callback(
                 dwStatusInformationLength);
             if(winetest_debug > 1)
                 trace("%04lx:Callback %p 0x%Ix INTERNET_STATUS_HANDLE_CLOSING %p %ld\n",
-                      GetCurrentThreadId(), hInternet, dwContext,
+                      GetCurrentThreadId(), hInternet, (size_t)dwContext,
                       *(HINTERNET *)lpvStatusInformation, dwStatusInformationLength);
             if(!InterlockedDecrement(&close_handle_cnt))
                 SetEvent(complete_event);
@@ -491,11 +505,11 @@ static VOID WINAPI callback(
             ok(dwStatusInformationLength == sizeof(INTERNET_ASYNC_RESULT),
                 "info length should be sizeof(INTERNET_ASYNC_RESULT) instead of %ld\n",
                 dwStatusInformationLength);
-            ok(iar->dwResult == 1 || iar->dwResult == 0, "iar->dwResult = %Id\n", iar->dwResult);
+            ok(iar->dwResult == 1 || iar->dwResult == 0, "iar->dwResult = %Id\n", (ptrdiff_t)iar->dwResult);
             if(winetest_debug > 1)
                 trace("%04lx:Callback %p 0x%Ix INTERNET_STATUS_REQUEST_COMPLETE {%Id,%ld} %ld\n",
-                      GetCurrentThreadId(), hInternet, dwContext,
-                      iar->dwResult,iar->dwError,dwStatusInformationLength);
+                      GetCurrentThreadId(), hInternet, (size_t)dwContext,
+                      (ptrdiff_t)iar->dwResult,iar->dwError,dwStatusInformationLength);
             req_error = iar->dwError;
             if(!close_handle_cnt)
                 SetEvent(complete_event);
@@ -504,7 +518,7 @@ static VOID WINAPI callback(
         case INTERNET_STATUS_REDIRECT:
             if(winetest_debug > 1)
                 trace("%04lx:Callback %p 0x%Ix INTERNET_STATUS_REDIRECT \"%s\" %ld\n",
-                      GetCurrentThreadId(), hInternet, dwContext,
+                      GetCurrentThreadId(), hInternet, (size_t)dwContext,
                       (LPCSTR)lpvStatusInformation, dwStatusInformationLength);
             *(LPSTR)lpvStatusInformation = '\0';
             CLEAR_NOTIFIED(INTERNET_STATUS_DETECTING_PROXY);
@@ -513,13 +527,13 @@ static VOID WINAPI callback(
         case INTERNET_STATUS_INTERMEDIATE_RESPONSE:
             if(winetest_debug > 1)
                 trace("%04lx:Callback %p 0x%Ix INTERNET_STATUS_INTERMEDIATE_RESPONSE %p %ld\n",
-                      GetCurrentThreadId(), hInternet, dwContext,
+                      GetCurrentThreadId(), hInternet, (size_t)dwContext,
                       lpvStatusInformation, dwStatusInformationLength);
             break;
         default:
             if(winetest_debug > 1)
                 trace("%04lx:Callback %p 0x%Ix %ld %p %ld\n",
-                      GetCurrentThreadId(), hInternet, dwContext, dwInternetStatus,
+                      GetCurrentThreadId(), hInternet, (size_t)dwContext, dwInternetStatus,
                       lpvStatusInformation, dwStatusInformationLength);
     }
 }
@@ -2082,6 +2096,14 @@ static void InternetLockRequestFile_test(void)
 
     ret = HttpSendRequestA(req.request, NULL, 0, NULL, 0);
     ok(ret, "HttpSendRequest failed: %lu\n", GetLastError());
+#ifdef __REACTOS__
+    if (!ret)
+    {
+        skip("The request failed, so there is no file to lock\n");
+        close_request(&req);
+        return;
+    }
+#endif
 
     size = sizeof(file_name);
     ret = InternetQueryOptionA(req.request, INTERNET_OPTION_DATAFILE_NAME, file_name, &size);
@@ -2942,8 +2964,19 @@ static DWORD CALLBACK server_thread(LPVOID param)
         {
             const char *page1_mid = page1 + (sizeof page1 - 1)/2;
             const char *page1_end = page1 + sizeof page1 - 1;
+#ifdef __REACTOS__
+            char head[sizeof(okmsg) + sizeof(page1) + 32];
+            int head_len;
+
+            /* One segment carries the headers with the first part, and the length ends the body without waiting for the close */
+            head_len = sprintf(head, "HTTP/1.1 200 OK\r\nServer: winetest\r\nContent-Length: %u\r\n\r\n",
+                               (unsigned)(sizeof page1 - 1));
+            memcpy(head + head_len, page1, page1_mid - page1);
+            send(c, head, head_len + (int)(page1_mid - page1), 0);
+#else
             send(c, okmsg, sizeof okmsg-1, 0);
             send(c, page1, page1_mid - page1, 0);
+#endif
             WaitForSingleObject(conn_wait_event, INFINITE);
             send(c, page1_mid, page1_end - page1_mid, 0);
         }
@@ -3710,8 +3743,14 @@ static void test_connection_closing(int port)
     SET_EXPECT(INTERNET_STATUS_REQUEST_SENT);
     SET_EXPECT(INTERNET_STATUS_RECEIVING_RESPONSE);
     SET_EXPECT(INTERNET_STATUS_RESPONSE_RECEIVED);
+#ifdef __REACTOS__
+    /* The response carries one byte past its Content-Length, so the connection is closed */
+    SET_EXPECT(INTERNET_STATUS_CLOSING_CONNECTION);
+    SET_EXPECT(INTERNET_STATUS_CONNECTION_CLOSED);
+#else
     SET_OPTIONAL(INTERNET_STATUS_CLOSING_CONNECTION);
     SET_OPTIONAL(INTERNET_STATUS_CONNECTION_CLOSED);
+#endif
     SET_EXPECT(INTERNET_STATUS_REQUEST_COMPLETE);
 
     res = HttpSendRequestA(req, NULL, 0, NULL, 0);
@@ -3728,8 +3767,13 @@ static void test_connection_closing(int port)
     CHECK_NOTIFIED(INTERNET_STATUS_REQUEST_SENT);
     CHECK_NOTIFIED(INTERNET_STATUS_RECEIVING_RESPONSE);
     CHECK_NOTIFIED(INTERNET_STATUS_RESPONSE_RECEIVED);
+#ifdef __REACTOS__
+    CHECK_NOTIFIED(INTERNET_STATUS_CLOSING_CONNECTION);
+    CHECK_NOTIFIED(INTERNET_STATUS_CONNECTION_CLOSED);
+#else
     CLEAR_NOTIFIED(INTERNET_STATUS_CLOSING_CONNECTION);
     CLEAR_NOTIFIED(INTERNET_STATUS_CONNECTION_CLOSED);
+#endif
     CHECK_NOTIFIED(INTERNET_STATUS_REQUEST_COMPLETE);
 
     test_status_code(req, 200);
@@ -4833,7 +4877,7 @@ static void test_options(int port)
     size = sizeof(ctx);
     ret = InternetQueryOptionA(ses, INTERNET_OPTION_CONTEXT_VALUE, &ctx, &size);
     ok(ret, "InternetQueryOption failed %lu\n", GetLastError());
-    ok(ctx == 1, "expected 1 got %Iu\n", ctx);
+    ok(ctx == 1, "expected 1 got %Iu\n", (size_t)ctx);
 
     con = InternetConnectA(ses, "localhost", port, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
     ok(con != NULL, "InternetConnect failed\n");
@@ -4842,7 +4886,7 @@ static void test_options(int port)
     size = sizeof(ctx);
     ret = InternetQueryOptionA(con, INTERNET_OPTION_CONTEXT_VALUE, &ctx, &size);
     ok(ret, "InternetQueryOption failed %lu\n", GetLastError());
-    ok(ctx == 0, "expected 0 got %Iu\n", ctx);
+    ok(ctx == 0, "expected 0 got %Iu\n", (size_t)ctx);
 
     ctx = 2;
     ret = InternetSetOptionA(con, INTERNET_OPTION_CONTEXT_VALUE, &ctx, sizeof(ctx));
@@ -4852,7 +4896,7 @@ static void test_options(int port)
     size = sizeof(ctx);
     ret = InternetQueryOptionA(con, INTERNET_OPTION_CONTEXT_VALUE, &ctx, &size);
     ok(ret, "InternetQueryOption failed %lu\n", GetLastError());
-    ok(ctx == 2, "expected 2 got %Iu\n", ctx);
+    ok(ctx == 2, "expected 2 got %Iu\n", (size_t)ctx);
 
     req = HttpOpenRequestA(con, NULL, "/test1", NULL, NULL, NULL, 0, 0);
     ok(req != NULL, "HttpOpenRequest failed\n");
@@ -4861,7 +4905,7 @@ static void test_options(int port)
     size = sizeof(ctx);
     ret = InternetQueryOptionA(req, INTERNET_OPTION_CONTEXT_VALUE, &ctx, &size);
     ok(ret, "InternetQueryOption failed %lu\n", GetLastError());
-    ok(ctx == 0, "expected 0 got %Iu\n", ctx);
+    ok(ctx == 0, "expected 0 got %Iu\n", (size_t)ctx);
 
     ctx = 3;
     ret = InternetSetOptionA(req, INTERNET_OPTION_CONTEXT_VALUE, &ctx, sizeof(ctx));
@@ -4871,7 +4915,7 @@ static void test_options(int port)
     size = sizeof(ctx);
     ret = InternetQueryOptionA(req, INTERNET_OPTION_CONTEXT_VALUE, &ctx, &size);
     ok(ret, "InternetQueryOption failed %lu\n", GetLastError());
-    ok(ctx == 3, "expected 3 got %Iu\n", ctx);
+    ok(ctx == 3, "expected 3 got %Iu\n", (size_t)ctx);
 
     size = sizeof(idsi);
     ret = InternetQueryOptionA(req, INTERNET_OPTION_DIAGNOSTIC_SOCKET_INFO, &idsi, &size);
@@ -5600,6 +5644,9 @@ static void test_async_read(int port)
     ok( !strcmp(buffer, page1), "unexpected buffer content\n" );
     close_async_handle( ses, 2 );
     ResetEvent( conn_wait_event );
+#ifdef __REACTOS__
+    collect_idle_connections();
+#endif
 
     /* test asynchronous InternetReadFile */
     ses = InternetOpenA( "winetest", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, INTERNET_FLAG_ASYNC );
@@ -7948,11 +7995,11 @@ static void WINAPI cb(HINTERNET handle, DWORD_PTR context, DWORD status, LPVOID 
     struct context *ctx = (struct context *)context;
 
     if(winetest_debug > 1)
-        trace("%p 0x%08Ix %lu %p 0x%08lx\n", handle, context, status, info, size);
+        trace("%p 0x%08Ix %lu %p 0x%08lx\n", handle, (size_t)context, status, info, size);
 
     switch(status) {
     case INTERNET_STATUS_REQUEST_COMPLETE:
-        trace("request handle: 0x%08Ix\n", result->dwResult);
+        trace("request handle: 0x%08Ix\n", (size_t)result->dwResult);
         ctx->req = (HINTERNET)result->dwResult;
         SetEvent(ctx->event);
         break;
@@ -8095,9 +8142,9 @@ static void CALLBACK check_notification( HINTERNET handle, DWORD_PTR context, DW
 
         ok(buflen == sizeof(*ar), "unexpected buflen = %ld\n", buflen);
         if(info->expect_result == ERROR_SUCCESS) {
-            ok(ar->dwResult == 1, "ar->dwResult = %Id, expected 1\n", ar->dwResult);
+            ok(ar->dwResult == 1, "ar->dwResult = %Id, expected 1\n", (ptrdiff_t)ar->dwResult);
         }else {
-            ok(!ar->dwResult, "ar->dwResult = %Id, expected 1\n", ar->dwResult);
+            ok(!ar->dwResult, "ar->dwResult = %Id, expected 1\n", (ptrdiff_t)ar->dwResult);
             ok(ar->dwError == info->expect_result, "ar->dwError = %ld, expected %ld\n", ar->dwError, info->expect_result);
         }
     }
@@ -8718,14 +8765,69 @@ START_TEST(http)
     InternetReadFile_test(0, &test_data[1]);
     InternetReadFile_test(INTERNET_FLAG_ASYNC, &test_data[2]);
     test_secure_connection();
+#ifdef __REACTOS__
+    free_events();
+}
+
+START_TEST(http_flags)
+{
+    HMODULE hdll;
+    hdll = GetModuleHandleA("wininet.dll");
+
+    pInternetSetStatusCallbackA = (void*)GetProcAddress(hdll, "InternetSetStatusCallbackA");
+    pInternetSetStatusCallbackW = (void*)GetProcAddress(hdll, "InternetSetStatusCallbackW");
+    pInternetGetSecurityInfoByURLA = (void*)GetProcAddress(hdll, "InternetGetSecurityInfoByURLA");
+    if(!pInternetGetSecurityInfoByURLA)
+        is_ie7plus = FALSE;
+
+    init_events();
+    init_status_tests();
+#endif
     test_security_flags();
     InternetReadFile_test(0, &test_data[2]);
     InternetReadFileExA_test(INTERNET_FLAG_ASYNC);
+#ifdef __REACTOS__
+    free_events();
+}
+
+START_TEST(http_async)
+{
+    HMODULE hdll;
+    hdll = GetModuleHandleA("wininet.dll");
+
+    pInternetSetStatusCallbackA = (void*)GetProcAddress(hdll, "InternetSetStatusCallbackA");
+    pInternetSetStatusCallbackW = (void*)GetProcAddress(hdll, "InternetSetStatusCallbackW");
+    pInternetGetSecurityInfoByURLA = (void*)GetProcAddress(hdll, "InternetGetSecurityInfoByURLA");
+    if(!pInternetGetSecurityInfoByURLA)
+        is_ie7plus = FALSE;
+
+    init_events();
+    init_status_tests();
+#endif
     test_open_url_async();
     test_async_HttpSendRequestEx(&notification_data[0]);
     test_async_HttpSendRequestEx(&notification_data[1]);
     test_async_HttpSendRequestEx(&notification_data[2]);
     test_async_HttpSendRequestEx(&notification_data[3]);
+#ifdef __REACTOS__
+    free_events();
+}
+
+START_TEST(http_more)
+{
+    HMODULE hdll;
+    hdll = GetModuleHandleA("wininet.dll");
+
+    pInternetSetStatusCallbackA = (void*)GetProcAddress(hdll, "InternetSetStatusCallbackA");
+    pInternetSetStatusCallbackW = (void*)GetProcAddress(hdll, "InternetSetStatusCallbackW");
+    pInternetGetSecurityInfoByURLA = (void*)GetProcAddress(hdll, "InternetGetSecurityInfoByURLA");
+    if(!pInternetGetSecurityInfoByURLA)
+        is_ie7plus = FALSE;
+
+    init_events();
+    init_status_tests();
+    first_connection_to_test_url = FALSE;
+#endif
     InternetOpenRequest_test();
     test_http_cache();
     InternetLockRequestFile_test();

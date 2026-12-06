@@ -1,9 +1,11 @@
 
 include_directories(
-    ${REACTOS_SOURCE_DIR}/sdk/include/reactos/drivers)
+    ${REACTOS_SOURCE_DIR}/sdk/include/libernt/drivers)
 
 list(APPEND SOURCE
     AfdHelpers.c
+    gracefulclose.c
+    udpdelivery.c
     poll.c
     send.c
     windowsize.c)

@@ -523,20 +523,15 @@ OFFSET(PbDpcStack, KPRCB, DpcStack),
 OFFSET(PbMaximumDpcQueueDepth, KPRCB, MaximumDpcQueueDepth),
 OFFSET(PbDpcRequestRate, KPRCB, DpcRequestRate),
 OFFSET(PbMinimumDpcRate, KPRCB, MinimumDpcRate),
-//OFFSET(PbDpcRequestSummary, KPRCB, DpcRequestSummary),
-//OFFSET(PbNormalDpcState, KPRCB, NormalDpcState),
-OFFSET(PbDpcInterruptRequested, KPRCB, DpcInterruptRequested), // not Win 10
-OFFSET(PbDpcThreadRequested, KPRCB, DpcThreadRequested), // not Win 10
+OFFSET(PbDpcRequestSummary, KPRCB, DpcRequestSummary),
+OFFSET(PbNormalDpcState, KPRCB, NormalDpcState),
 OFFSET(PbDpcRoutineActive, KPRCB, DpcRoutineActive),
-OFFSET(PbDpcThreadActive, KPRCB, DpcThreadActive), // not Win 10
-OFFSET(PbTimerHand, KPRCB, TimerHand), // not Win 10
 OFFSET(PbTimerRequest, KPRCB, TimerRequest), // not Win 10
 OFFSET(PbTickOffset, KPRCB, TickOffset), // not Win 10
 //OFFSET(PbInterruptObject, KPRCB, InterruptObject),
 OFFSET(PbMasterOffset, KPRCB, MasterOffset), // not Win 10
 OFFSET(PbDpcLastCount, KPRCB, DpcLastCount),
 OFFSET(PbQuantumEnd, KPRCB, QuantumEnd),
-OFFSET(PbDpcSetEventRequest, KPRCB, DpcSetEventRequest), // not Win 10
 OFFSET(PbIdleSchedule, KPRCB, IdleSchedule),
 OFFSET(PbReadySummary, KPRCB, ReadySummary),
 OFFSET(PbDispatcherReadyListHead, KPRCB, DispatcherReadyListHead),
@@ -554,7 +549,6 @@ OFFSET(PbMultiThreadSetMaster, KPRCB, MultiThreadSetMaster), // not Win 10
 //OFFSET(PbStartCycles, KPRCB, StartCycles),
 OFFSET(PbPageColor, KPRCB, PageColor),
 OFFSET(PbNodeColor, KPRCB, NodeColor),
-OFFSET(PbNodeShiftedColor, KPRCB,NodeShiftedColor),
 OFFSET(PbSecondaryColorMask, KPRCB, SecondaryColorMask),
 OFFSET(PbSleeping, KPRCB, Sleeping), // not Win 10
 //OFFSET(PbCycleTime, KPRCB, CycleTime),

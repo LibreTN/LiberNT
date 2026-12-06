@@ -747,44 +747,48 @@ static inline BYTE get_cache_pitch_family(SCRIPT_CACHE *psc)
     return ((ScriptCache *)*psc)->tm.tmPitchAndFamily;
 }
 
-static inline WORD get_cache_glyph(SCRIPT_CACHE *psc, DWORD c)
+static inline BOOL get_cache_glyph(SCRIPT_CACHE *psc, DWORD c, WORD *glyph)
 {
     CacheGlyphPage *page = ((ScriptCache *)*psc)->page[c / 0x10000];
-    WORD *block;
+    DWORD *block, entry;
 
-    if (!page) return 0;
+    *glyph = 0;
+    if (!page) return FALSE;
     block = page->glyphs[(c % 0x10000) >> GLYPH_BLOCK_SHIFT];
-    if (!block) return 0;
-    return block[(c % 0x10000) & GLYPH_BLOCK_MASK];
+    if (!block) return FALSE;
+    entry = block[(c % 0x10000) & GLYPH_BLOCK_MASK];
+    *glyph = LOWORD(entry);
+    return (entry & CACHE_GLYPH_KNOWN) != 0;
 }
 
 static inline WORD set_cache_glyph(SCRIPT_CACHE *psc, WCHAR c, WORD glyph)
 {
     CacheGlyphPage **page = &((ScriptCache *)*psc)->page[c / 0x10000];
-    WORD **block;
+    DWORD **block;
     if (!*page && !(*page = calloc(1, sizeof(CacheGlyphPage)))) return 0;
 
     block = &(*page)->glyphs[(c % 0x10000) >> GLYPH_BLOCK_SHIFT];
-    if (!*block && !(*block = calloc(GLYPH_BLOCK_SIZE, sizeof(WORD)))) return 0;
-    return ((*block)[(c % 0x10000) & GLYPH_BLOCK_MASK] = glyph);
+    if (!*block && !(*block = calloc(GLYPH_BLOCK_SIZE, sizeof(DWORD)))) return 0;
+    (*block)[(c % 0x10000) & GLYPH_BLOCK_MASK] = glyph | CACHE_GLYPH_KNOWN;
+    return glyph;
 }
 
 static inline BOOL get_cache_glyph_widths(SCRIPT_CACHE *psc, WORD glyph, ABC *abc)
 {
-    static const ABC nil;
-    ABC *block = ((ScriptCache *)*psc)->widths[glyph >> GLYPH_BLOCK_SHIFT];
+    CacheGlyphWidth *block = ((ScriptCache *)*psc)->widths[glyph >> GLYPH_BLOCK_SHIFT];
 
-    if (!block || !memcmp(&block[glyph & GLYPH_BLOCK_MASK], &nil, sizeof(ABC))) return FALSE;
-    memcpy(abc, &block[glyph & GLYPH_BLOCK_MASK], sizeof(ABC));
+    if (!block || !block[glyph & GLYPH_BLOCK_MASK].known) return FALSE;
+    *abc = block[glyph & GLYPH_BLOCK_MASK].abc;
     return TRUE;
 }
 
 static inline BOOL set_cache_glyph_widths(SCRIPT_CACHE *psc, WORD glyph, ABC *abc)
 {
-    ABC **block = &((ScriptCache *)*psc)->widths[glyph >> GLYPH_BLOCK_SHIFT];
+    CacheGlyphWidth **block = &((ScriptCache *)*psc)->widths[glyph >> GLYPH_BLOCK_SHIFT];
 
-    if (!*block && !(*block = calloc(GLYPH_BLOCK_SIZE, sizeof(ABC)))) return FALSE;
-    memcpy(&(*block)[glyph & GLYPH_BLOCK_MASK], abc, sizeof(ABC));
+    if (!*block && !(*block = calloc(GLYPH_BLOCK_SIZE, sizeof(CacheGlyphWidth)))) return FALSE;
+    (*block)[glyph & GLYPH_BLOCK_MASK].abc = *abc;
+    (*block)[glyph & GLYPH_BLOCK_MASK].known = TRUE;
     return TRUE;
 }
 
@@ -1632,13 +1636,25 @@ static HRESULT _ItemizeInternal(const WCHAR *pwcInChars, int cInChars,
         if (overrides)
             pItems[index].a.s.fOverrideDirection = (overrides[cnt] != 0);
         pItems[index].a.fRTL = odd(levels[cnt]);
+#ifdef __REACTOS__
+        /* Arabic numbers keep their right-to-left layout unless an override applies */
+        if (pItems[index].a.eScript == Script_Arabic_Numeric && !(overrides && overrides[cnt]))
+            pItems[index].a.fLayoutRTL = TRUE;
+        else
+#endif
         if (script_is_numeric(pItems[index].a.eScript))
             pItems[index].a.fLayoutRTL = layoutRTL;
         else
             pItems[index].a.fLayoutRTL = pItems[index].a.fRTL;
         pItems[index].a.s.uBidiLevel = levels[cnt];
     }
+#ifdef __REACTOS__
+    /* An override also brings a script whose own level is not the base one down to it */
+    else if (!pItems[index].a.s.uBidiLevel || (overrides && overrides[cnt]) ||
+             (psState && psState->fOverrideDirection))
+#else
     else if (!pItems[index].a.s.uBidiLevel || (overrides && overrides[cnt]))
+#endif
     {
         if (pItems[index].a.s.uBidiLevel != baselevel)
             pItems[index].a.s.fOverrideDirection = TRUE;
@@ -1730,13 +1746,23 @@ static HRESULT _ItemizeInternal(const WCHAR *pwcInChars, int cInChars,
                 else
                     layoutRTL = (layoutRTL || odd(layout_levels[cnt]));
                 pItems[index].a.fRTL = odd(levels[cnt]);
+#ifdef __REACTOS__
+                if (pItems[index].a.eScript == Script_Arabic_Numeric && !(overrides && overrides[cnt]))
+                    pItems[index].a.fLayoutRTL = TRUE;
+                else
+#endif
                 if (script_is_numeric(pItems[index].a.eScript))
                     pItems[index].a.fLayoutRTL = layoutRTL;
                 else
                     pItems[index].a.fLayoutRTL = pItems[index].a.fRTL;
                 pItems[index].a.s.uBidiLevel = levels[cnt];
             }
+#ifdef __REACTOS__
+            else if (!pItems[index].a.s.uBidiLevel || (overrides && overrides[cnt]) ||
+                     (psState && psState->fOverrideDirection))
+#else
             else if (!pItems[index].a.s.uBidiLevel || (overrides && overrides[cnt]))
+#endif
             {
                 if (pItems[index].a.s.uBidiLevel != baselevel)
                     pItems[index].a.s.fOverrideDirection = TRUE;
@@ -1945,6 +1971,44 @@ static void find_fallback_font(enum usp10_script scriptid, WCHAR *FaceName)
     }
     else
         lstrcpyW(FaceName,scriptInformation[scriptid].fallbackFont);
+
+#ifdef __REACTOS__
+    switch (scriptid)
+    {
+        case Script_CJK_Han:
+        case Script_Ideograph:
+        case Script_Bopomofo:
+        case Script_Kana:
+            if (!*FaceName || !lstrcmpW(FaceName, L"SimSun"))
+            {
+                LANGID lang = GetSystemDefaultLangID();
+                if (PRIMARYLANGID(lang) == LANG_CHINESE)
+                {
+                    if (SUBLANGID(lang) == SUBLANG_CHINESE_TRADITIONAL ||
+                        SUBLANGID(lang) == SUBLANG_CHINESE_HONGKONG ||
+                        SUBLANGID(lang) == SUBLANG_CHINESE_MACAU)
+                        lstrcpyW(FaceName, L"PMingLiU");
+                    else
+                        lstrcpyW(FaceName, L"SimSun");
+                }
+                else if (PRIMARYLANGID(lang) == LANG_KOREAN)
+                {
+                    lstrcpyW(FaceName, L"Gulim");
+                }
+                else
+                {
+                    lstrcpyW(FaceName, L"MS UI Gothic");
+                }
+            }
+            break;
+        case Script_Hangul:
+            if (!*FaceName)
+                lstrcpyW(FaceName, L"Gulim");
+            break;
+        default:
+            break;
+    }
+#endif
 }
 
 /***********************************************************************
@@ -2249,7 +2313,24 @@ static HRESULT SS_ItemOut( SCRIPT_STRING_ANALYSIS ssa,
         }
     }
     if (analysis->glyphs[iItem].fallbackFont)
+    {
+#ifdef __REACTOS__
+        TEXTMETRICW tmBase, tmFallback;
+        BOOL fBase = GetTextMetricsW(analysis->hdc, &tmBase);
+#endif
         oldFont = SelectObject(analysis->hdc, analysis->glyphs[iItem].fallbackFont);
+#ifdef __REACTOS__
+        if (fBase && GetTextMetricsW(analysis->hdc, &tmFallback))
+        {
+            UINT uAlign = GetTextAlign(analysis->hdc) & (TA_TOP | TA_BASELINE | TA_BOTTOM);
+
+            if (uAlign == TA_TOP)
+                iY += tmBase.tmAscent - tmFallback.tmAscent;
+            else if (uAlign == TA_BOTTOM)
+                iY += tmFallback.tmDescent - tmBase.tmDescent;
+        }
+#endif
+    }
 
     if (cStart >= 0 && analysis->pItem[iItem+1].iCharPos > cStart && analysis->pItem[iItem].iCharPos <= cStart)
         runStart = cStart - analysis->pItem[iItem].iCharPos;
@@ -3096,9 +3177,15 @@ HRESULT WINAPI ScriptIsComplex(const WCHAR *chars, int len, DWORD flag)
             return S_OK;
 
         script = get_char_script(chars,i,len, &consumed);
+#ifdef __REACTOS__
+        if ((scriptInformation[script].props.fComplex && (flag & SIC_COMPLEX)) ||
+            ((flag & SIC_NEUTRAL) && BIDI_IsNeutral(chars[i])))
+            return S_OK;
+#else
         if ((scriptInformation[script].props.fComplex && (flag & SIC_COMPLEX))||
             (!scriptInformation[script].props.fComplex && (flag & SIC_NEUTRAL)))
             return S_OK;
+#endif
     }
     return S_FALSE;
 }
@@ -3220,7 +3307,7 @@ HRESULT WINAPI ScriptShapeOpenType( HDC hdc, SCRIPT_CACHE *psc,
                     rChars[i+1] = pwcChars[(rtl)?idx-1:idx+1];
                     cluster = 1;
                 }
-                if (!(pwOutGlyphs[g] = get_cache_glyph(psc, chInput)))
+                if (!get_cache_glyph(psc, chInput, &pwOutGlyphs[g]))
                 {
                     WORD glyph;
                     if (!hdc)
@@ -3594,7 +3681,7 @@ HRESULT WINAPI ScriptGetCMap(HDC hdc, SCRIPT_CACHE *psc, const WCHAR *pwcInChars
             inChar = mirror_char(pwcInChars[i]);
         else
             inChar = pwcInChars[i];
-        if (!(pwOutGlyphs[i] = get_cache_glyph(psc, inChar)))
+        if (!get_cache_glyph(psc, inChar, &pwOutGlyphs[i]) || !pwOutGlyphs[i])
         {
             WORD glyph;
             if (!hdc) return E_PENDING;

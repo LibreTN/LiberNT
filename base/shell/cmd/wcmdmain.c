@@ -31,8 +31,8 @@
 #include "shellapi.h"
 #include "wine/debug.h"
 #ifdef __REACTOS__
-#include <reactos/buildno.h>
-#include <reactos/version.h>
+#include <libernt/buildno.h>
+#include <libernt/version.h>
 #endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(cmd);
@@ -82,6 +82,9 @@ static int line_count;
 static int max_height;
 
 static HANDLE control_c_event;
+#ifdef __REACTOS__
+static volatile LONG at_prompt;
+#endif
 
 #define MAX_WRITECONSOLE_SIZE 65535
 
@@ -331,6 +334,214 @@ static void update_input_buffer(WCHAR *inputBuffer, const DWORD inputBufferLengt
     }
 }
 
+#ifdef __REACTOS__
+static int __cdecl compare_entries(const void *first, const void *second)
+{
+    return _wcsicmp(((const WIN32_FIND_DATAW *)first)->cFileName, ((const WIN32_FIND_DATAW *)second)->cFileName);
+}
+
+static BOOL is_command_position(const WCHAR *inputBuffer, int pos)
+{
+    while (pos > 0 && (inputBuffer[pos - 1] == L' ' || inputBuffer[pos - 1] == L'\t' || inputBuffer[pos - 1] == L'@'))
+        pos--;
+    return pos == 0 || wcschr(L"&|(", inputBuffer[pos - 1]) != NULL;
+}
+
+static void add_entry(SEARCH_CONTEXT *sc, const WCHAR *name, DWORD attributes)
+{
+    int i;
+
+    for (i = 0; i < sc->entry_count; i++) {
+        if (!_wcsicmp(sc->fd[i].cFileName, name))
+            return;
+    }
+
+    memset(&sc->fd[sc->entry_count], 0, sizeof(sc->fd[0]));
+    wcsncpy_s(sc->fd[sc->entry_count].cFileName, ARRAY_SIZE(sc->fd[0].cFileName), name, _TRUNCATE);
+    sc->fd[sc->entry_count].dwFileAttributes = attributes;
+    sc->entry_count++;
+    sc->fd = xrealloc(sc->fd, (sc->entry_count + 1) * sizeof(WIN32_FIND_DATAW));
+}
+
+static BOOL has_path_extension(const WCHAR *name, const WCHAR *pathext)
+{
+    const WCHAR *ext = wcsrchr(name, L'.');
+    const WCHAR *item = pathext;
+    size_t len;
+
+    if (!ext)
+        return FALSE;
+
+    len = wcslen(ext);
+    while (*item) {
+        const WCHAR *end = wcschr(item, L';');
+        size_t itemLen = end ? (size_t)(end - item) : wcslen(item);
+
+        if (itemLen == len && !_wcsnicmp(item, ext, len))
+            return TRUE;
+        if (!end)
+            break;
+        item = end + 1;
+    }
+    return FALSE;
+}
+
+static void add_command_entries(SEARCH_CONTEXT *sc)
+{
+    WCHAR prefix[MAX_PATH], path[MAXSTRING], pathext[MAX_PATH], pattern[MAX_PATH], name[10];
+    WIN32_FIND_DATAW fd;
+    WCHAR *dir, *next;
+    HANDLE hff;
+    size_t len;
+    int i, j;
+
+    wcsncpy_s(prefix, ARRAY_SIZE(prefix), sc->searchstr, _TRUNCATE);
+    len = wcslen(prefix);
+    if (len && prefix[len - 1] == L'*')
+        prefix[--len] = L'\0';
+    if (!len || wcspbrk(prefix, L"\\/:*?\""))
+        return;
+
+    for (i = 0; i <= WCMD_EXIT; i++) {
+        if (inbuilt[i][0] && !_wcsnicmp(inbuilt[i], prefix, len)) {
+            for (j = 0; inbuilt[i][j]; j++)
+                name[j] = towlower(inbuilt[i][j]);
+            name[j] = L'\0';
+            add_entry(sc, name, 0);
+        }
+    }
+
+    if (!GetEnvironmentVariableW(L"PATHEXT", pathext, ARRAY_SIZE(pathext)))
+        wcscpy(pathext, L".COM;.EXE;.BAT;.CMD");
+    if (!GetEnvironmentVariableW(L"PATH", path, ARRAY_SIZE(path)))
+        return;
+
+    for (dir = path; dir && *dir; dir = next) {
+        next = wcschr(dir, L';');
+        if (next)
+            *next++ = L'\0';
+        if (!*dir)
+            continue;
+
+        wcsncpy_s(pattern, ARRAY_SIZE(pattern), dir, _TRUNCATE);
+        if (pattern[wcslen(pattern) - 1] != L'\\')
+            wcsncat_s(pattern, ARRAY_SIZE(pattern), L"\\", _TRUNCATE);
+        wcsncat_s(pattern, ARRAY_SIZE(pattern), prefix, _TRUNCATE);
+        wcsncat_s(pattern, ARRAY_SIZE(pattern), L"*", _TRUNCATE);
+
+        hff = FindFirstFileW(pattern, &fd);
+        if (hff == INVALID_HANDLE_VALUE)
+            continue;
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && has_path_extension(fd.cFileName, pathext))
+                add_entry(sc, fd.cFileName, fd.dwFileAttributes);
+        } while (FindNextFileW(hff, &fd));
+        FindClose(hff);
+    }
+}
+
+static int common_prefix_length(const SEARCH_CONTEXT *sc)
+{
+    int i, len = lstrlenW(sc->fd[0].cFileName);
+
+    for (i = 1; i < sc->entry_count; i++) {
+        int j = 0;
+
+        while (j < len && towlower(sc->fd[i].cFileName[j]) == towlower(sc->fd[0].cFileName[j]))
+            j++;
+        len = j;
+    }
+    return len;
+}
+
+static WCHAR read_key(const HANDLE hInput)
+{
+    INPUT_RECORD record;
+    DWORD count;
+
+    while (ReadConsoleInputW(hInput, &record, 1, &count) && count) {
+        if (record.EventType == KEY_EVENT && record.Event.KeyEvent.bKeyDown &&
+            record.Event.KeyEvent.uChar.UnicodeChar) {
+            return record.Event.KeyEvent.uChar.UnicodeChar;
+        }
+    }
+    return 0;
+}
+
+static void list_entries(const HANDLE hInput, const HANDLE hOutput, const SEARCH_CONTEXT *sc,
+                         CONSOLE_SCREEN_BUFFER_INFO *start)
+{
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    WCHAR prefix[MAXSTRING], line[MAXSTRING], question[96];
+    DWORD written, saved = 0;
+    COORD origin;
+    int width, height, columnWidth = 0, columns, rows, row, column, i;
+
+    origin.X = 0;
+    origin.Y = start->dwCursorPosition.Y;
+    if (start->dwCursorPosition.X > 0) {
+        ReadConsoleOutputCharacterW(hOutput, prefix, min((DWORD)start->dwCursorPosition.X, ARRAY_SIZE(prefix) - 1),
+                                    origin, &saved);
+    }
+
+    GetConsoleScreenBufferInfo(hOutput, &info);
+    width = max(info.dwSize.X, 1);
+    height = info.srWindow.Bottom - info.srWindow.Top + 1;
+
+    for (i = 0; i < sc->entry_count; i++) {
+        int len = lstrlenW(sc->fd[i].cFileName) + ((sc->fd[i].dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0);
+
+        columnWidth = max(columnWidth, len + 2);
+    }
+    columnWidth = min(columnWidth, width);
+    columns = max(width / columnWidth, 1);
+    rows = (sc->entry_count + columns - 1) / columns;
+
+    WriteConsoleW(hOutput, L"\r\n", 2, &written, NULL);
+    if (rows > height - 2) {
+        WCHAR answer;
+
+        _snwprintf(question, ARRAY_SIZE(question) - 1, L"Display all %d possibilities? (y or n) ", sc->entry_count);
+        question[ARRAY_SIZE(question) - 1] = L'\0';
+        WriteConsoleW(hOutput, question, lstrlenW(question), &written, NULL);
+        answer = read_key(hInput);
+        WriteConsoleW(hOutput, L"\r\n", 2, &written, NULL);
+        if (answer != L'y' && answer != L'Y')
+            rows = 0;
+    }
+
+    for (row = 0; row < rows; row++) {
+        int used = 0;
+
+        for (column = 0; column < columns; column++) {
+            const WIN32_FIND_DATAW *entry;
+            int len;
+
+            i = column * rows + row;
+            if (i >= sc->entry_count)
+                break;
+
+            entry = &sc->fd[i];
+            len = _snwprintf(&line[used], ARRAY_SIZE(line) - used - 1, L"%s%s", entry->cFileName,
+                             (entry->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? L"\\" : L"");
+            if (len < 0)
+                break;
+            used += len;
+            while (column + 1 < columns && (column + 1) * rows + row < sc->entry_count &&
+                   len < columnWidth && used < (int)ARRAY_SIZE(line) - 1) {
+                line[used++] = L' ';
+                len++;
+            }
+        }
+        WriteConsoleW(hOutput, line, used, &written, NULL);
+        WriteConsoleW(hOutput, L"\r\n", 2, &written, NULL);
+    }
+
+    WriteConsoleW(hOutput, prefix, saved, &written, NULL);
+    GetConsoleScreenBufferInfo(hOutput, start);
+}
+#endif
+
 /* Intended as a mostly drop-in replacement for ReadConsole, but with tab-completion support.
  */
 BOOL WCMD_read_console(const HANDLE hInput, WCHAR *inputBuffer, const DWORD inputBufferLength, LPDWORD numRead)
@@ -344,6 +555,9 @@ BOOL WCMD_read_console(const HANDLE hInput, WCHAR *inputBuffer, const DWORD inpu
     BOOL done = FALSE;
     BOOL ret = FALSE;
     int maxLen = 0;  /* Track maximum length in case user fetches a long string from a previous iteration in history. */
+#ifdef __REACTOS__
+    BOOL listed = FALSE;
+#endif
 
     if (!VerifyConsoleIoHandle(hInput) || !inputBuffer || !inputBufferLength) {
         return FALSE;
@@ -384,10 +598,21 @@ BOOL WCMD_read_console(const HANDLE hInput, WCHAR *inputBuffer, const DWORD inpu
         inputControl.dwControlKeyState = 0;
 
         /* Allow room for NULL terminator. inputBufferLength is at least 1 due to check above. */
+#ifdef __REACTOS__
+        SetLastError(NO_ERROR);
+#endif
         ret = ReadConsoleW(hInput, inputBuffer, inputBufferLength - 1, numRead, &inputControl);
         if (!ret) {
             break;
         }
+#ifdef __REACTOS__
+        if (!*numRead && GetLastError() == ERROR_OPERATION_ABORTED && ReadAcquire(&at_prompt))
+        {
+            /* Ctrl+C abandoned the typed line: leave it on screen and start the next prompt below it */
+            WCMD_output_asis(L"\r\n");
+            if (echo_mode) WCMD_output_asis(L"\r\n");
+        }
+#endif
 
         inputBuffer[*numRead] = L'\0';
         TRACE("ReadConsole: [%lu][%s]\n", *numRead, wine_dbgstr_w(inputBuffer));
@@ -426,7 +651,58 @@ BOOL WCMD_read_console(const HANDLE hInput, WCHAR *inputBuffer, const DWORD inpu
 
                 free_directory_entry_list(&sc);
                 build_directory_entry_list(&sc);
+#ifdef __REACTOS__
+                if (!sc.is_dir_search && is_command_position(inputBuffer, sc.search_pos))
+                    add_command_entries(&sc);
+                if (sc.entry_count > 1)
+                    qsort(sc.fd, sc.entry_count, sizeof(sc.fd[0]), compare_entries);
+                listed = FALSE;
+#endif
             }
+
+#ifdef __REACTOS__
+            if (sc.entry_count > 1 && !listed) {
+                WCHAR *before = xstrdupW(inputBuffer);
+                int typed, prefix;
+
+                if (!sc.insert_pos) {
+                    wcsncpy_s(&inputBuffer[sc.search_pos], inputBufferLength - sc.search_pos, sc.searchstr, _TRUNCATE);
+                    find_insert_pos(inputBuffer, lstrlenW(inputBuffer), &sc);
+                }
+
+                typed = lstrlenW(&inputBuffer[sc.insert_pos]);
+                while (typed && (inputBuffer[sc.insert_pos + typed - 1] == L'*' ||
+                                 inputBuffer[sc.insert_pos + typed - 1] == L'\"')) {
+                    typed--;
+                }
+
+                prefix = common_prefix_length(&sc);
+                if (prefix > typed) {
+                    memset(&sc.fd[sc.entry_count], 0, sizeof(sc.fd[0]));
+                    wcsncpy_s(sc.fd[sc.entry_count].cFileName, ARRAY_SIZE(sc.fd[0].cFileName),
+                              sc.fd[0].cFileName, prefix);
+                    sc.current_entry = sc.entry_count;
+                    update_input_buffer(inputBuffer, inputBufferLength, &sc);
+                    sc.current_entry = -1;
+                } else {
+                    wcsncpy_s(inputBuffer, inputBufferLength, before, _TRUNCATE);
+                    sc.insert_pos = 0;
+                    list_entries(hInput, hOutput, &sc, &startConsoleInfo);
+                    lastConsoleInfo = startConsoleInfo;
+                    maxLen = 0;
+                    listed = TRUE;
+                }
+                free(before);
+
+                free(lastResult);
+                lastResult = xstrdupW(inputBuffer);
+                curPos = lstrlenW(inputBuffer);
+                if (curPos > maxLen) {
+                    maxLen = curPos;
+                }
+                break;
+            }
+#endif
 
             if (sc.entry_count) {
                 get_next_matching_directory_entry(&sc, (inputControl.dwControlKeyState & SHIFT_PRESSED) ? TRUE : FALSE);
@@ -1738,7 +2014,7 @@ static CMD_NODE *node_create_binary(CMD_OPERATOR op, CMD_NODE *l, CMD_NODE *r)
     new->left = l;
     new->right = r;
     new->redirects = NULL;
-    new->do_echo = TRUE; /* always TRUE */
+    new->do_echo = l->do_echo;
 
     return new;
 }
@@ -2902,7 +3178,7 @@ static BOOL node_builder_parse(struct node_builder *builder, unsigned precedence
     CMD_FOR_CONTROL *for_ctrl = NULL;
     union token_parameter pmt;
     enum builder_token tkn;
-    BOOL done, do_echo = TRUE;
+    BOOL done = FALSE, do_echo = TRUE;
 
 #define ERROR_IF(x) if (x) {bogus_line = __LINE__; goto error_handling;}
     do
@@ -3267,7 +3543,7 @@ static void lexer_push_command(struct node_builder *builder,
                 unsigned fd = 1;
                 unsigned op = REDIR_WRITE_TO;
 
-                if (p > redirs && p[-1] >= L'2' && p[-1] <= L'9') fd = p[-1] - L'0';
+                if (p > redirs && p[-1] >= L'0' && p[-1] <= L'9') fd = p[-1] - L'0';
                 if (*++p == L'>') {p++; op = REDIR_WRITE_APPEND;}
                 if (*p == L'&' && (p[1] >= L'0' && p[1] <= L'9'))
                 {
@@ -3296,12 +3572,38 @@ static void lexer_push_command(struct node_builder *builder,
     *copyTo       = command;
 }
 
+static BOOL lexer_is_redirection_handle_digit(const WCHAR *line_start, const WCHAR *redir_pos,
+                                              const WCHAR *command, int command_len)
+{
+    const WCHAR *digit;
+    const WCHAR *before;
+
+    if (!command_len || redir_pos <= line_start)
+        return FALSE;
+
+    digit = redir_pos - 1;
+    if (*digit < L'0' || *digit > L'9' || command[command_len - 1] != *digit)
+        return FALSE;
+
+    if (digit == line_start)
+        return command_len == 1;
+
+    if (command_len == 1)
+        return digit[-1] != L'^';
+
+    before = digit - 1;
+    return iswspace(*before) || wcschr(L",;=()\"&|", *before) != NULL;
+}
+
 static WCHAR *fetch_next_line(BOOL first_line, WCHAR* buffer)
 {
     BOOL ret;
 
     if (!context) /* interactive mode */
     {
+#ifdef __REACTOS__
+        InterlockedExchange(&at_prompt, TRUE);
+#endif
         /* native does is this way... not symmetrical wrt. echo_mode */
         if (!first_line)
             WCMD_output_asis(WCMD_LoadMessage(WCMD_MOREPROMPT));
@@ -3369,7 +3671,8 @@ struct rebuild_flags
     unsigned in_echo : 1,
              depth;
 #ifdef __REACTOS__
-    unsigned show_noecho : 1;
+    unsigned show_noecho : 1,
+             noecho_shown : 1;
 #endif
 };
 
@@ -3513,8 +3816,11 @@ static BOOL rebuild_command_binary(struct command_rebuild *rb, const CMD_NODE *n
     if (rbflags.in_echo)
     {
         new_rbflags.depth = rbflags.depth;
+        new_rbflags.show_noecho = rbflags.show_noecho;
+        new_rbflags.noecho_shown = rbflags.show_noecho && !node->do_echo;
         ret = rebuild_append_command(rb, node->left, new_rbflags);
-        if (rebuild_shall_echo(node->left))
+        new_rbflags.noecho_shown = 0;
+        if (rbflags.show_noecho || rebuild_shall_echo(node->left))
             ret = ret && rebuild_append(rb, L" ") && rebuild_append(rb, op_string) &&
                 rebuild_append(rb, L" ") && rebuild_append_command(rb, node->right, new_rbflags);
         return ret;
@@ -3707,10 +4013,11 @@ static BOOL rebuild_append_command(struct command_rebuild *rb, const CMD_NODE *n
     {
 #ifdef __REACTOS__
         if (rbflags.in_echo && !rbflags.show_noecho) return TRUE;
+        if (!rbflags.noecho_shown && !rebuild_append(rb, L"@")) return FALSE;
 #else
         if (rbflags.in_echo) return TRUE;
-#endif
         if (!rebuild_append(rb, L"@")) return FALSE;
+#endif
     }
     switch (node->op)
     {
@@ -4049,14 +4356,10 @@ enum read_parse_line WCMD_ReadAndParseLine(CMD_NODE **output)
           curLen = &curRedirsLen;
 
 #ifdef __REACTOS__
-          redirStart = (curStringLen && curPos[-1] >= L'1' && curPos[-1] <= L'9' &&
-                        (curStringLen == 1 || iswspace(curPos[-2]))) ? curPos - 1 : curPos;
+          redirStart = lexer_is_redirection_handle_digit(extraSpace, curPos, curString, curStringLen) ? curPos - 1 : curPos;
 #endif
-          /* See if 1>, 2> etc, in which case we have some patching up
-             to do (provided there's a preceding whitespace, and enough
-             chars read so far) */
-          if (curStringLen && curPos[-1] >= L'1' && curPos[-1] <= L'9' &&
-              (curStringLen == 1 || iswspace(curPos[-2])))
+          /* A single-digit parameter before the operator is a handle number. */
+          if (lexer_is_redirection_handle_digit(extraSpace, curPos, curString, curStringLen))
           {
               curStringLen--;
               curString[curStringLen] = L'\0';
@@ -4488,11 +4791,27 @@ static RETURN_CODE for_control_execute_from_FILE(CMD_FOR_CONTROL *for_ctrl, FILE
     WCHAR buffer[MAXSTRING];
     int skip_count = for_ctrl->num_lines_to_skip;
     RETURN_CODE return_code = NO_ERROR;
+#ifdef __REACTOS__
+    char bufferA[MAXSTRING];
+    UINT code_page = GetConsoleOutputCP();
+
+    /* The lines are in the console code page, which chcp sets (Windows 11) */
+    if (!code_page) code_page = GetOEMCP();
+#endif
 
     /* Read line by line until end of file */
+#ifdef __REACTOS__
+    while (!WCMD_is_break(return_code) && fgets(bufferA, ARRAY_SIZE(bufferA), input))
+#else
     while (!WCMD_is_break(return_code) && fgetws(buffer, ARRAY_SIZE(buffer), input))
+#endif
     {
         size_t len;
+
+#ifdef __REACTOS__
+        if (!MultiByteToWideChar(code_page, 0, bufferA, -1, buffer, ARRAY_SIZE(buffer)))
+            buffer[0] = L'\0';
+#endif
 
         if (skip_count)
         {
@@ -4546,7 +4865,11 @@ static RETURN_CODE for_control_execute_fileset(CMD_FOR_CONTROL *for_ctrl, CMD_NO
         args++;
         wsprintfW(temp_cmd, L"CMD.EXE /C %s", args);
         TRACE("Reading output of '%s'\n", wine_dbgstr_w(temp_cmd));
+#ifdef __REACTOS__
+        input = _wpopen(temp_cmd, L"rt");
+#else
         input = _wpopen(temp_cmd, L"rt,ccs=unicode");
+#endif
         if (!input)
         {
             WCMD_print_error();
@@ -4569,7 +4892,11 @@ static RETURN_CODE for_control_execute_fileset(CMD_FOR_CONTROL *for_ctrl, CMD_NO
             if (element[0] == L'"' && match_ending_delim(element)) element++;
             /* Open the file, read line by line and process */
             TRACE("Reading input to parse from '%s'\n", wine_dbgstr_w(element));
+#ifdef __REACTOS__
+            input = _wfopen(element, L"rt");
+#else
             input = _wfopen(element, L"rt,ccs=unicode");
+#endif
             if (!input)
             {
                 WCMD_print_error();
@@ -4890,6 +5217,8 @@ static RETURN_CODE node_execute_with_echo(CMD_NODE *node, BOOL with_echo)
         WCHAR buffer[MAXSTRING];
         struct command_rebuild rb = {buffer, ARRAY_SIZE(buffer), 0};
         struct rebuild_flags rbflags = {.depth = 0, .in_echo = 1};
+
+        buffer[0] = L'\0';
 #ifdef __REACTOS__
         BOOL saved_delayed = delayedsubst;
         BOOL rebuilt;
@@ -4975,6 +5304,9 @@ RETURN_CODE WCMD_ctrlc_status(void)
 
 static BOOL WINAPI my_event_handler(DWORD ctrl)
 {
+#ifdef __REACTOS__
+    if (ctrl != CTRL_C_EVENT || !ReadAcquire(&at_prompt))
+#endif
     WCMD_output(L"\n");
     if (ctrl == CTRL_C_EVENT)
     {
@@ -5297,6 +5629,9 @@ int __cdecl wmain(int argc, WCHAR *argvW[])
     {
         if (rpl_status == RPL_SUCCESS && toExecute)
         {
+#ifdef __REACTOS__
+            InterlockedExchange(&at_prompt, FALSE);
+#endif
             ResetEvent(control_c_event);
             node_execute(toExecute);
             node_dispose_tree(toExecute);

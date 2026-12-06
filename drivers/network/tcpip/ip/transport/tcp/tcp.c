@@ -86,6 +86,8 @@ DisconnectTimeoutDpc(PKDPC Dpc,
 {
     PCONNECTION_ENDPOINT Connection = (PCONNECTION_ENDPOINT)DeferredContext;
 
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+
     IoQueueWorkItem(Connection->DisconnectWorkItem, DisconnectWorker, DelayedWorkQueue, Connection);
 }
 
@@ -508,7 +510,7 @@ TCPDisconnectDeliveredWorker(PVOID Context)
     PCONNECTION_ENDPOINT Connection = Context;
 
     LockObject(Connection);
-    FlushShutdownQueue(Connection, STATUS_SUCCESS);
+    CompleteShutdownRequestsInState(Connection, STATUS_SUCCESS);
     UnlockObject(Connection);
 
     DereferenceObject(Connection);
@@ -564,6 +566,7 @@ NTSTATUS TCPDisconnect
                 {
                     Bucket->Request.RequestNotifyObject = (PVOID)Complete;
                     Bucket->Request.RequestContext = Context;
+                    Bucket->Status = STATUS_SUCCESS;
                     InsertTailList(&Connection->ShutdownRequest, &Bucket->Entry);
 
                     ReferenceObject(Connection);
@@ -611,6 +614,7 @@ NTSTATUS TCPDisconnect
 
                 Bucket->Request.RequestNotifyObject = (PVOID)Complete;
                 Bucket->Request.RequestContext = Context;
+                Bucket->Status = STATUS_PENDING;
 
                 InsertTailList(&Connection->ShutdownRequest, &Bucket->Entry);
 
@@ -709,6 +713,18 @@ NTSTATUS TCPReceiveData
     return Status;
 }
 
+/* Runs on the stack's thread, behind the input that was queued when the send was */
+static
+void
+TCPSendTakenIn(void *Context)
+{
+    PTDI_BUCKET Bucket = Context;
+    PCONNECTION_ENDPOINT Connection = Bucket->AssociatedEndpoint;
+
+    CompleteBucket(Connection, Bucket, FALSE);
+    DereferenceObject(Connection);
+}
+
 NTSTATUS TCPSendData
 ( PCONNECTION_ENDPOINT Connection,
   PCHAR BufferData,
@@ -738,6 +754,37 @@ NTSTATUS TCPSendData
                                           FALSE));
 
     TI_DbgPrint(DEBUG_TCP,("[IP, TCPSendData] Send: %x, %d\n", Status, SendLength));
+
+    /* Urgent data is for its receiver to act on at once. A segment that looped back to this host is queued
+     * behind this call, so the send completes behind it: after the stack took the segment in and after the
+     * receive it satisfied was completed. */
+    if (Status == STATUS_SUCCESS && (Flags & TDI_SEND_EXPEDITED))
+    {
+        Bucket = ExAllocateFromNPagedLookasideList(&TdiBucketLookasideList);
+        if (Bucket)
+        {
+            Bucket->Request.RequestNotifyObject = Complete;
+            Bucket->Request.RequestContext = Context;
+            Bucket->AssociatedEndpoint = Connection;
+            Bucket->Status = STATUS_SUCCESS;
+            Bucket->Information = *BytesSent;
+
+            ReferenceObject(Connection);
+            if (tcpip_callback(TCPSendTakenIn, Bucket) == ERR_OK)
+            {
+                Status = STATUS_PENDING;
+            }
+            else
+            {
+                DereferenceObject(Connection);
+                ExFreeToNPagedLookasideList(&TdiBucketLookasideList, Bucket);
+            }
+        }
+
+        TI_DbgPrint(DEBUG_TCP, ("[IP, TCPSendData] Leaving. Status = %x\n", Status));
+        DereferenceObject(Connection);
+        return Status;
+    }
 
     /* Keep this request around ... there was no data yet */
     if (Status == STATUS_PENDING)
@@ -982,9 +1029,9 @@ TCPSetKeepAliveValues(
 }
 
 NTSTATUS
-TCPGetSocketStatus(
+TCPSetKeepAliveCount(
     PCONNECTION_ENDPOINT Connection,
-    PULONG State)
+    ULONG KeepAliveCount)
 {
     if (!Connection)
         return STATUS_UNSUCCESSFUL;
@@ -992,8 +1039,70 @@ TCPGetSocketStatus(
     if (Connection->SocketContext == NULL)
         return STATUS_UNSUCCESSFUL;
 
-    LibTCPGetSocketStatus(Connection->SocketContext, State);
+    LibTcpSetKeepAliveCount(Connection->SocketContext, KeepAliveCount);
     return STATUS_SUCCESS;
+}
+
+NTSTATUS
+TCPSetQosTos(
+    PCONNECTION_ENDPOINT Connection,
+    UCHAR QosTos)
+{
+    ASSERT((QosTos & 3) == 0);
+
+    if (!Connection)
+        return STATUS_UNSUCCESSFUL;
+
+    if (Connection->SocketContext == NULL)
+        return STATUS_UNSUCCESSFUL;
+
+    LibTCPSetQosTos(Connection->SocketContext, QosTos);
+    return STATUS_SUCCESS;
+}
+
+VOID
+TCPGetStatistics(
+    PMIB_TCPSTATS Statistics)
+{
+    LIBTCP_STATISTICS Counters;
+
+    LibTCPGetStatistics(FALSE, &Counters);
+    RtlZeroMemory(Statistics, sizeof(*Statistics));
+    Statistics->RtoAlgorithm = MIB_TCP_RTO_VANJ;
+    /* TODO: INFO_NEEDED: dwRtoMin and dwRtoMax as Windows 11 reports them */
+    Statistics->dwMaxConn = (DWORD)-1;
+    Statistics->dwActiveOpens = Counters.ActiveOpens;
+    Statistics->dwPassiveOpens = Counters.PassiveOpens;
+    Statistics->dwAttemptFails = Counters.AttemptFails;
+    Statistics->dwEstabResets = Counters.EstablishedResets;
+    Statistics->dwCurrEstab = Counters.CurrentEstablished;
+    Statistics->dwInSegs = Counters.InSegments;
+    Statistics->dwOutSegs = Counters.OutSegments;
+    Statistics->dwRetransSegs = Counters.RetransmittedSegments;
+    Statistics->dwInErrs = Counters.InErrors;
+    Statistics->dwOutRsts = Counters.OutResets;
+    Statistics->dwNumConns = Counters.Connections;
+}
+
+NTSTATUS
+TCPGetSocketStatus(
+    PCONNECTION_ENDPOINT Connection,
+    PULONG State)
+{
+    NTSTATUS Status = STATUS_UNSUCCESSFUL;
+
+    if (!Connection)
+        return STATUS_UNSUCCESSFUL;
+
+    LockObject(Connection);
+    if (Connection->SocketContext != NULL)
+    {
+        LibTCPGetSocketStatus(Connection->SocketContext, State);
+        Status = STATUS_SUCCESS;
+    }
+    UnlockObject(Connection);
+
+    return Status;
 }
 
 /* EOF */

@@ -112,7 +112,8 @@ NtfsFastIoRead(
 
     if (!FileCB || FileCB->IsVolumeOpen || !FileCB->StreamCB ||
         FileObject->FsContext != FileCB->StreamCB ||
-        FsRtlAreThereCurrentFileLocks(&FileCB->StreamCB->FileLock))
+        FsRtlAreThereCurrentFileLocks(&FileCB->StreamCB->FileLock) ||
+        !FsRtlOplockIsFastIoPossible(&FileCB->StreamCB->Oplock))
     {
         return FALSE;
     }
@@ -257,10 +258,7 @@ NtfsFastIoQueryOpen(
     _Out_ PFILE_NETWORK_OPEN_INFORMATION NetworkInformation,
     _In_ PDEVICE_OBJECT DeviceObject)
 {
-    DBG_UNREFERENCED_PARAMETER(Irp);
-    DBG_UNREFERENCED_PARAMETER(NetworkInformation);
-    DBG_UNREFERENCED_PARAMETER(DeviceObject);
-    return FALSE;
+    return NtfsQueryOpen(DeviceObject, Irp, NetworkInformation);
 }
 
 BOOLEAN

@@ -72,14 +72,14 @@ DWORD WINAPI DsGetDcOpenW(LPCWSTR domain, ULONG flags, LPCWSTR site,
 NET_API_STATUS WINAPI NetValidatePasswordPolicy(
     LPCWSTR servername,
     LPVOID qualifier,
-    DWORD validation_type,
+    NET_VALIDATE_PASSWORD_TYPE validation_type,
     LPVOID input_arg,
     LPVOID *output_arg)
 {
     NET_API_STATUS status;
     NET_VALIDATE_OUTPUT_ARG *out = NULL;
 
-    FIXME("(%s, %p, %lu, %p, %p) stub!\n",
+    FIXME("(%s, %p, %u, %p, %p) stub!\n",
           debugstr_w(servername), qualifier, validation_type, input_arg, output_arg);
 
     if (!output_arg)
@@ -291,11 +291,15 @@ DWORD WINAPI DavGetUNCFromHTTPPath(const WCHAR *http_path, WCHAR *buf, DWORD *bu
  */
 HRESULT WINAPI NetGetAadJoinInformation(LPCWSTR tenant_id, PDSREG_JOIN_INFO *join_info)
 {
-    FIXME("(%s, %p): stub\n", debugstr_w(tenant_id), join_info);
-    return ERROR_CALL_NOT_IMPLEMENTED;
+    /* TODO: report joined accounts once the device can join a directory tenant; it is never joined now. */
+    TRACE("(%s, %p)\n", debugstr_w(tenant_id), join_info);
+    if (!join_info)
+        return E_INVALIDARG;
+    *join_info = NULL;
+    return S_OK;
 }
 
 void NET_API_FUNCTION NetFreeAadJoinInformation(DSREG_JOIN_INFO *join_info)
 {
-    FIXME("%p): stub\n", join_info);
+    TRACE("(%p)\n", join_info);
 }

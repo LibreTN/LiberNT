@@ -1,7 +1,7 @@
 /*
  * PROJECT:     LiberNT API tests
  * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
- * PURPOSE:     Test cmd.exe batch scripts: echo-on display, %* and syntax errors
+ * PURPOSE:     Test cmd.exe batch scripts: echo-on display, %*, syntax errors, IF redirections, FOR /F code pages and start arguments
  * COPYRIGHT:   Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  */
 
@@ -260,6 +260,114 @@ static void test_echo_on_redirections_and_keywords(void)
     delete_file("echoon2.cmd");
 }
 
+static void test_echo_on_noecho_chains(void)
+{
+    write_file("echoon3.cmd",
+        "@prompt X$G\r\n"
+        "@echo on\r\n"
+        "for %%i in (zz_absent.exe) do @echo | set /p x=%%~$PATH:i\r\n"
+        "for %%i in (1) do @echo A && echo B\r\n"
+        "for %%i in (1) do @echo C | find \"C\"\r\n"
+        "for %%i in (1) do @(echo H) || echo I\r\n"
+        "@echo F & echo G\r\n"
+        "@echo off\r\n");
+    check_cmd(__LINE__, "cmd /c echoon3.cmd", NULL, 0,
+        "\r\n"
+        "X>for %i in (zz_absent.exe) do @echo   | set /p x=%~$PATH:i \r\n"
+        "\r\n"
+        "X>for %i in (1) do @echo A   && echo B \r\n"
+        "A \r\n"
+        "B\r\n"
+        "\r\n"
+        "X>for %i in (1) do @echo C   | find \"C\" \r\n"
+        "C \r\n"
+        "\r\n"
+        "X>for %i in (1) do @(echo H )  || echo I \r\n"
+        "H\r\n"
+        "F \r\n"
+        "G\r\n", TRUE);
+    delete_file("echoon3.cmd");
+}
+
+static void test_set_filter_redirections(void)
+{
+    /* Whitespace left in the command tail before a redirection is not part
+       of the variable name prefix filter: 'set WENVF 2>nul' must still find
+       WENVF. echo, in contrast, keeps that whitespace verbatim. */
+    write_file("setfilter.cmd",
+        "@echo off\r\n"
+        "set WENVF=visible\r\n"
+        "set WENVF 2>nul\r\n"
+        "set WENVF \r\n"
+        "set WENVF 1>sfltr1.out\r\n"
+        "set WENVF >sfltr2.out\r\n"
+        "set WENVF 2>nul 1>sfltr3.out\r\n"
+        "echo echokeep 2>nul\r\n");
+    check_cmd(__LINE__, "cmd /c setfilter.cmd", NULL, 0,
+        "WENVF=visible\r\n"
+        "WENVF=visible\r\n"
+        "echokeep \r\n", TRUE);
+    check_file(__LINE__, "sfltr1.out", "WENVF=visible\r\n");
+    check_file(__LINE__, "sfltr2.out", "WENVF=visible\r\n");
+    check_file(__LINE__, "sfltr3.out", "WENVF=visible\r\n");
+    delete_file("setfilter.cmd");
+}
+
+static void test_digit_redirections(void)
+{
+    write_file("digitredir.cmd",
+        "@echo off\r\n"
+        "echo X0=0>>d0.out\r\n"
+        "echo X1=1>>d1.out\r\n"
+        "echo X2=2>>d2.out\r\n"
+        "echo X7=7>>d7.out\r\n"
+        "echo X17=17>>d17.out\r\n"
+        "echo XS0=0 >>ds0.out\r\n"
+        "echo T0=0>t0.out\r\n"
+        "echo T1=1>t1.out\r\n"
+        "echo T2=2>t2.out\r\n"
+        "echo C0,0>>c0.out\r\n"
+        "echo S0;0>>s0.out\r\n"
+        "echo ED0^=0>>ed0.out\r\n"
+        "echo DC0=^^0>>dc0.out\r\n"
+        "echo EQ^\"0>>eq0.out\r\n"
+        "echo P(0>>p0.out\r\n"
+        "echo RP)0>>rp0.out\r\n"
+        "echo A1=foo1>>a1.out\r\n"
+        "echo E0=^0>>e0.out\r\n");
+    check_cmd(__LINE__, "cmd /c digitredir.cmd", NULL, 0,
+        "X0=\r\n"
+        "X2=\r\n"
+        "X7=\r\n"
+        "T0=\r\n"
+        "T2=\r\n"
+        "C0,\r\n"
+        "S0;\r\n"
+        "ED0=\r\n"
+        "EQ\"\r\n"
+        "P(\r\n"
+        "RP)\r\n", TRUE);
+    check_file(__LINE__, "d0.out", "");
+    check_file(__LINE__, "d1.out", "X1=\r\n");
+    check_file(__LINE__, "d2.out", "");
+    check_file(__LINE__, "d7.out", "");
+    check_file(__LINE__, "d17.out", "X17=17\r\n");
+    check_file(__LINE__, "ds0.out", "XS0=0 \r\n");
+    check_file(__LINE__, "t0.out", "");
+    check_file(__LINE__, "t1.out", "T1=\r\n");
+    check_file(__LINE__, "t2.out", "");
+    check_file(__LINE__, "c0.out", "");
+    check_file(__LINE__, "s0.out", "");
+    check_file(__LINE__, "ed0.out", "");
+    check_file(__LINE__, "dc0.out", "DC0=^0\r\n");
+    check_file(__LINE__, "eq0.out", "");
+    check_file(__LINE__, "p0.out", "");
+    check_file(__LINE__, "rp0.out", "");
+    check_file(__LINE__, "a1.out", "A1=foo1\r\n");
+    check_file(__LINE__, "e0.out", "E0=0\r\n");
+    delete_file("digitredir.cmd");
+}
+
 static void test_all_arguments(void)
 {
     write_file("bar.bat", "@echo [%*]\r\n");
@@ -344,9 +452,161 @@ static void test_exit_codes(void)
     delete_file("bat1.cmd");
 }
 
+static void test_if_redirections(void)
+{
+    write_file("ifredir.cmd",
+        "@echo off\r\n"
+        "if not exist nothere echo a>ifa.txt 2>&1\r\n"
+        "if not exist nothere (\r\n"
+        "    echo y\r\n"
+        "    echo b>ifb.txt 2>&1\r\n"
+        ")\r\n"
+        "echo after\r\n");
+    check_cmd(__LINE__, "cmd /c ifredir.cmd", NULL, 0, "y\r\nafter\r\n", TRUE);
+    check_file(__LINE__, "ifa.txt", "a\r\n");
+    check_file(__LINE__, "ifb.txt", "b\r\n");
+    delete_file("ifredir.cmd");
+}
+
+/* FOR /F reads a file in the console code page that chcp sets (Windows 11: found under 65001, not under 437) */
+static void test_for_f_code_page(void)
+{
+    UINT input_cp = GetConsoleCP(), output_cp = GetConsoleOutputCP();
+    WCHAR path[MAX_PATH];
+    HANDLE file;
+
+    StringCbPrintfW(path, sizeof(path), L"%hs\\caf\x00e9.txt", s_dir);
+    file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    ok(file != INVALID_HANDLE_VALUE, "Creating the accented file failed with %lu\n", GetLastError());
+    if (file == INVALID_HANDLE_VALUE)
+        return;
+    CloseHandle(file);
+
+    write_file("names.txt", "caf\xc3\xa9.txt\r\n");
+    write_file("forf.cmd",
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        "for /f \"usebackq delims=\" %%a in (\"names.txt\") do if exist \"%%a\" (echo UTF8_FOUND) else (echo UTF8_MISSING)\r\n"
+        "chcp 437 >nul\r\n"
+        "for /f \"usebackq delims=\" %%a in (\"names.txt\") do if exist \"%%a\" (echo OEM_FOUND) else (echo OEM_MISSING)\r\n");
+    check_cmd(__LINE__, "cmd /c forf.cmd", NULL, 0, "UTF8_FOUND\r\nOEM_MISSING\r\n", TRUE);
+
+    SetConsoleCP(input_cp);
+    SetConsoleOutputCP(output_cp);
+    delete_file("forf.cmd");
+    delete_file("names.txt");
+    DeleteFileW(path);
+}
+
+/* DIR takes a path that starts with two backslashes as it is, not as a path on the current drive */
+static void test_dir_double_backslash(void)
+{
+    char cmdline[2 * MAX_PATH];
+
+    write_file("unc.txt", "x");
+    StringCbPrintfA(cmdline, sizeof(cmdline), "cmd /c \"dir /b \\\\?\\%s\\unc.txt\"", s_dir);
+    check_cmd(__LINE__, cmdline, NULL, 0, "unc.txt\r\n", TRUE);
+    delete_file("unc.txt");
+}
+
+/* Without /O, DIR lists in enumeration order and prints each link's own print name, not the tail of a longer one */
+static void test_dir_symlink_target(void)
+{
+    char target[MAX_PATH], link[MAX_PATH], cmdline[2 * MAX_PATH], output[4096], expected[MAX_PATH + 16];
+    const char *first, *second;
+    DWORD exit_code = 0;
+    BOOL result;
+
+    write_file("t.txt", "x");
+    StringCbPrintfA(target, sizeof(target), "%s\\a_much_longer_symlink_target_name.txt", s_dir);
+    StringCbPrintfA(link, sizeof(link), "%s\\a.lnk", s_dir);
+    result = CreateSymbolicLinkA(link, target, 0);
+    if (!result && GetLastError() == ERROR_PRIVILEGE_NOT_HELD)
+    {
+        skip("the token cannot create symbolic links\n");
+        delete_file("t.txt");
+        return;
+    }
+    ok(result, "CreateSymbolicLinkA(a.lnk) failed with %lu\n", GetLastError());
+    StringCbPrintfA(link, sizeof(link), "%s\\b.lnk", s_dir);
+    StringCbPrintfA(target, sizeof(target), "%s\\t.txt", s_dir);
+    ok(CreateSymbolicLinkA(link, target, 0), "CreateSymbolicLinkA(b.lnk) failed with %lu\n", GetLastError());
+    StringCbPrintfA(expected, sizeof(expected), "b.lnk [%s]\r\n", target);
+
+    StringCbPrintfA(cmdline, sizeof(cmdline), "cmd /c \"dir %s\\*.lnk\"", s_dir);
+    ok(run_cmd(cmdline, NULL, &exit_code, output, sizeof(output)), "cannot run %s\n", cmdline);
+    ok(exit_code == 0, "dir exited with %lu\n", exit_code);
+    first = strstr(output, "a.lnk [");
+    second = strstr(output, "b.lnk [");
+    ok(first != NULL, "no target printed for a.lnk:\n%s\n", output);
+    ok(second != NULL && first < second, "a.lnk is not listed before b.lnk:\n%s\n", output);
+    ok(strstr(output, expected) != NULL, "wrong target printed for b.lnk:\n%s\n", output);
+
+    delete_file("a.lnk");
+    delete_file("b.lnk");
+    delete_file("t.txt");
+}
+
+static void write_own_command_line(void)
+{
+    char line[1024];
+    int length;
+    HANDLE file;
+    DWORD written;
+
+    length = WideCharToMultiByte(CP_ACP, 0, GetCommandLineW(), -1, line, sizeof(line), NULL, NULL);
+    if (length <= 0)
+        return;
+    file = CreateFileA("cmdline.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        return;
+    WriteFile(file, line, length - 1, &written, NULL);
+    CloseHandle(file);
+}
+
+static void test_start_passes_arguments_verbatim(void)
+{
+    static const char arguments[] = "/S /v\"/qn REBOOT=R\"";
+    char self[MAX_PATH], script[2 * MAX_PATH], path[MAX_PATH], line[1024];
+    const char *tail;
+    HANDLE file;
+    DWORD got = 0;
+
+    GetModuleFileNameA(NULL, self, sizeof(self));
+    StringCbPrintfA(script, sizeof(script), "@echo off\r\nstart \"\" /wait \"%s\" script cmdline %s\r\n", self, arguments);
+    write_file("startargs.cmd", script);
+    check_cmd(__LINE__, "cmd /c startargs.cmd", NULL, 0, "", TRUE);
+    delete_file("startargs.cmd");
+
+    StringCbPrintfA(path, sizeof(path), "%s\\cmdline.txt", s_dir);
+    file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    ok(file != INVALID_HANDLE_VALUE, "The program started by start did not run, error %lu\n", GetLastError());
+    if (file == INVALID_HANDLE_VALUE)
+        return;
+    ReadFile(file, line, sizeof(line) - 1, &got, NULL);
+    line[got] = 0;
+    CloseHandle(file);
+    DeleteFileA(path);
+
+    tail = strstr(line, " script cmdline ");
+    ok(tail != NULL, "Unexpected command line '%s'\n", line);
+    if (tail)
+        ok(!strcmp(tail + strlen(" script cmdline "), arguments), "start passed '%s', expected '%s'\n",
+           tail + strlen(" script cmdline "), arguments);
+}
+
 START_TEST(script)
 {
     char temp[MAX_PATH];
+    char **argv;
+    int argc;
+
+    argc = winetest_get_mainargs(&argv);
+    if (argc >= 3 && !strcmp(argv[2], "cmdline"))
+    {
+        write_own_command_line();
+        return;
+    }
 
     GetTempPathA(sizeof(temp), temp);
     StringCbPrintfA(s_dir, sizeof(s_dir), "%scmd_script_test", temp);
@@ -354,9 +614,17 @@ START_TEST(script)
 
     test_echo_on_display();
     test_echo_on_redirections_and_keywords();
+    test_set_filter_redirections();
+    test_echo_on_noecho_chains();
+    test_digit_redirections();
     test_all_arguments();
     test_syntax_errors();
     test_exit_codes();
+    test_if_redirections();
+    test_for_f_code_page();
+    test_dir_double_backslash();
+    test_dir_symlink_target();
+    test_start_passes_arguments_verbatim();
 
     RemoveDirectoryA(s_dir);
 }

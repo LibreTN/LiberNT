@@ -138,15 +138,15 @@
 @ extern _iob MSVCRT__iob
 @ cdecl _isatty(long)
 @ cdecl _isctype(long long)
-@ stub _ismbbalnum(long)
-@ stub _ismbbalpha(long)
-@ stub _ismbbgraph(long)
-@ stub _ismbbkalnum(long)
+@ cdecl _ismbbalnum(long)
+@ cdecl _ismbbalpha(long)
+@ cdecl _ismbbgraph(long)
+@ cdecl _ismbbkalnum(long)
 @ cdecl _ismbbkana(long)
-@ stub _ismbbkpunct(long)
+@ cdecl _ismbbkpunct(long)
 @ cdecl _ismbblead(long)
-@ stub _ismbbprint(long)
-@ stub _ismbbpunct(long)
+@ cdecl _ismbbprint(long)
+@ cdecl _ismbbpunct(long)
 @ cdecl _ismbbtrail(long)
 @ cdecl _ismbcalpha(long)
 @ cdecl _ismbcdigit(long)
@@ -237,7 +237,7 @@
 @ cdecl _mktemp(str)
 @ cdecl _msize(ptr)
 @ cdecl _nextafter(double double) nextafter
-@ extern _onexit # Declaring it as extern let us use the symbol from msvcrtex while having the __imp_ symbol defined in the import lib
+@ cdecl -impdata _onexit(ptr) # Only the __imp_ symbol goes in the import lib, so that msvcrtex provides _onexit
 @ varargs _open(str long)
 @ cdecl _open_osfhandle(long long)
 @ extern _osmajor_dll CRTDLL__osmajor_dll

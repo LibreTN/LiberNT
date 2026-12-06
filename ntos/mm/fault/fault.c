@@ -137,6 +137,9 @@ MiDeleteUnclonedPte(
         }
 
         MI_ATOMIC_ADD64(&Space->ResidentPages, -1);
+        if (Private)
+            MI_ATOMIC_ADD64(&Space->ResidentPrivatePages, -1);
+        MI_ASSERT(MI_ATOMIC_READ64(&Space->ResidentPrivatePages) >= 0);
         return;
     }
 
@@ -284,6 +287,8 @@ MiMakePageValid(
     MI_ASSERT(MiArchPteIsValid(MiArchPteRead(Slot)));
     MI_ASSERT(MiArchPteFrame(MiArchPteRead(Slot)) == Frame);
     MI_ATOMIC_ADD64(&Space->ResidentPages, 1);
+    if (!(MI_PFN_FLAGS(&Space->System->Pfn.Pfn[Frame]) & MI_PFN_FLAG_PROTOTYPE))
+        MI_ATOMIC_ADD64(&Space->ResidentPrivatePages, 1);
     return STATUS_SUCCESS;
 }
 
@@ -432,8 +437,8 @@ RetryPage:
 
     if (Vad->Type != MiVadPrivate && (Pte == 0 || MiSoftKind(Pte) == MiSoftPrototype))
     {
-        PMI_SEGMENT Segment = Vad->Segment;
-        ULONG64 Page = Vad->SegmentPageOffset + ((PageVa >> PAGE_SHIFT) - Vad->Node.StartingVpn);
+        ULONG64 Page;
+        PMI_SEGMENT Segment = MiViewBackingPage(Vad, PageVa, &Page);
 
         Status = MiResolvePrototypeFault(Space, Vad, PageVa, Slot, TableFrame, Access, ConsumeGuard);
         if (Status != STATUS_PENDING_PAGE_IN)

@@ -63,6 +63,24 @@ MsqInitializeImpl(VOID)
    return(STATUS_SUCCESS);
 }
 
+VOID
+NTAPI
+MsqFreeImpl(VOID)
+{
+    if (pgMessageLookasideList != NULL)
+    {
+        ExDeletePagedLookasideList(pgMessageLookasideList);
+        ExFreePoolWithTag(pgMessageLookasideList, TAG_USRMSG);
+        pgMessageLookasideList = NULL;
+    }
+    if (pgSendMsgLookasideList != NULL)
+    {
+        ExDeletePagedLookasideList(pgSendMsgLookasideList);
+        ExFreePoolWithTag(pgSendMsgLookasideList, TAG_USRMSG);
+        pgSendMsgLookasideList = NULL;
+    }
+}
+
 PWND FASTCALL
 IntTopLevelWindowFromPoint(INT x, INT y)
 {
@@ -500,7 +518,7 @@ MsqWakeQueue(PTHREADINFO pti, DWORD MessageBits, BOOL KeyEvent)
    }
    if (MessageBits & QS_POSTMESSAGE)
       MessageBits |= QS_ALLPOSTMESSAGE;
-   UserDomainLockExclusive(DLT_QUEUE);
+   BOOLEAN bDom0 = UserDomainLockExclusive(DLT_QUEUE);
    pti->pcti->fsWakeBits |= MessageBits;
    pti->pcti->fsChangeBits |= MessageBits;
 
@@ -521,7 +539,7 @@ MsqWakeQueue(PTHREADINFO pti, DWORD MessageBits, BOOL KeyEvent)
 
    if (KeyEvent)
       KeSetEvent(pti->pEventQueueServer, MESSAGE_QUEUE_INCREMENT, FALSE);
-   UserDomainUnlockExclusive(DLT_QUEUE);
+   UserDomainUnlockExclusive(DLT_QUEUE, bDom0);
 }
 
 static BOOL FASTCALL
@@ -545,10 +563,12 @@ VOID FASTCALL
 ClearMsgBitsMask(PTHREADINFO pti, UINT MessageBits)
 {
    UINT ClrMask = 0;
+   BOOLEAN bDom1 = FALSE;
+   BOOLEAN bDom2;
 
    if (MessageBits & QS_POSTMESSAGE)
-      UserDomainLockExclusive(DLT_POST);
-   UserDomainLockExclusive(DLT_QUEUE);
+      bDom1 = UserDomainLockExclusive(DLT_POST);
+   bDom2 = UserDomainLockExclusive(DLT_QUEUE);
    if (MessageBits & QS_KEY)
    {
       if (--pti->nCntsQBits[QSRosKey] == 0) ClrMask |= QS_KEY;
@@ -602,9 +622,9 @@ ClearMsgBitsMask(PTHREADINFO pti, UINT MessageBits)
 
    pti->pcti->fsWakeBits &= ~ClrMask;
    pti->pcti->fsChangeBits &= ~ClrMask;
-   UserDomainUnlockExclusive(DLT_QUEUE);
+   UserDomainUnlockExclusive(DLT_QUEUE, bDom2);
    if (MessageBits & QS_POSTMESSAGE)
-      UserDomainUnlockExclusive(DLT_POST);
+      UserDomainUnlockExclusive(DLT_POST, bDom1);
 }
 
 VOID FASTCALL
@@ -812,6 +832,10 @@ co_MsqInsertMouseMessage(MSG* Msg, DWORD flags, ULONG_PTR dwExtraInfo, BOOL Hook
              // ptiLastInput = pti; // Once this is set during Reboot or Shutdown, this prevents the exit window having foreground.
              // Find all the Move Mouse calls and fix mouse set active focus issues......
            }
+           if (Msg->message == WM_LBUTTONDOWN || Msg->message == WM_RBUTTONDOWN || Msg->message == WM_MBUTTONDOWN ||
+               Msg->message == WM_XBUTTONDOWN || Msg->message == WM_NCLBUTTONDOWN || Msg->message == WM_NCRBUTTONDOWN ||
+               Msg->message == WM_NCMBUTTONDOWN || Msg->message == WM_NCXBUTTONDOWN)
+               gppiLastInput = pti->ppi;
 
            // Post mouse move before posting mouse buttons, keep it in sync.
            if (pti->MessageQueue->QF_flags & QF_MOUSEMOVED)
@@ -879,9 +903,9 @@ MsqDestroyMessage(PUSER_MESSAGE Message)
       ERR("Double Free Message\n");
       return;
    }
-   UserDomainLockExclusive(DLT_POST);
+   BOOLEAN bDom3 = UserDomainLockExclusive(DLT_POST);
    RemoveEntryList(&Message->ListEntry);
-   UserDomainUnlockExclusive(DLT_POST);
+   UserDomainUnlockExclusive(DLT_POST, bDom3);
    if (Message->RawInput)
    {
       InterlockedDecrement((PLONG)&Message->pti->cRawInputPending);
@@ -911,6 +935,7 @@ AllocateUserMessage(BOOL KEvent)
 
       KeInitializeEvent(Message->pkCompletionEvent, NotificationEvent, FALSE);
    }
+   ASSERT(UserIsEnteredExclusive());
    SendMsgCount++;
    TRACE("AUM pti %p msg %p\n",PsGetCurrentThreadWin32Thread(),Message);
    return Message;
@@ -925,6 +950,7 @@ FreeUserMessage(PUSER_SENT_MESSAGE Message)
    RemoveEntryList(&Message->ListEntry);
 
    ExFreeToPagedLookasideList(pgSendMsgLookasideList, Message);
+   ASSERT(UserIsEnteredExclusive());
    SendMsgCount--;
 }
 
@@ -1039,11 +1065,11 @@ co_MsqDispatchOneSentMessage(
    }
 
    /* Now insert it to the global list of messages that can be removed Justin Case there's Trouble */
-   UserDomainLockExclusive(DLT_QUEUE);
+   BOOLEAN bDom4 = UserDomainLockExclusive(DLT_QUEUE);
    InsertTailList(&usmList, &Message->ListEntry);
 
    ClearMsgBitsMask(pti, Message->QS_Flags);
-   UserDomainUnlockExclusive(DLT_QUEUE);
+   UserDomainUnlockExclusive(DLT_QUEUE, bDom4);
 
    if (Message->HookMessage == MSQ_ISHOOK)
    {  // Direct Hook Call processor
@@ -1074,12 +1100,12 @@ co_MsqDispatchOneSentMessage(
       else
       {
          /* The message has not been processed yet, reinsert it. */
-         UserDomainLockExclusive(DLT_QUEUE);
+         BOOLEAN bDom5 = UserDomainLockExclusive(DLT_QUEUE);
          RemoveEntryList(&Message->ListEntry);
          InsertTailList(&Message->ptiCallBackSender->SentMessagesListHead, &Message->ListEntry);
          // List is occupied need to set the bit.
          MsqWakeQueue(Message->ptiCallBackSender, QS_SENDMESSAGE, TRUE);
-         UserDomainUnlockExclusive(DLT_QUEUE);
+         UserDomainUnlockExclusive(DLT_QUEUE, bDom5);
          ERR("Callback Message not processed yet. Requeuing the message\n"); //// <---- Need to see if this happens.
          Ret = FALSE;
          goto Exit;
@@ -1102,12 +1128,12 @@ co_MsqDispatchOneSentMessage(
          Message->QS_Flags |= QS_SMRESULT;
 
          /* insert it in the callers message queue */
-         UserDomainLockExclusive(DLT_QUEUE);
+         BOOLEAN bDom6 = UserDomainLockExclusive(DLT_QUEUE);
          RemoveEntryList(&Message->ListEntry);
          Message->ptiReceiver = Message->ptiCallBackSender;
          InsertTailList(&Message->ptiCallBackSender->SentMessagesListHead, &Message->ListEntry);
          MsqWakeQueue(Message->ptiCallBackSender, QS_SENDMESSAGE, TRUE);
-         UserDomainUnlockExclusive(DLT_QUEUE);
+         UserDomainUnlockExclusive(DLT_QUEUE, bDom6);
       }
       Ret = TRUE;
       goto Exit;
@@ -1189,10 +1215,10 @@ co_MsqSendMessageAsync(PTHREADINFO ptiReceiver,
     Message->QS_Flags = QS_SENDMESSAGE;
     Message->flags = SMF_RECEIVERFREE;
 
-    UserDomainLockExclusive(DLT_QUEUE);
+    BOOLEAN bDom7 = UserDomainLockExclusive(DLT_QUEUE);
     InsertTailList(&ptiReceiver->SentMessagesListHead, &Message->ListEntry);
     MsqWakeQueue(ptiReceiver, QS_SENDMESSAGE, TRUE);
-    UserDomainUnlockExclusive(DLT_QUEUE);
+    UserDomainUnlockExclusive(DLT_QUEUE, bDom7);
 
     return TRUE;
 }
@@ -1212,6 +1238,7 @@ co_MsqSendMessage(PTHREADINFO ptirec,
    PUSER_SENT_MESSAGE SaveMsg, Message;
    NTSTATUS WaitStatus;
    LARGE_INTEGER Timeout;
+   ULONGLONG Deadline;
    PLIST_ENTRY Entry;
    PWND pWnd;
    BOOLEAN SwapStateEnabled = FALSE;
@@ -1292,6 +1319,7 @@ co_MsqSendMessage(PTHREADINFO ptirec,
    }
 
    Timeout.QuadPart = Int32x32To64(-10000,uTimeout); // Pass SMTO test with a TO of 0x80000000.
+   Deadline = KeQueryInterruptTime() - Timeout.QuadPart;
    TRACE("Timeout val %lld\n",Timeout.QuadPart);
 
    Message->Msg.hwnd = Wnd;
@@ -1307,11 +1335,11 @@ co_MsqSendMessage(PTHREADINFO ptirec,
    pti->pusmSent = Message;
 
    /* Queue it in the destination's message queue */
-   UserDomainLockExclusive(DLT_QUEUE);
+   BOOLEAN bDom8 = UserDomainLockExclusive(DLT_QUEUE);
    InsertTailList(&ptirec->SentMessagesListHead, &Message->ListEntry);
 
    MsqWakeQueue(ptirec, QS_SENDMESSAGE, TRUE);
-   UserDomainUnlockExclusive(DLT_QUEUE);
+   UserDomainUnlockExclusive(DLT_QUEUE, bDom8);
 
    // First time in, turn off swapping of the stack.
    if (pti->cEnterCount == 0)
@@ -1350,7 +1378,7 @@ co_MsqSendMessage(PTHREADINFO ptirec,
       {
          /* Look up if the message has not yet dispatched, if so
             make sure it can't pass a result and it must not set the completion event anymore */
-         UserDomainLockExclusive(DLT_QUEUE);
+         BOOLEAN bDom9 = UserDomainLockExclusive(DLT_QUEUE);
          Entry = ptirec->SentMessagesListHead.Flink;
          while (Entry != &ptirec->SentMessagesListHead)
          {
@@ -1364,7 +1392,7 @@ co_MsqSendMessage(PTHREADINFO ptirec,
             }
             Entry = Entry->Flink;
          }
-         UserDomainUnlockExclusive(DLT_QUEUE);
+         UserDomainUnlockExclusive(DLT_QUEUE, bDom9);
 
          ERR("MsqSendMessage (blocked) timed out 1 Status %lx\n", WaitStatus);
       }
@@ -1388,6 +1416,12 @@ co_MsqSendMessage(PTHREADINFO ptirec,
 
       do
       {
+         if (uTimeout && Timeout.QuadPart <= 0)
+         {
+            ULONGLONG Now = KeQueryInterruptTime();
+            Timeout.QuadPart = (Now >= Deadline) ? 0 : -(LONGLONG)(Deadline - Now);
+         }
+
          UserLeaveCo();
 
          WaitStatus = KeWaitForMultipleObjects( 3,
@@ -1404,11 +1438,14 @@ co_MsqSendMessage(PTHREADINFO ptirec,
          if (WaitStatus == STATUS_TIMEOUT)
          {
             if ((Flags & SMTO_NOTIMEOUTIFNOTHUNG) && !MsqIsHung(ptirec, MSQ_HUNG))
+            {
+               Deadline = KeQueryInterruptTime() - Int32x32To64(-10000, uTimeout);
                continue;
+            }
 
             /* Look up if the message has not yet been dispatched, if so
                make sure it can't pass a result and it must not set the completion event anymore */
-            UserDomainLockExclusive(DLT_QUEUE);
+            BOOLEAN bDom10 = UserDomainLockExclusive(DLT_QUEUE);
             Entry = ptirec->SentMessagesListHead.Flink;
             while (Entry != &ptirec->SentMessagesListHead)
             {
@@ -1422,7 +1459,7 @@ co_MsqSendMessage(PTHREADINFO ptirec,
                }
                Entry = Entry->Flink;
             }
-            UserDomainUnlockExclusive(DLT_QUEUE);
+            UserDomainUnlockExclusive(DLT_QUEUE, bDom10);
 
             WARN("MsqSendMessage timed out 2 Status %lx\n", WaitStatus);
             break;
@@ -1454,7 +1491,7 @@ co_MsqSendMessage(PTHREADINFO ptirec,
      // The current thread is dying!
      TRACE("User APC\n");
 
-     UserDomainLockExclusive(DLT_QUEUE);
+     BOOLEAN bDom11 = UserDomainLockExclusive(DLT_QUEUE);
      Entry = ptirec->SentMessagesListHead.Flink;
      while (Entry != &ptirec->SentMessagesListHead)
      {
@@ -1468,7 +1505,7 @@ co_MsqSendMessage(PTHREADINFO ptirec,
         }
         Entry = Entry->Flink;
      }
-     UserDomainUnlockExclusive(DLT_QUEUE);
+     UserDomainUnlockExclusive(DLT_QUEUE, bDom11);
 
      // The Message will be on the Trouble list until Thread cleanup.
      co_IntDeliverUserAPC();
@@ -1553,7 +1590,7 @@ MsqPostMessageEx(PTHREADINFO pti,
    if (Source)
       Message->Source = *Source;
 
-   UserDomainLockExclusive(DLT_POST);
+   BOOLEAN bDom12 = UserDomainLockExclusive(DLT_POST);
    if (!HardwareMessage)
    {
        InsertTailList(&pti->PostedMessagesListHead, &Message->ListEntry);
@@ -1564,7 +1601,7 @@ MsqPostMessageEx(PTHREADINFO pti,
    }
 
    MsqWakeQueue(pti, MessageBits, TRUE);
-   UserDomainUnlockExclusive(DLT_POST);
+   UserDomainUnlockExclusive(DLT_POST, bDom12);
    TRACE("Post Message %d\n", PostMsgCount);
 }
 
@@ -1591,10 +1628,10 @@ MsqPostRawInputMessage(PTHREADINFO pti,
    Message->RawInput = RawInput;
    InterlockedIncrement((PLONG)&pti->cRawInputPending);
 
-   UserDomainLockExclusive(DLT_POST);
+   BOOLEAN bDom13 = UserDomainLockExclusive(DLT_POST);
    InsertTailList(&pti->PostedMessagesListHead, &Message->ListEntry);
    MsqWakeQueue(pti, QS_RAWINPUT, TRUE);
-   UserDomainUnlockExclusive(DLT_POST);
+   UserDomainUnlockExclusive(DLT_POST, bDom13);
    return TRUE;
 }
 
@@ -2709,13 +2746,32 @@ MsqCleanupMessageQueue(PTHREADINFO pti)
                 message queue instead of queue given for cleanup */
        if (IntGetSysCursorInfo()->CurrentCursorObject == pCursor)
        {
+           PCURICON_OBJECT pArrow = SYSTEMCUR(ARROW);
            HDC hdcScreen;
+           MSG Msg;
 
            /* Get the screen DC */
            hdcScreen = IntGetScreenDC();
-           if (hdcScreen)
-               GreMovePointer(hdcScreen, -1, -1);
-           IntSetCurrentCursorObject(NULL);
+           if (pCursor->head.ppi != NULL)
+           {
+               if (hdcScreen && pArrow)
+               {
+                   IntSetPointerShape(hdcScreen, IntGetPhysicalCursor(pArrow));
+               }
+               else
+               {
+                   if (hdcScreen)
+                       GreMovePointer(hdcScreen, -1, -1);
+                   IntSetCurrentCursorObject(NULL);
+               }
+           }
+
+           Msg.message = WM_MOUSEMOVE;
+           Msg.wParam = UserGetMouseButtonsState();
+           Msg.lParam = MAKELPARAM(gpsi->ptCursor.x, gpsi->ptCursor.y);
+           Msg.pt = gpsi->ptCursor;
+           Msg.time = EngGetTickCount32();
+           co_MsqInsertMouseMessage(&Msg, 0, 0, FALSE);
        }
 
        TRACE("DereferenceObject pCursor\n");
@@ -2861,10 +2917,10 @@ co_MsqReplyMessage( LRESULT lResult )
       if (CallbackMessage)
       {
          Message->ptiCallBackSender = NULL;
-         UserDomainLockExclusive(DLT_QUEUE);
+         BOOLEAN bDom14 = UserDomainLockExclusive(DLT_QUEUE);
          InsertTailList(&CallbackMessage->ptiReceiver->SentMessagesListHead, &CallbackMessage->ListEntry);
          MsqWakeQueue(CallbackMessage->ptiReceiver, QS_SENDMESSAGE, TRUE);
-         UserDomainUnlockExclusive(DLT_QUEUE);
+         UserDomainUnlockExclusive(DLT_QUEUE, bDom14);
       }
       if (Message->pkCompletionEvent != NULL)
          KeSetEvent(Message->pkCompletionEvent, EVENT_INCREMENT, FALSE);

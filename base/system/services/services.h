@@ -89,6 +89,7 @@ typedef struct _SERVICE
     BOOLEAN ServiceVisited;
 
     LIST_ENTRY HandleListHead;
+    DWORD dwStartReason;
 
     WCHAR szServiceName[1];
 } SERVICE, *PSERVICE;
@@ -181,10 +182,10 @@ ScmDecryptPassword(
     _Out_ PWSTR *pDecryptedPassword);
 
 
-/* controlset.c */
+/* bootconfig.c */
 
-DWORD
-ScmCreateLastKnownGoodControlSet(VOID);
+VOID
+ScmReadBootConfigPolicy(VOID);
 
 DWORD
 ScmAcceptBoot(VOID);
@@ -205,6 +206,7 @@ DWORD ScmStartService(PSERVICE Service,
                       DWORD argc,
                       const PCWSTR* argv);
 
+DWORD ScmWaitForDependency(PSERVICE Dependency);
 DWORD ScmReferenceService(PSERVICE lpService);
 DWORD ScmDereferenceService(PSERVICE lpService);
 
@@ -237,6 +239,7 @@ ScmControlServiceEx(
     _In_ DWORD dwControl,
     _In_ DWORD hServiceStatus,
     _In_opt_ DWORD dwServiceTag,
+    _In_ DWORD dwStartReason,
     _In_opt_ DWORD argc,
     _In_reads_opt_(argc) const PCWSTR* argv);
 

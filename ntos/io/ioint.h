@@ -13,6 +13,8 @@
 #define IOP_FILE_OBJECT_EXT_PRIORITY_HINT 0x0001
 #define IOP_FILE_OBJECT_EXT_TOP_HINT      0x0002
 #define IOP_FILE_OBJECT_EXT_FILTER        0x0004
+#define IOP_FILE_OBJECT_EXT_IGNORE_SHARING 0x0008
+#define IOP_FILE_OBJECT_EXT_SHADOW_FILE    0x0010
 
 #define IOP_DEVICE_LIST_MASK 0x00000003
 
@@ -86,6 +88,8 @@ typedef struct _IOP_DEVICE_INTERFACE
     ULONG Unannounced;
     ULONG Toggles;
     ULONG LinkedToggle;
+    LIST_ENTRY PendedLinks;
+    BOOLEAN Pended;
 } IOP_DEVICE_INTERFACE, *PIOP_DEVICE_INTERFACE;
 
 typedef struct _IOP_DEVICE_REFERENCE
@@ -145,8 +149,6 @@ extern ANSI_STRING IoArcHalDeviceName;
 extern PCHAR IoLoaderArcBootDeviceName;
 extern ULONG IoPageReadIrpAllocationFailure;
 extern ULONG IoPageReadNonPagefileIrpAllocationFailure;
-extern PWSTR ArcTypes[];
-extern PWSTR IoDeviceInfoNames[];
 
 /* devobj.c */
 
@@ -163,8 +165,8 @@ NTSTATUS IopGetDeviceObjectPointer(_In_ PUNICODE_STRING ObjectName,
                                    _Out_ PFILE_OBJECT *FileObject,
                                    _Out_ PDEVICE_OBJECT *DeviceObject,
                                    _In_ ULONG AttachFlag);
-BOOLEAN IopCheckDeviceAndDriver(_In_ POPEN_PACKET OpenPacket,
-                                _In_ PDEVICE_OBJECT DeviceObject);
+NTSTATUS IopCheckDeviceAndDriver(_In_ POPEN_PACKET OpenPacket,
+                                 _In_ PDEVICE_OBJECT DeviceObject);
 NTSTATUS IopSetDeviceSecurityDescriptor(_In_ PDEVICE_OBJECT DeviceObject,
                                         _In_ PSECURITY_INFORMATION SecurityInformation,
                                         _In_ PSECURITY_DESCRIPTOR SecurityDescriptor,
@@ -230,6 +232,7 @@ NTSTATUS IopPerformSynchronousRequest(_In_ PDEVICE_OBJECT DeviceObject,
                                       _In_ BOOLEAN SynchIo,
                                       _In_ IOP_TRANSFER_TYPE TransferType);
 VOID IopFreeMiniPacket(_In_ PIOP_MINI_COMPLETION_PACKET Packet);
+BOOLEAN IopInsertPortEntry(_Inout_ PKQUEUE Port, _Inout_ PLIST_ENTRY Entry);
 
 /* iocancel.c */
 
@@ -258,8 +261,7 @@ NTSTATUS IopCreateFile(_Out_ PHANDLE FileHandle,
                        _In_opt_ PIO_DRIVER_CREATE_CONTEXT DriverContext);
 BOOLEAN IopCheckBackupRestorePrivilege(_In_ PACCESS_STATE AccessState,
                                        _Inout_ PULONG CreateOptions,
-                                       _In_ KPROCESSOR_MODE PreviousMode,
-                                       _In_ ULONG Disposition);
+                                       _In_ KPROCESSOR_MODE PreviousMode);
 NTSTATUS IopOpenLinkOrRenameTarget(_Out_ PHANDLE Handle,
                                    _In_ PIRP Irp,
                                    _In_ PFILE_RENAME_INFORMATION RenameInfo,
@@ -267,7 +269,7 @@ NTSTATUS IopOpenLinkOrRenameTarget(_Out_ PHANDLE Handle,
 
 /* ioparse.c */
 
-NTSTATUS IopCheckTopDeviceHint(_In_ PEXTENDED_DEVOBJ_EXTENSION DeviceExtension,
+NTSTATUS IopCheckTopDeviceHint(_In_ PDEVICE_OBJECT StackBase,
                                _Inout_ PDEVICE_OBJECT *DeviceObject,
                                _In_ POPEN_PACKET OpenPacket);
 
@@ -291,11 +293,15 @@ NTSTATUS IopQueryDeviceInformation(_In_ PFILE_OBJECT FileObject,
 NTSTATUS IopGetBasicInformationFile(_In_ PFILE_OBJECT FileObject,
                                     _Out_ PFILE_BASIC_INFORMATION BasicInfo);
 VOID IopCloseLocalFileObject(_Inout_ PDUMMY_FILE_OBJECT LocalFileObject);
+NTSTATUS IopOpenByNameWithoutHandle(_In_ POBJECT_ATTRIBUTES ObjectAttributes,
+                                    _In_ ACCESS_MASK DesiredAccess,
+                                    _Inout_ POPEN_PACKET OpenPacket);
 NTSTATUS IopQueryAttributesFile(_In_ POBJECT_ATTRIBUTES ObjectAttributes,
                                 _In_ FILE_INFORMATION_CLASS FileInformationClass,
                                 _In_ ULONG FileInformationSize,
                                 _Out_ PVOID FileInformation,
-                                _In_ KPROCESSOR_MODE AccessMode);
+                                _In_ KPROCESSOR_MODE AccessMode,
+                                _In_opt_ PIO_DRIVER_CREATE_CONTEXT DriverContext);
 
 /* iordwr.c */
 
@@ -394,6 +400,8 @@ NTSTATUS IopDoLoadUnloadDriver(_In_opt_ PUNICODE_STRING DriverServiceName,
                                _Inout_ PDRIVER_OBJECT *DriverObject);
 NTSTATUS IopUnloadDriver(_In_ PUNICODE_STRING DriverServiceName, _In_ BOOLEAN UnloadPnpDrivers);
 NTSTATUS IopTryUnloadDriver(_In_ PDRIVER_OBJECT DriverObject, _In_ BOOLEAN Force);
+VOID IopUnloadUnusedPnpDriver(_In_ PDRIVER_OBJECT DriverObject);
+VOID IopRemoveDriverReinitialization(_In_ PDRIVER_OBJECT DriverObject);
 NTSTATUS IopNormalizeImagePath(_Inout_ PUNICODE_STRING ImagePath,
                                _In_ PUNICODE_STRING ServiceName);
 BOOLEAN IopCheckSafeBootDriver(_In_ HANDLE ServiceHandle, _In_ PUNICODE_STRING ServiceName);
@@ -417,9 +425,9 @@ extern PULONG IopGroupIndex;
 extern PUNICODE_STRING PiInitGroupOrderTable;
 extern ULONG PiInitGroupOrderTableCount;
 
-NTSTATUS LdrProcessDriverModule(_In_ PLDR_DATA_TABLE_ENTRY LdrEntry,
+NTSTATUS LdrProcessDriverModule(_In_ PKLDR_DATA_TABLE_ENTRY LdrEntry,
                                 _In_ PUNICODE_STRING FileName,
-                                _Out_ PLDR_DATA_TABLE_ENTRY *ModuleObject);
+                                _Out_ PKLDR_DATA_TABLE_ENTRY *ModuleObject);
 NTSTATUS IopLoadServiceModule(_In_ HANDLE ServiceHandle,
                               _Out_ PDRIVER_OBJECT *DriverObject);
 
@@ -488,7 +496,11 @@ NTSTATUS NTAPI IopInvalidDeviceRequest(_In_ PDEVICE_OBJECT DeviceObject, _In_ PI
 /* pnpregutil.c */
 
 NTSTATUS IopGetParentIdPrefix(_In_ PDEVICE_NODE DeviceNode, _Out_ PUNICODE_STRING Prefix);
+NTSTATUS PiGetChildIdPrefix(_In_opt_ PDEVICE_NODE Parent, _Out_ PUNICODE_STRING Prefix);
 NTSTATUS IopSetDeviceInstanceData(_In_ HANDLE InstanceKey, _In_ PDEVICE_NODE DeviceNode);
+NTSTATUS PiGetDeviceInstanceValue(_In_ HANDLE InstanceKey,
+                                  _In_ PCWSTR ValueName,
+                                  _Outptr_ PKEY_VALUE_FULL_INFORMATION *Information);
 NTSTATUS PiGetDeviceRegistryProperty(_In_ PDEVICE_OBJECT DeviceObject,
                                      _In_ ULONG ValueType,
                                      _In_ PCWSTR ValueName,
@@ -521,6 +533,8 @@ VOID IopDropInterfaceLink(_In_ PIOP_DEVICE_INTERFACE Interface);
 VOID IopAnnounceInterface(_In_ PIOP_DEVICE_INTERFACE Interface);
 
 VOID IopForgetDeviceInterfaces(_In_ PDEVICE_OBJECT PhysicalDeviceObject);
+VOID IopDoDeferredSetInterfaceState(_In_ PDEVICE_NODE DeviceNode);
+VOID IopDropPendedInterface(_In_ PIOP_DEVICE_INTERFACE Interface);
 
 BOOLEAN PiStackIsOpen(_In_ PDEVICE_OBJECT PhysicalDeviceObject);
 

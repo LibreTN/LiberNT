@@ -255,6 +255,7 @@ struct _KPRCB
     LIST_ENTRY WaitListHead;
     KSPIN_LOCK WaitLock;
     KSPIN_LOCK_QUEUE LockQueue[LockQueueMaximumLock];
+    KSPIN_LOCK_QUEUE TimerTableLockQueue[LOCK_QUEUE_TIMER_TABLE_LOCKS];
     PP_LOOKASIDE_LIST PPLookasideList[16];
     GENERAL_LOOKASIDE_POOL PPNPagedLookasideList[NUMBER_POOL_LOOKASIDE_LISTS];
     GENERAL_LOOKASIDE_POOL PPPagedLookasideList[NUMBER_POOL_LOOKASIDE_LISTS];
@@ -271,11 +272,9 @@ struct _KPRCB
     UCHAR QuantumEnd;
     UCHAR IdleSchedule;
     BOOLEAN Sleeping;
-    ULONG TimerHand;
     ULONG TimerRequest;
     ULONG DpcLastCount;
-    LONG DpcSetEventRequest;
-    KEVENT DpcEvent;
+    KEVENT DpcGate;
     KDPC CallDpc;
     LONG ClockKeepAlive;
     LONG DpcWatchdogPeriodTicks;

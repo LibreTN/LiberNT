@@ -6,9 +6,9 @@
  */
 
 #include <ntddk.h>
-#include <reactos/drivers/fdtdrv.h>
-#include <reactos/drivers/applepmgr.h>
-#include <reactos/drivers/appleacepd.h>
+#include <libernt/drivers/fdtdrv.h>
+#include <libernt/drivers/applepmgr.h>
+#include <libernt/drivers/appleacepd.h>
 
 #define APPLE_PD_TAG            'dPpA'
 #define APPLE_PD_MAX_PORTS      4
@@ -250,6 +250,9 @@ ApplePdTimerDpc(
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+
     if (!InterlockedCompareExchange(&Device->Running, 1, 1) || InterlockedExchange(&Device->WorkQueued, 1))
         return;
     IoQueueWorkItem(Device->WorkItem, ApplePdWork, DelayedWorkQueue, Device);

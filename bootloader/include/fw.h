@@ -8,6 +8,8 @@
 #pragma once
 
 extern const USHORT FwApplicationSubsystem;
+extern const USHORT FwApplicationMachine;
+extern const BOOLEAN FwUefiFirmware;
 
 typedef enum _FW_VOLUME_SCAN_STATE
 {
@@ -50,6 +52,12 @@ FwWriteBootFile(
     _In_reads_bytes_(Size) const VOID* Data,
     _In_ ULONG Size);
 
+BOOLEAN
+FwRewriteBootFile(
+    _In_ PCWSTR Path,
+    _In_reads_bytes_(Size) const VOID* Data,
+    _In_ ULONG Size);
+
 PVOID
 FwReadDeviceFile(
     _In_ PVOID Device,
@@ -76,6 +84,11 @@ FwIsBootVolume(
     _In_ PVOID Device);
 
 BOOLEAN
+FwIsSameVolume(
+    _In_ PVOID First,
+    _In_ PVOID Second);
+
+BOOLEAN
 FwGetVolumeLabel(
     _In_ PVOID Device,
     _Out_writes_z_(Chars) PWSTR Label,
@@ -88,6 +101,19 @@ FwGetVolumeDiskNumber(
 
 PCWSTR
 FwGetRemovableMediaPath(VOID);
+
+PCWSTR
+FwGetSystemManagerPath(
+    _In_ BOOLEAN Windows);
+
+PCWSTR
+FwGetSystemStorePath(
+    _In_ BOOLEAN Windows);
+
+BOOLEAN
+FwIsLiberNTManager(
+    _In_ PVOID Device,
+    _In_ PCWSTR Path);
 
 BOOLEAN
 FwStartFirmwareApplication(
@@ -200,6 +226,11 @@ BOOLEAN
 FwArchDebugPutChar(
     _In_ UCHAR Character);
 
+BOOLEAN
+FwArchMemoryUsable(
+    _In_ ULONGLONG Address,
+    _In_ SIZE_T Size);
+
 extern VOID (*FwLateDebugPutChar)(UCHAR Character);
 
 PVOID
@@ -243,6 +274,7 @@ FwGetBootPartition(
 
 BOOLEAN
 FwStartImage(
+    _In_z_ PCWSTR Path,
     _In_reads_bytes_(Size) PVOID Image,
     _In_ ULONG Size,
     _In_ PCWSTR LoadOptions,

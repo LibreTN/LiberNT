@@ -7,9 +7,11 @@ list(APPEND SOURCE
     AddFontResourceEx.c
     AlphaBlend.c
     BeginPath.c
+    BrushOrgState.c
     CjkFaceNames.c
     CombineRgn.c
     CombineTransform.c
+    CreateDC.c
     CreateBitmap.c
     CreateBitmapIndirect.c
     CreateCompatibleDC.c
@@ -27,6 +29,7 @@ list(APPEND SOURCE
     EngReleaseSemaphore.c
     EnumFontFamilies.c
     FontFolder.c
+    FontLinkBaseline.c
     ExcludeClipRect.c
     ExtCreatePen.c
     ExtCreateRegion.c
@@ -68,8 +71,10 @@ list(APPEND SOURCE
     OffsetRgn.c
     PaintRgn.c
     PatBlt.c
+    PenDelete.c
     Rectangle.c
     RealizePalette.c
+    RegionLockRace.c
     ScreenRows.c
     SelectObject.c
     SetBoundsRect.c
@@ -84,12 +89,18 @@ list(APPEND SOURCE
     SetWindowExtEx.c
     SetWorldTransform.c
     StretchBlt.c
+    StretchDIBitsLimits.c
+    StretchDIBitsRle.c
     TextTransform.c
     TypoMetrics.c)
 
 list(APPEND PCH_SKIP_SOURCE
+    ArabicJoining.c
+    FontLinkCjk.c
     ScriptGetFontTags.c
     ScriptGetLogicalWidths.c
+    ScriptIsComplex.c
+    ScriptShapeCache.c
     testlist.c)
 
 add_executable(gdi32_apitest
@@ -99,6 +110,6 @@ add_executable(gdi32_apitest
 
 target_link_libraries(gdi32_apitest ${PSEH_LIB} gditools)
 set_module_type(gdi32_apitest win32cui)
-add_importlibs(gdi32_apitest gdi32 user32 msvcrt kernel32 ntdll)
+add_importlibs(gdi32_apitest usp10 gdi32 user32 msvcrt kernel32 ntdll)
 add_pch(gdi32_apitest precomp.h "${PCH_SKIP_SOURCE}")
 add_rostests_file(TARGET gdi32_apitest)

@@ -3,8 +3,16 @@
 #include <apitest.h>
 
 extern void func_BufferedRecv(void);
+extern void func_EventSelectPending(void);
+extern void func_SocketHandleInherit(void);
+extern void func_OverlappedResultApc(void);
+extern void func_RefusedConnectClose(void);
+extern void func_ConnectPeerName(void);
 extern void func_BusyLoopback(void);
 extern void func_CloseCompletion(void);
+extern void func_UdpDisconnect(void);
+extern void func_DuplicateSocketInherit(void);
+extern void func_GetAddrInfoEx(void);
 extern void func_MulticastInterface(void);
 extern void func_ReuseDelivery(void);
 extern void func_addresslistsort(void);
@@ -12,11 +20,14 @@ extern void func_afunix(void);
 extern void func_bind(void);
 extern void func_broadcast(void);
 extern void func_close(void);
+extern void func_close_inflight(void);
+extern void func_connect_already(void);
 extern void func_connect_any(void);
 extern void func_connect_select(void);
 extern void func_dualstack(void);
 extern void func_dualstack_mapped(void);
 extern void func_getaddrinfo(void);
+extern void func_gethostbyaddr(void);
 extern void func_gethostname(void);
 extern void func_getnameinfo(void);
 extern void func_getservbyname(void);
@@ -30,19 +41,33 @@ extern void func_loopback_pingpong(void);
 extern void func_recv(void);
 extern void func_send(void);
 extern void func_sendto_neighbor(void);
+extern void func_tcp_connected_options(void);
+extern void func_tcp_keepalive(void);
+extern void func_tcp_nodelay(void);
+extern void func_udp_connreset(void);
 extern void func_udp_queue(void);
 extern void func_udp_quic(void);
 extern void func_WSAAsync(void);
 extern void func_WSAIoctl(void);
 extern void func_WSARecv(void);
+extern void func_WSASendMsg(void);
+extern void func_WSASendMsgAutoBind(void);
 extern void func_WSABufferArray(void);
 extern void func_WSAStartup(void);
 
 const struct test winetest_testlist[] =
 {
     { "BufferedRecv", func_BufferedRecv },
+    { "EventSelectPending", func_EventSelectPending },
+    { "SocketHandleInherit", func_SocketHandleInherit },
+    { "OverlappedResultApc", func_OverlappedResultApc },
+    { "RefusedConnectClose", func_RefusedConnectClose },
+    { "ConnectPeerName", func_ConnectPeerName },
     { "BusyLoopback", func_BusyLoopback },
     { "CloseCompletion", func_CloseCompletion },
+    { "UdpDisconnect", func_UdpDisconnect },
+    { "DuplicateSocketInherit", func_DuplicateSocketInherit },
+    { "GetAddrInfoEx", func_GetAddrInfoEx },
     { "MulticastInterface", func_MulticastInterface },
     { "ReuseDelivery", func_ReuseDelivery },
     { "addresslistsort", func_addresslistsort },
@@ -50,11 +75,14 @@ const struct test winetest_testlist[] =
     { "bind", func_bind },
     { "broadcast", func_broadcast },
     { "close", func_close },
+    { "close_inflight", func_close_inflight },
+    { "connect_already", func_connect_already },
     { "connect_any", func_connect_any },
     { "connect_select", func_connect_select },
     { "dualstack", func_dualstack },
     { "dualstack_mapped", func_dualstack_mapped },
     { "getaddrinfo", func_getaddrinfo },
+    { "gethostbyaddr", func_gethostbyaddr },
     { "gethostname", func_gethostname },
     { "getnameinfo", func_getnameinfo },
     { "getservbyname", func_getservbyname },
@@ -68,11 +96,17 @@ const struct test winetest_testlist[] =
     { "recv", func_recv },
     { "send", func_send },
     { "sendto_neighbor", func_sendto_neighbor },
+    { "tcp_connected_options", func_tcp_connected_options },
+    { "tcp_keepalive", func_tcp_keepalive },
+    { "tcp_nodelay", func_tcp_nodelay },
+    { "udp_connreset", func_udp_connreset },
     { "udp_queue", func_udp_queue },
     { "udp_quic", func_udp_quic },
     { "WSAAsync", func_WSAAsync },
     { "WSAIoctl", func_WSAIoctl },
     { "WSARecv", func_WSARecv },
+    { "WSASendMsg", func_WSASendMsg },
+    { "WSASendMsgAutoBind", func_WSASendMsgAutoBind },
     { "WSABufferArray", func_WSABufferArray },
     { "WSAStartup", func_WSAStartup },
     { 0, 0 }

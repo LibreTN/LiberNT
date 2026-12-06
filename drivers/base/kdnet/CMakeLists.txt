@@ -9,6 +9,9 @@ endif()
 if((ARCH STREQUAL "arm64") AND RPI5_SUPPORT)
     add_subdirectory(kd_8003_1de4)
 endif()
+if((ARCH STREQUAL "arm64") AND APPLE_SILICON_SUPPORT)
+    add_subdirectory(kd_fdt_apple_t8103-dwc3)
+endif()
 if((ARCH STREQUAL "riscv64") AND SPACEMIT_K1_SUPPORT)
     add_subdirectory(kd_fdt_spacemit_k1x-emac)
 endif()
@@ -18,8 +21,10 @@ spec2def(kdnet.dll kdnet.spec)
 include_directories(${REACTOS_SOURCE_DIR}/sdk/lib/3rdparty/symcrypt/lib)
 
 list(APPEND SOURCE
+    ../kdcom/kdlink.c
     kdcrypto.c
     kdip.c
+    kdnative.c
     kdnet.c
     kdnic.c
     kdplatform.c

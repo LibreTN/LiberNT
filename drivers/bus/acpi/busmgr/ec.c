@@ -264,6 +264,8 @@ acpi_ec_query_retry_dpc(PKDPC Dpc, PVOID DeferredContext,
 	UNREFERENCED_PARAMETER(SystemArgument1);
 	UNREFERENCED_PARAMETER(SystemArgument2);
 
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+
 	if (InterlockedCompareExchange(&ec->query_stopping, 0, 0) != 0)
 		return;
 
@@ -389,13 +391,6 @@ acpi_ec_space_handler(UINT32 function,
 		return AE_BAD_PARAMETER;
 
 	bytes = (bit_width / 8) + ((bit_width % 8) != 0);
-
-	/*
-	 * ACPICA splits field access into datum transfers of at most 64 bits,
-	 * so value points at a single UINT64. Never write past it.
-	 */
-	if (bytes > sizeof(*value))
-		return AE_BAD_PARAMETER;
 
 	if (address > 0xFF || bytes > (0x100 - (UINT32)address))
 		return AE_BAD_ADDRESS;

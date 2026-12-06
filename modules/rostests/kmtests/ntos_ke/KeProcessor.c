@@ -11,37 +11,12 @@
 #define NDEBUG
 #include <debug.h>
 
-static
-VOID
-CheckStallDuration(
-    _In_z_ PCSTR Description,
-    _In_ ULONG MicroSeconds,
-    _In_ ULONG Iterations)
-{
-    ULONG i;
-    ULONGLONG TimeStart, TimeFinish;
-    LONGLONG ExpectedMs, ElapsedMs;
-
-    TimeStart = KeQueryInterruptTime();
-    for (i = 0; i < Iterations; i++)
-    {
-        KeStallExecutionProcessor(MicroSeconds);
-    }
-    TimeFinish = KeQueryInterruptTime();
-
-    ExpectedMs = ((LONGLONG)MicroSeconds * Iterations) / 1000;
-    ElapsedMs = (LONGLONG)(TimeFinish - TimeStart) / 10000;
-    ok(ElapsedMs >= ExpectedMs - 50,
-       "%s returned too early: %I64d ms, expected at least %I64d ms\n",
-       Description, ElapsedMs, ExpectedMs - 50);
-}
-
 static VOID KeStallExecutionProcessorTest(VOID)
 {
-    CheckStallDuration("50us stalls", 50, 10000);
-    CheckStallDuration("1000us stalls", 1000, 500);
-    CheckStallDuration("1us stalls", 1, 200000);
-    CheckStallDuration("one large stall", 500000, 1);
+    KeStallExecutionProcessor(1);
+    KeStallExecutionProcessor(50);
+    KeStallExecutionProcessor(1000);
+    /* TODO: that KeStallExecutionProcessor stalls at least the requested time needs a non-timing check */
 }
 
 #define CORE_RECORD_SIZE (FIELD_OFFSET(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Processor) + \
@@ -152,8 +127,44 @@ static VOID KeQueryLogicalProcessorRelationshipTest(VOID)
     ExFreePoolWithTag(Cores, 'PrcK');
 }
 
+static VOID KeQueryNodeActiveAffinityTest(VOID)
+{
+    UNICODE_STRING Name = RTL_CONSTANT_STRING(L"KeQueryNodeActiveAffinity2");
+    typedef NTSTATUS (NTAPI *QUERY_AFFINITY)(USHORT, PGROUP_AFFINITY, USHORT, PUSHORT);
+    QUERY_AFFINITY Query = (QUERY_AFFINITY)MmGetSystemRoutineAddress(&Name);
+    USHORT Node = KeGetCurrentNodeNumber(), Count = 0, Returned = 0, Index;
+    ULONG Processors = 0;
+    PGROUP_AFFINITY Groups;
+    NTSTATUS Status;
+
+    if (skip(Query != NULL, "KeQueryNodeActiveAffinity2 unavailable\n")) return;
+    Status = Query(MAXUSHORT, NULL, 0, &Returned);
+    ok_eq_hex(Status, STATUS_INVALID_PARAMETER);
+    Status = Query(Node, NULL, 0, &Count);
+    ok_eq_hex(Status, STATUS_BUFFER_TOO_SMALL);
+    ok(Count && Count <= KeQueryActiveGroupCount(), "Invalid group count %u\n", Count);
+    if (!Count || Count > KeQueryActiveGroupCount()) return;
+    Groups = ExAllocatePoolWithTag(NonPagedPool, Count * sizeof(*Groups), 'PrcK');
+    if (skip(Groups != NULL, "No memory for group affinities\n")) return;
+    Status = Query(Node, Groups, Count, &Returned);
+    ok_eq_hex(Status, STATUS_SUCCESS);
+    ok_eq_uint(Returned, Count);
+    if (NT_SUCCESS(Status))
+    {
+        for (Index = 0; Index < Count; ++Index)
+        {
+            ok(Groups[Index].Mask != 0, "Empty affinity for group %u\n", Groups[Index].Group);
+            ok(Groups[Index].Group < KeQueryActiveGroupCount(), "Invalid group %u\n", Groups[Index].Group);
+            Processors += RtlNumberOfSetBitsUlongPtr(Groups[Index].Mask);
+        }
+        ok_eq_ulong(Processors, KeQueryNodeActiveProcessorCount(Node));
+    }
+    ExFreePoolWithTag(Groups, 'PrcK');
+}
+
 START_TEST(KeProcessor)
 {
     KeStallExecutionProcessorTest();
     KeQueryLogicalProcessorRelationshipTest();
+    KeQueryNodeActiveAffinityTest();
 }

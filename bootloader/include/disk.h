@@ -86,11 +86,33 @@ BOOLEAN
 DkLocateBootPartition(
     _Out_ PDK_DEVICE Partition);
 
+PVOID
+FsReadImageFile(
+    _In_opt_ PDK_DEVICE Parent,
+    _In_ PCWSTR ImagePath,
+    _In_ PCWSTR Path,
+    _Out_ PULONG Size);
+
 PCWSTR
 FsGetDriverName(
     _In_ PDK_DEVICE Device);
 
 extern PVOID (*FsMemoryReader)(PCSTR Path, PULONG Size);
+extern PCWSTR FsMemoryDriverName;
+
+BOOLEAN
+CdfsMount(
+    _In_ PDK_DEVICE Device);
+
+BOOLEAN
+CdfsMountFile(
+    _In_ PVOID File,
+    _In_ ULONGLONG Size);
+
+PVOID
+CdfsReadFile(
+    _In_ PCSTR Path,
+    _Out_ PULONG Size);
 
 BOOLEAN
 ExFatMount(

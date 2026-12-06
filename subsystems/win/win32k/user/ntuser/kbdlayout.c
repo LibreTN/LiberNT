@@ -20,6 +20,10 @@
 DBG_DEFAULT_CHANNEL(UserKbdLayout);
 
 PKL gspklBaseLayout = NULL; /* FIXME: Please move this to pWinSta->spklList */
+static PKL gpklFallback = NULL;
+static BOOLEAN gbFallbackTried = FALSE;
+static HKL ghklForeground = NULL;
+static PTHREADINFO gptiSyncingLayout = NULL;
 PKBDFILE gpkfList = NULL;
 DWORD gSystemFS = 0;
 UINT gSystemCPCharSet = 0;
@@ -372,7 +376,7 @@ cleanup:
  * Loads keyboard layout and creates KL object
  */
 static PKL
-co_UserLoadKbdLayout(PUNICODE_STRING pustrKLID, HKL hKL)
+co_UserLoadKbdLayout(PUNICODE_STRING pustrKLID, HKL hKL, BOOLEAN SetSystemCharset)
 {
     LCID lCid;
     CHARSETINFO cs;
@@ -425,7 +429,7 @@ co_UserLoadKbdLayout(PUNICODE_STRING pustrKLID, HKL hKL)
     }
 
     // Set initial system character set and font signature.
-    if (gSystemFS == 0)
+    if (SetSystemCharset && gSystemFS == 0)
     {
        gSystemCPCharSet = pKl->iBaseCharset;
        gSystemFS = pKl->dwFontSigs;
@@ -514,7 +518,7 @@ W32kGetDefaultKeyLayout(VOID)
     PKL pKl = gspklBaseLayout;
 
     if (!pKl)
-        return NULL;
+        return gpklFallback;
 
     /* Return not unloaded layout */
     do
@@ -526,7 +530,38 @@ W32kGetDefaultKeyLayout(VOID)
     } while(pKl != gspklBaseLayout);
 
     /* We have not found proper KL */
-    return NULL;
+    return gpklFallback;
+}
+
+/*
+ * co_UserInitFallbackKeyLayout
+ *
+ * Loads the layout of threads in a session that has none, outside its layout list
+ */
+VOID
+co_UserInitFallbackKeyLayout(VOID)
+{
+    UNICODE_STRING ustrKLID = RTL_CONSTANT_STRING(L"00000409");
+    PKL pKl;
+
+    ASSERT(UserIsEnteredExclusive());
+
+    if (gbFallbackTried)
+        return;
+    gbFallbackTried = TRUE;
+
+    pKl = co_UserLoadKbdLayout(&ustrKLID, UlongToHandle(0x04090409), FALSE);
+    if (!pKl)
+    {
+        ERR("No fallback keyboard layout\n");
+        return;
+    }
+
+    UserReferenceObject(pKl);
+    pKl->pklNext = pKl;
+    pKl->pklPrev = pKl;
+    ASSERT(gpklFallback == NULL);
+    gpklFallback = pKl;
 }
 
 /*
@@ -552,6 +587,16 @@ UserHklToKbl(HKL hKl)
     } while (pKl != gspklBaseLayout);
 
     return NULL;
+}
+
+PKL NTAPI
+UserHklToTranslationKbl(HKL hKl)
+{
+    PKL pKl = UserHklToKbl(hKl);
+
+    if (!pKl && gpklFallback && gpklFallback->hkl == hKl)
+        pKl = gpklFallback;
+    return pKl;
 }
 
 VOID FASTCALL
@@ -722,6 +767,9 @@ co_UserActivateKeyboardLayout(
         ClientInfo->hKL = pKL->hkl;
     }
 
+    if (pti->MessageQueue && pti->MessageQueue == gpqForeground && !(pti->TIF_flags & TIF_CSRSSTHREAD))
+        ghklForeground = pKL->hkl;
+
     /* Send shell message if necessary */
     if (gptiForeground && (gptiForeground->ppi == pti->ppi) && ISITHOOKED(WH_SHELL))
     {
@@ -776,6 +824,38 @@ co_UserActivateKeyboardLayout(
 
     IntDereferenceThreadInfo(pti);
     return hOldKL;
+}
+
+VOID FASTCALL
+IntSetForegroundKeyboardLayout(_In_ HKL hKL)
+{
+    ghklForeground = hKL;
+}
+
+VOID FASTCALL
+co_IntSyncForegroundKeyboardLayout(_Inout_ PTHREADINFO pti)
+{
+    PTHREADINFO ptiPrev;
+    PKL pKL;
+
+    ASSERT(pti == PsGetCurrentThreadWin32Thread());
+
+    if (!ghklForeground || !pti->MessageQueue || pti->MessageQueue != gpqForeground || !pti->KeyboardLayout ||
+        pti->KeyboardLayout->hkl == ghklForeground || gptiSyncingLayout == pti ||
+        (pti->TIF_flags & (TIF_CSRSSTHREAD | TIF_SYSTEMTHREAD | TIF_INCLEANUP)))
+    {
+        return;
+    }
+
+    pKL = IntHKLtoPKL(pti, ghklForeground);
+    if (!pKL || (pKL->dwKL_Flags & KL_UNLOAD))
+        return;
+
+    ptiPrev = gptiSyncingLayout;
+    gptiSyncingLayout = pti;
+    co_UserActivateKeyboardLayout(pKL, 0, NULL);
+    gptiSyncingLayout = ptiPrev;
+    ASSERT(pti->KeyboardLayout == pKL || pti->MessageQueue != gpqForeground);
 }
 
 HKL APIENTRY
@@ -908,7 +988,7 @@ co_IntLoadKeyboardLayoutEx(
     if (!pNewKL)
     {
         /* It wasn't, so load it. */
-        pNewKL = co_UserLoadKbdLayout(puszSafeKLID, hNewKL);
+        pNewKL = co_UserLoadKbdLayout(puszSafeKLID, hNewKL, TRUE);
         if (!pNewKL)
             return NULL;
 
@@ -1103,7 +1183,7 @@ NtUserGetKeyboardLayoutName(
     BOOL bRet = FALSE;
     PKL pKl;
     PTHREADINFO pti;
-    UNICODE_STRING ustrNameSafe;
+    UNICODE_STRING ustrNameSafe, ustrKF;
     NTSTATUS Status;
 
     UserEnterShared();
@@ -1136,8 +1216,11 @@ NtUserGetKeyboardLayoutName(
             }
 
             /* FIXME: Do not use awchKF */
-            ustrNameSafe.Length = 0;
-            Status = RtlAppendUnicodeToString(&ustrNameSafe, pKl->spkf->awchKF);
+            RtlInitUnicodeString(&ustrKF, pKl->spkf->awchKF);
+            ASSERT(ustrKF.Length < KL_NAMELENGTH * sizeof(WCHAR));
+            Status = RtlUpcaseUnicodeString(&ustrNameSafe, &ustrKF, FALSE);
+            if (NT_SUCCESS(Status))
+                ustrNameSafe.Buffer[ustrNameSafe.Length / sizeof(WCHAR)] = UNICODE_NULL;
         }
 
         if (NT_SUCCESS(Status))
@@ -1180,6 +1263,7 @@ NtUserLoadKeyboardLayoutEx(
     HKL hRetKL;
     WCHAR Buffer[KL_NAMELENGTH];
     UNICODE_STRING uszSafeKLID;
+    UNICODE_STRING uszCaptured;
     PWINSTATION_OBJECT pWinSta;
     HANDLE hSafeFile;
 
@@ -1199,8 +1283,9 @@ NtUserLoadKeyboardLayoutEx(
     _SEH2_TRY
     {
         ProbeForRead(puszKLID, sizeof(*puszKLID), 1);
-        ProbeForRead(puszKLID->Buffer, sizeof(puszKLID->Length), 1);
-        RtlCopyUnicodeString(&uszSafeKLID, puszKLID);
+        uszCaptured = *puszKLID;
+        ProbeForRead(uszCaptured.Buffer, uszCaptured.Length, 1);
+        RtlCopyUnicodeString(&uszSafeKLID, &uszCaptured);
     }
     _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
     {

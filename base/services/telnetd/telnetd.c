@@ -122,7 +122,7 @@ static void WaitForConnect(void)
   struct sockaddr_in sa;
   int new_sock;
 
-  if (listen(sock, 1) < 0)
+  if (listen(sock, 4) < 0)
      ErrorExit("Cannot listen on socket");
 
   if ((new_sock = accept(sock, (struct sockaddr*) &sa, NULL)) < 0) {
@@ -419,7 +419,7 @@ static void RunShell(client_t *client)
                       NULL,                      // process security attributes 
                       NULL,                      // primary thread security attributes 
                       TRUE,                      // handles are inherited 
-                      DETACHED_PROCESS +         // creation flags 
+                      CREATE_NO_WINDOW +         // creation flags 
                       CREATE_NEW_PROCESS_GROUP,
                       NULL,                      // use parent's environment 
                       NULL,                      // use parent's current directory 

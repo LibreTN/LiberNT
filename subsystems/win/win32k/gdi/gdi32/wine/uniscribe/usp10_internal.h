@@ -181,9 +181,17 @@ typedef struct {
     SIZE_T language_count;
 } LoadedScript;
 
+/* A cached glyph carries this bit, so a character that maps to glyph 0 is cached too. */
+#define CACHE_GLYPH_KNOWN 0x10000
+
 typedef struct {
-    WORD *glyphs[GLYPH_MAX / GLYPH_BLOCK_SIZE];
+    DWORD *glyphs[GLYPH_MAX / GLYPH_BLOCK_SIZE];
 } CacheGlyphPage;
+
+typedef struct {
+    ABC abc;
+    BOOL known;
+} CacheGlyphWidth;
 
 typedef struct {
     struct list entry;
@@ -194,12 +202,13 @@ typedef struct {
     SCRIPT_FONTPROPERTIES sfp;
     BOOL sfnt;
     CacheGlyphPage *page[NUM_PAGES];
-    ABC *widths[GLYPH_MAX / GLYPH_BLOCK_SIZE];
+    CacheGlyphWidth *widths[GLYPH_MAX / GLYPH_BLOCK_SIZE];
     void *GSUB_Table;
     void *GDEF_Table;
     void *CMAP_Table;
     void *CMAP_format12_Table;
     void *GPOS_Table;
+    BOOL ot_tables_loaded;
     BOOL scripts_initialized;
     LoadedScript *scripts;
     SIZE_T scripts_size;
@@ -258,6 +267,9 @@ BOOL BIDI_DetermineLevels(const WCHAR *string, unsigned int count, const SCRIPT_
         const SCRIPT_CONTROL *c, WORD *levels, WORD *overrides);
 BOOL BIDI_GetStrengths(const WCHAR *string, unsigned int count,
         const SCRIPT_CONTROL *c, WORD *strength);
+#ifdef __REACTOS__
+BOOL BIDI_IsNeutral(WCHAR ch);
+#endif
 INT BIDI_ReorderV2lLevel(int level, int *pIndices, const BYTE* plevel, int cch, BOOL fReverse);
 INT BIDI_ReorderL2vLevel(int level, int *pIndices, const BYTE* plevel, int cch, BOOL fReverse);
 HRESULT SHAPE_ContextualShaping(HDC hdc, ScriptCache *psc, SCRIPT_ANALYSIS *psa, WCHAR* pwcChars,

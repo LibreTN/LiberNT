@@ -14,7 +14,6 @@ typedef struct _ACPI_CACHED_TABLE
 extern LIST_ENTRY HalpAcpiTableCacheList;
 extern PHYSICAL_ADDRESS HalpAcpiRsdpAddress;
 extern PHYSICAL_ADDRESS HalpAcpiRootTablePhysicalAddress;
-extern ULONG HalpInvalidAcpiTable;
 
 /* acpi/halacpi.c */
 extern BOOLEAN HalpProcessedACPIPhase0;
@@ -44,6 +43,10 @@ HalAcpiGetTable(
     _In_opt_ PLOADER_PARAMETER_BLOCK LoaderBlock,
     _In_ ULONG Signature
     );
+
+BOOLEAN
+NTAPI
+HalpAcpiFirmwareDescribesDevices(VOID);
 
 PDESCRIPTION_HEADER
 NTAPI

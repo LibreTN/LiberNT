@@ -1714,7 +1714,12 @@ BOOL WINAPI PlayEnhMetaFileRecord(
     case EMR_SETMITERLIMIT:
       {
         const EMRSETMITERLIMIT *lpSetMiterLimit = (const EMRSETMITERLIMIT *)mr;
+#ifdef __REACTOS__
+        /* The limit is stored as an integer */
+        SetMiterLimit( hdc, (FLOAT)*(const DWORD *)&lpSetMiterLimit->eMiterLimit, NULL );
+#else
         SetMiterLimit( hdc, lpSetMiterLimit->eMiterLimit, NULL );
+#endif
         break;
       }
 
@@ -2313,7 +2318,7 @@ BOOL WINAPI PlayEnhMetaFileRecord(
 
     case EMR_NAMEDESCAPE:
     {
-        PEMRNAMEDESCAPE pemr = (PEMRNAMEDESCAPE)mr;
+        PEMRESCAPE pemr = (PEMRESCAPE)mr;
         INT rounded_size = (pemr->cjIn+3) & ~3;
         NamedEscape( hdc, (PWCHAR)&pemr->Data[rounded_size], pemr->iEsc, pemr->cjIn, (LPSTR)pemr->Data, 0, NULL );
         break;

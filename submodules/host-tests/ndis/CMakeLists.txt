@@ -7,3 +7,30 @@ add_executable(ndis_rnr t_rnr.c)
 target_include_directories(ndis_rnr PRIVATE ${REACTOS_HOST_SOURCE_ROOT}/drivers/network/ndis/include)
 target_compile_options(ndis_rnr PRIVATE -Wall -Wextra)
 add_test(NAME ndis.rnr COMMAND ndis_rnr)
+
+add_executable(ndis_poll t_poll.c)
+target_include_directories(ndis_poll PRIVATE ${REACTOS_HOST_SOURCE_ROOT}/drivers/network/ndis/include)
+target_compile_options(ndis_poll PRIVATE -Wall -Wextra)
+add_test(NAME ndis.poll COMMAND ndis_poll)
+
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME ndis.wlan_scan_cache
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/wlan-scan-cache-test.py
+            --root ${REACTOS_HOST_SOURCE_ROOT} --cc ${CMAKE_C_COMPILER})
+    add_test(NAME tcpip.shutdown_completion
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tcp-shutdown-test.py
+            --root ${REACTOS_HOST_SOURCE_ROOT} --cc ${CMAKE_C_COMPILER})
+    foreach(driver nvnet vmxnet3)
+        add_test(NAME ndis.${driver}_rx_burst
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/rx-burst-test.py
+                --root ${REACTOS_HOST_SOURCE_ROOT} --cc ${CMAKE_C_COMPILER} ${driver})
+    endforeach()
+    add_test(NAME ndis.e1000_interrupt_rearm
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/e1000-interrupt-test.py
+            --root ${REACTOS_HOST_SOURCE_ROOT} --cc ${CMAKE_C_COMPILER})
+endif()
+
+add_executable(tcpip_udpqueue t_udpqueue.c)
+target_include_directories(tcpip_udpqueue PRIVATE ${REACTOS_HOST_SOURCE_ROOT}/drivers/network/tcpip/include)
+add_test(NAME tcpip.udp_receive_queue COMMAND tcpip_udpqueue)

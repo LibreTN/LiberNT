@@ -13,7 +13,7 @@
 #include <win32k.h>
 #include "composition.h"
 #include "dcomposition.h"
-#include <reactos/dwmframe.h>
+#include <libernt/dwmframe.h>
 #include "captioncache.h"
 #if defined(REACTOS_GRAPHICS_DRIVER_MODEL_WDDM)
 #include "drivers/wddm/wddm_bridge.h"
@@ -62,8 +62,21 @@ typedef struct _REDIRECT_ENTRY
     BOOL         Maximized;
     BOOL         MinRectValid;
     RECTL        MinRect;
+    RECTL        RestoreClient;
+    LONG         RestoreCx;
+    LONG         RestoreCy;
     ULONG        AnimFlags;
     BOOL         AnimPending;
+    BOOL         AnimDxValid;
+    ULONG        AnimDxGlobalShare;
+    ULONG        AnimDxGeneration;
+    LUID         AnimDxAdapterLuid;
+    ULONGLONG    AnimDxUpdateId;
+    DWM_DX_SHARED_SURFACE_INFO AnimDxInfo;
+    ULONG        AnimDxDrawWidth;
+    ULONG        AnimDxDrawHeight;
+    ULONG        AnimDxSourceWidth;
+    ULONG        AnimDxSourceHeight;
     LONGLONG     AnimStart;
     LONGLONG     AnimDuration;
     RECTL        AnimRect;
@@ -112,6 +125,7 @@ IntCompositionReleaseFrameSurfaces(VOID)
 {
     while (g_DwmFrameSurfaceRefCount != 0)
     {
+        ASSERT(UserIsEnteredExclusive());
         PSURFACE Surface = g_DwmFrameSurfaceRefs[--g_DwmFrameSurfaceRefCount];
 
         g_DwmFrameSurfaceRefs[g_DwmFrameSurfaceRefCount] = NULL;
@@ -260,14 +274,11 @@ static BOOL            g_DwmPointerComposed = FALSE;
 static BOOL            g_DwmScreenMirror = FALSE;
 static volatile LONG   g_ScreenReadRequest = 0;
 static volatile LONG   g_ScreenReadServed = 0;
-static volatile LONG   g_ScreenReadEventReady = 0;
-static KEVENT          g_ScreenReadEvent;
+/* Waited on with a timeout, so its wait list is touched outside the session: nonpaged pool, not session data */
+static PKEVENT         g_ScreenReadEvent = NULL;
 /* The attached compositor process: every DWM entry point is rejected for
  * anyone else (frame metadata + window surfaces are session-global state). */
 static PEPROCESS       g_DwmProcess = NULL;
-static volatile PVOID  g_DwmGpuOutputWindow = NULL;
-static volatile LONG   g_DwmGpuOutputWidth;
-static volatile LONG   g_DwmGpuOutputHeight;
 /* USER lock protects the claim tuple. Keep it separately from the published
  * HWND so forced teardown can disable presents and retry a failed release.
  * The PID is an identity already held by dxgkrnl, not a process to reopen. */
@@ -280,32 +291,48 @@ typedef struct _DWM_GPU_OUTPUT_OWNER
     ULONGLONG Generation;
 } DWM_GPU_OUTPUT_OWNER;
 
-static DWM_GPU_OUTPUT_OWNER g_DwmGpuOutputOwner;
+/* One output per monitor; present paths read a slot without the USER lock, the window last. */
+typedef struct _DWM_GPU_OUTPUT_SLOT
+{
+    volatile PVOID Window;
+    volatile LONG X;
+    volatile LONG Y;
+    volatile LONG Width;
+    volatile LONG Height;
+    volatile LONG VidPnSourceId;
+    DWM_GPU_OUTPUT_OWNER Owner;
+} DWM_GPU_OUTPUT_SLOT;
+
+static DWM_GPU_OUTPUT_SLOT g_DwmGpuOutputs[DWM_MAX_GPU_OUTPUTS];
 static ULONGLONG g_DwmGpuOutputSequence;
 
 static VOID
-IntCompositionClearGpuOutputWindow(VOID)
+IntCompositionClearGpuOutputWindow(_Inout_ DWM_GPU_OUTPUT_SLOT *Slot)
 {
     InterlockedExchangePointer(
-        (PVOID volatile *)&g_DwmGpuOutputWindow, NULL);
-    InterlockedExchange(&g_DwmGpuOutputWidth, 0);
-    InterlockedExchange(&g_DwmGpuOutputHeight, 0);
+        (PVOID volatile *)&Slot->Window, NULL);
+    InterlockedExchange(&Slot->X, 0);
+    InterlockedExchange(&Slot->Y, 0);
+    InterlockedExchange(&Slot->Width, 0);
+    InterlockedExchange(&Slot->Height, 0);
+    InterlockedExchange(&Slot->VidPnSourceId, 0);
 }
 
 static NTSTATUS
-IntCompositionReleaseGpuOutput(_In_ BOOL Force)
+IntCompositionReleaseGpuOutput(_Inout_ DWM_GPU_OUTPUT_SLOT *Slot, _In_ BOOL Force)
 {
     NTSTATUS Status = STATUS_SUCCESS;
 
-    if (g_DwmGpuOutputOwner.Generation != 0)
+    ASSERT(Slot >= &g_DwmGpuOutputs[0] && Slot < &g_DwmGpuOutputs[DWM_MAX_GPU_OUTPUTS]);
+    if (Slot->Owner.Generation != 0)
     {
 #if defined(REACTOS_GRAPHICS_DRIVER_MODEL_WDDM)
         Status = WddmBridgeSetCompositorSourceOwner(
-                     &g_DwmGpuOutputOwner.AdapterLuid,
-                     g_DwmGpuOutputOwner.VidPnSourceId,
-                     g_DwmGpuOutputOwner.ProcessId,
-                     g_DwmGpuOutputOwner.Window,
-                     g_DwmGpuOutputOwner.Generation, 0, 0, FALSE);
+                     &Slot->Owner.AdapterLuid,
+                     Slot->Owner.VidPnSourceId,
+                     Slot->Owner.ProcessId,
+                     Slot->Owner.Window,
+                     Slot->Owner.Generation, 0, 0, FALSE);
 #else
         Status = STATUS_NOT_SUPPORTED;
 #endif
@@ -314,26 +341,72 @@ IntCompositionReleaseGpuOutput(_In_ BOOL Force)
         if (Status == STATUS_NOT_FOUND)
             Status = STATUS_SUCCESS;
         if (NT_SUCCESS(Status))
-            RtlZeroMemory(&g_DwmGpuOutputOwner, sizeof(g_DwmGpuOutputOwner));
+            RtlZeroMemory(&Slot->Owner, sizeof(Slot->Owner));
     }
 
     if (NT_SUCCESS(Status) || Force)
-        IntCompositionClearGpuOutputWindow();
+        IntCompositionClearGpuOutputWindow(Slot);
     return Status;
 }
 
 static NTSTATUS
-IntCompositionClaimGpuOutput(_In_ const DWM_GPU_OUTPUT *Request)
+IntCompositionReleaseGpuOutputs(_In_ BOOL Force)
+{
+    NTSTATUS Status = STATUS_SUCCESS;
+    NTSTATUS OutputStatus;
+    ULONG Index;
+
+    for (Index = 0; Index < DWM_MAX_GPU_OUTPUTS; ++Index)
+    {
+        OutputStatus = IntCompositionReleaseGpuOutput(&g_DwmGpuOutputs[Index], Force);
+        if (NT_SUCCESS(Status))
+            Status = OutputStatus;
+    }
+    return Status;
+}
+
+#if defined(REACTOS_GRAPHICS_DRIVER_MODEL_WDDM)
+/* An output scans out on the VidPn source of the display holding its window. */
+static NTSTATUS
+IntCompositionQueryOutputSource(
+    _In_ PWND Window,
+    _Out_ LUID *AdapterLuid,
+    _Out_ ULONG *VidPnSourceId)
+{
+    PMONITOR Monitor;
+    PPDEVOBJ ppdev;
+    RECTL Rect;
+
+    Rect.left = Window->rcWindow.left;
+    Rect.top = Window->rcWindow.top;
+    Rect.right = Window->rcWindow.right;
+    Rect.bottom = Window->rcWindow.bottom;
+    Monitor = UserMonitorFromRect(&Rect, MONITOR_DEFAULTTOPRIMARY);
+    if (Monitor == NULL || Monitor->hDev == NULL)
+        return STATUS_NOT_FOUND;
+    ppdev = (PPDEVOBJ)Monitor->hDev;
+    if (ppdev->pGraphicsDevice == NULL || ppdev->pGraphicsDevice->szNtDeviceName[0] == UNICODE_NULL)
+        return STATUS_NOT_FOUND;
+    return D3dkmtQueryDisplayDeviceSource(ppdev->pGraphicsDevice->szNtDeviceName, AdapterLuid, VidPnSourceId);
+}
+#endif
+
+static NTSTATUS
+IntCompositionClaimGpuOutput(_In_ const DWM_GPU_OUTPUT *Request, _In_ PWND Window)
 {
 #if defined(REACTOS_GRAPHICS_DRIVER_MODEL_WDDM)
+    DWM_GPU_OUTPUT_SLOT *Slot;
     DWM_GPU_OUTPUT_OWNER Owner;
     NTSTATUS Status;
 
-    if (g_DwmGpuOutputWindow != NULL)
+    ASSERT(Request->Output < DWM_MAX_GPU_OUTPUTS);
+    ASSERT(UserHMGetHandle(Window) == (HWND)(ULONG_PTR)Request->Window);
+    Slot = &g_DwmGpuOutputs[Request->Output];
+    if (Slot->Window != NULL)
     {
-        if ((ULONG_PTR)g_DwmGpuOutputWindow == (ULONG_PTR)Request->Window &&
-            g_DwmGpuOutputWidth == (LONG)Request->Width &&
-            g_DwmGpuOutputHeight == (LONG)Request->Height)
+        if ((ULONG_PTR)Slot->Window == (ULONG_PTR)Request->Window &&
+            Slot->Width == (LONG)Request->Width &&
+            Slot->Height == (LONG)Request->Height)
         {
             return STATUS_SUCCESS;
         }
@@ -342,15 +415,14 @@ IntCompositionClaimGpuOutput(_In_ const DWM_GPU_OUTPUT *Request)
 
     /* Finish an earlier forced teardown before admitting another output.
      * Its adapter/PID must remain the saved values across topology changes. */
-    Status = IntCompositionReleaseGpuOutput(FALSE);
+    Status = IntCompositionReleaseGpuOutput(Slot, FALSE);
     if (!NT_SUCCESS(Status))
         return Status;
     if (g_DwmGpuOutputSequence == MAXULONGLONG)
         return STATUS_INTEGER_OVERFLOW;
 
     RtlZeroMemory(&Owner, sizeof(Owner));
-    Status = WddmBridgeQueryPrimarySource(&Owner.AdapterLuid,
-                                         &Owner.VidPnSourceId);
+    Status = IntCompositionQueryOutputSource(Window, &Owner.AdapterLuid, &Owner.VidPnSourceId);
     if (!NT_SUCCESS(Status))
         return Status;
     Owner.ProcessId = PsGetProcessId(g_DwmProcess);
@@ -363,15 +435,19 @@ IntCompositionClaimGpuOutput(_In_ const DWM_GPU_OUTPUT *Request)
     if (!NT_SUCCESS(Status))
         return Status;
 
-    g_DwmGpuOutputOwner = Owner;
-    InterlockedExchange(&g_DwmGpuOutputWidth, (LONG)Request->Width);
-    InterlockedExchange(&g_DwmGpuOutputHeight, (LONG)Request->Height);
+    Slot->Owner = Owner;
+    InterlockedExchange(&Slot->X, Window->rcWindow.left);
+    InterlockedExchange(&Slot->Y, Window->rcWindow.top);
+    InterlockedExchange(&Slot->Width, (LONG)Request->Width);
+    InterlockedExchange(&Slot->Height, (LONG)Request->Height);
+    InterlockedExchange(&Slot->VidPnSourceId, (LONG)Owner.VidPnSourceId);
     KeMemoryBarrier();
-    InterlockedExchangePointer((PVOID volatile *)&g_DwmGpuOutputWindow,
+    InterlockedExchangePointer((PVOID volatile *)&Slot->Window,
                                (PVOID)Owner.Window);
     return STATUS_SUCCESS;
 #else
     UNREFERENCED_PARAMETER(Request);
+    UNREFERENCED_PARAMETER(Window);
     return STATUS_NOT_SUPPORTED;
 #endif
 }
@@ -521,14 +597,55 @@ IntCompositionWakeFlushWaiters(VOID)
     }
 }
 
+static VOID
+IntCompositionFramePresented(VOID)
+{
+    ASSERT(UserIsEnteredExclusive());
+    ASSERT(g_DwmFramePresented <= g_DwmFrameIssued);
+    g_DwmFramePresented = g_DwmFrameIssued;
+    IntCompositionWakeFlushWaiters();
+}
+
+static VOID
+IntCompositionFrameIssued(
+    _In_ BOOLEAN Dirty)
+{
+    BOOLEAN Settled;
+
+    ASSERT(UserIsEnteredExclusive());
+    ASSERT(g_DwmFramePresented <= g_DwmFrameIssued);
+    Settled = g_DwmFramePresented == g_DwmFrameIssued;
+    ++g_DwmFrameIssued;
+    /* A frame with nothing to draw, fetched once every earlier frame was presented, is what the screen already shows */
+    if (!Dirty && Settled)
+        IntCompositionFramePresented();
+}
+
 NTSTATUS
-IntCompositionDwmPresented(VOID)
+IntCompositionDwmPresented(_In_ DWORD_PTR Param)
 {
     if (!g_DwmAttached || PsGetCurrentProcess() != g_DwmProcess)
         return STATUS_ACCESS_DENIED;
-    g_DwmFramePresented = g_DwmFrameIssued;
-    IntCompositionWakeFlushWaiters();
+    if (Param == DWM_PRESENTED_OCCLUDED)
+    {
+        /* An occluded compositor pulls no frames but is alive: keep the watchdog from tearing composition down */
+        g_DwmLastFrameTime = (LONGLONG)KeQueryInterruptTime();
+        return STATUS_SUCCESS;
+    }
+    if (Param != DWM_PRESENTED_FRAME)
+        return STATUS_INVALID_PARAMETER;
+    IntCompositionFramePresented();
     return STATUS_SUCCESS;
+}
+
+/* dwm stored a copy of the composed desktop: the readers up to its request are served. */
+VOID
+IntCompositionScreenReadServed(_In_ ULONG Request)
+{
+    if (Request == 0 || g_ScreenReadEvent == NULL)
+        return;
+    InterlockedExchange(&g_ScreenReadServed, (LONG)Request);
+    KeSetEvent(g_ScreenReadEvent, IO_NO_INCREMENT, FALSE);
 }
 
 /* A driver that cannot capture the composed desktop reads dwm's copy instead: have dwm refresh it before a screen read. */
@@ -542,7 +659,7 @@ IntCompositionPrepareScreenRead(_In_opt_ HDC hDC)
     PDC pdc;
     BOOL Screen;
 
-    if (!g_DwmScreenMirror || hDC == NULL || ExGetPreviousMode() != UserMode ||
+    if (!g_DwmScreenMirror || g_ScreenReadEvent == NULL || hDC == NULL || ExGetPreviousMode() != UserMode ||
         UserIsEntered() || IntCompositionIsAttachedProcess())
     {
         return;
@@ -553,7 +670,8 @@ IntCompositionPrepareScreenRead(_In_opt_ HDC hDC)
     Screen = pdc->dctype == DCTYPE_DIRECT && pdc->ppdev != NULL &&
              pdc->dclevel.pSurface != NULL && pdc->dclevel.pSurface == pdc->ppdev->pSurface;
     DC_UnlockDc(pdc);
-    if (!Screen || s_MirroredFrame == g_DwmFramePresented)
+    /* An occluded output presents nothing, so dwm's copy is current as long as it fetched no newer frame. */
+    if (!Screen || s_MirroredFrame == g_DwmFrameIssued)
         return;
 
     Target = InterlockedIncrement(&g_ScreenReadRequest);
@@ -561,13 +679,13 @@ IntCompositionPrepareScreenRead(_In_opt_ HDC hDC)
     Timeout.QuadPart = -100 * 10000LL;
     for (Attempt = 0; Attempt < 3; ++Attempt)
     {
-        KeClearEvent(&g_ScreenReadEvent);
+        KeClearEvent(g_ScreenReadEvent);
         if ((LONG)(g_ScreenReadServed - Target) >= 0)
         {
-            s_MirroredFrame = g_DwmFramePresented;
+            s_MirroredFrame = g_DwmFrameIssued;
             return;
         }
-        if (KeWaitForSingleObject(&g_ScreenReadEvent, Executive, KernelMode, FALSE, &Timeout) == STATUS_TIMEOUT)
+        if (KeWaitForSingleObject(g_ScreenReadEvent, Executive, KernelMode, FALSE, &Timeout) == STATUS_TIMEOUT)
             return;
     }
 }
@@ -826,6 +944,13 @@ IntCompositionTopLevel(_In_ PWND Wnd)
     return ancestor;
 }
 
+static BOOL
+IntCompositionHasNoRedirectionBitmap(_In_ PWND TopWnd)
+{
+    ASSERT(TopWnd != NULL);
+    return (TopWnd->ExStyle & WS_EX_NOREDIRECTIONBITMAP) != 0;
+}
+
 static REDIRECT_ENTRY *
 IntCompositionFind(_In_ PWND Wnd)
 {
@@ -1037,6 +1162,19 @@ IntCompositionFreeSurface(_Inout_ PWND_REDIRECT r, _In_ BOOL PreserveDx)
     r->FrontOffset.x = r->FrontOffset.y = 0;
 }
 
+#if DBG
+static BOOL
+IntCompositionFrontStateAbsent(_In_ const WND_REDIRECT *r)
+{
+    return r->psurfFront == NULL && r->hbmpFront == NULL &&
+           r->FrontSection == NULL && r->FrontView == NULL &&
+           r->FrontGlobalShare == 0 && r->Generation == 0 &&
+           r->BaseGeneration == 0 && r->BaseUpdateId == 0 &&
+           r->BasePreviousUpdateId == 0 && !r->FrontValid &&
+           !r->FrontHeld;
+}
+#endif
+
 #define DWM_DX_LAYER_COORDINATE_LIMIT 0x1000000
 #define DWM_DX_LAYER_DIMENSION_LIMIT 16384
 
@@ -1071,8 +1209,15 @@ static ULONGLONG g_BaseUpdateSequence = 0;
 static BOOL
 IntCompositionDeviceBuffers(VOID)
 {
-    return InterlockedCompareExchangePointer(
-               (PVOID volatile *)&g_DwmGpuOutputWindow, NULL, NULL) != NULL;
+    ULONG Index;
+
+    for (Index = 0; Index < DWM_MAX_GPU_OUTPUTS; ++Index)
+    {
+        if (InterlockedCompareExchangePointer(
+                (PVOID volatile *)&g_DwmGpuOutputs[Index].Window, NULL, NULL) != NULL)
+            return TRUE;
+    }
+    return FALSE;
 }
 
 static ULONG
@@ -1303,6 +1448,9 @@ IntCompositionEnsureSurface(_In_ PWND Wnd, _Inout_ PWND_REDIRECT r)
     ULONG Stride, Bytes;
     WND_REDIRECT Old;
     BOOL bHold;
+    BOOL NoRedirection = IntCompositionHasNoRedirectionBitmap(Wnd);
+
+    ASSERT(!NoRedirection || IntCompositionFrontStateAbsent(r));
 
     if ((Wnd->style & WS_MINIMIZE) && r->psurf != NULL)
         return r->psurf;
@@ -1351,8 +1499,9 @@ IntCompositionEnsureSurface(_In_ PWND Wnd, _Inout_ PWND_REDIRECT r)
     }
     r->AllocFailTime = 0;
 
-    bHold = r->FrontValid && r->psurfFront != NULL && IntCompositionIsCompositable(Wnd);
-    if (!bHold)
+    bHold = !NoRedirection && r->FrontValid && r->psurfFront != NULL &&
+            IntCompositionIsCompositable(Wnd);
+    if (!bHold && !NoRedirection)
     {
         psurfNewFront = IntCompositionCreateSharedBuffer(cx, cy,
                                                          IntCompositionDeviceBuffers(),
@@ -1362,7 +1511,7 @@ IntCompositionEnsureSurface(_In_ PWND Wnd, _Inout_ PWND_REDIRECT r)
                                                          &cbFrontViewNew,
                                                          &FrontGlobalShareNew);
     }
-    if (!bHold && psurfNewFront == NULL)
+    if (!bHold && !NoRedirection && psurfNewFront == NULL)
     {
         SURFACE_ShareUnlockSurface(psurfNew);
         EngDeleteSurface((HSURF)hbmpNew);
@@ -1406,7 +1555,7 @@ IntCompositionEnsureSurface(_In_ PWND Wnd, _Inout_ PWND_REDIRECT r)
     }
     IntCompositionUnlockDevice(ppdev);
 
-    if (r->psurf == NULL && psurfNew->ppal != NULL)
+    if (!NoRedirection && r->psurf == NULL && psurfNew->ppal != NULL)
     {
         PBRUSH Brush = BRUSH_ShareLockBrush(IntGetSysColorBrush(COLOR_WINDOW));
 
@@ -1449,18 +1598,33 @@ IntCompositionEnsureSurface(_In_ PWND Wnd, _Inout_ PWND_REDIRECT r)
          * Keep that publication and its consumed event until the producer
          * replaces or unregisters it after DWM's fence. */
         IntCompositionFreeSurface(r, TRUE);
+        ASSERT(!NoRedirection || (psurfNewFront == NULL && hbmpNewFront == NULL &&
+                                  pFrontSectionNew == NULL && FrontGlobalShareNew == 0));
         r->psurfFront = psurfNewFront;
         r->hbmpFront = hbmpNewFront;
         r->FrontSection = pFrontSectionNew;
         r->FrontView = pFrontViewNew;
         r->FrontViewSize = cbFrontViewNew;
-        r->Generation = ++g_FrontGeneration;
-        r->FrontGlobalShare = FrontGlobalShareNew;
-        r->BaseGeneration = FrontGlobalShareNew != 0 ? r->Generation : 0;
-        r->BaseUpdateId = 0;
-        r->BaseDirtyRect.left = r->BaseDirtyRect.top = 0;
-        r->BaseDirtyRect.right = cx;
-        r->BaseDirtyRect.bottom = cy;
+        ASSERT(UserIsEnteredExclusive());
+        if (!NoRedirection)
+        {
+            r->Generation = ++g_FrontGeneration;
+            r->FrontGlobalShare = FrontGlobalShareNew;
+            r->BaseGeneration = FrontGlobalShareNew != 0 ? r->Generation : 0;
+            r->BaseUpdateId = 0;
+            r->BaseDirtyRect.left = r->BaseDirtyRect.top = 0;
+            r->BaseDirtyRect.right = cx;
+            r->BaseDirtyRect.bottom = cy;
+        }
+        else
+        {
+            r->Generation = 0;
+            r->FrontGlobalShare = 0;
+            r->BaseGeneration = 0;
+            r->BaseUpdateId = 0;
+            r->BasePreviousUpdateId = 0;
+            RECTL_vSetEmptyRect(&r->BaseDirtyRect);
+        }
         r->FrontValid = FALSE;
         r->FrontCx = cx;
         r->FrontCy = cy;
@@ -1470,6 +1634,7 @@ IntCompositionEnsureSurface(_In_ PWND Wnd, _Inout_ PWND_REDIRECT r)
     r->BackSection = pBackSectionNew;
     r->BackView = pBackViewNew;
     r->BackViewSize = cbBackViewNew;
+    ASSERT(UserIsEnteredExclusive());
     r->BackGeneration = ++g_FrontGeneration;
     r->BackGlobalShare = BackGlobalShareNew;
     r->BackDirtyRect.left = r->BackDirtyRect.top = 0;
@@ -1484,6 +1649,11 @@ IntCompositionEnsureSurface(_In_ PWND Wnd, _Inout_ PWND_REDIRECT r)
     r->PhysCy = cy;
     if (bHold)
         IntCompositionFreeSurface(&Old, TRUE);
+    ASSERT(!NoRedirection ||
+           (r->psurfFront == NULL && r->hbmpFront == NULL && r->FrontSection == NULL &&
+            r->FrontView == NULL && r->FrontGlobalShare == 0 && r->Generation == 0 &&
+            r->BaseGeneration == 0 && r->BaseUpdateId == 0 && !r->FrontValid &&
+            !r->FrontHeld && r->FrontCx == cx && r->FrontCy == cy));
     return r->psurf;
 }
 
@@ -1553,6 +1723,91 @@ IntCompositionGetRedirectSurface(_In_ PWND Wnd)
     return e->Redirect.psurf;
 }
 
+BOOL
+IntCompositionCopyLayeredBits(_In_ PWND Wnd, _In_ HDC hdcSrc, _In_ const RECTL *Dest, _In_ LONG SrcX, _In_ LONG SrcY)
+{
+    REDIRECT_ENTRY *e;
+    PSURFACE psurfDst, psurfSrc;
+    PPDEVOBJ ppdev;
+    EXLATEOBJ exlo;
+    RECTL rcDst, rcBacking;
+    POINTL ptSrc;
+    PDC pdcSrc;
+    BOOL Ok;
+
+    ASSERT(Wnd != NULL);
+    ASSERT(Dest != NULL);
+    if (!gbCompositionEnabled || Wnd->spwndParent != UserGetDesktopWindow() || Wnd == UserGetDesktopWindow())
+        return FALSE;
+
+    e = IntCompositionFind(Wnd);
+    if (e == NULL)
+        e = IntCompositionAlloc(Wnd);
+    if (e == NULL)
+        return FALSE;
+    psurfDst = IntCompositionEnsureSurface(Wnd, &e->Redirect);
+    if (psurfDst == NULL || e->Redirect.Virtual)
+        return FALSE;
+
+    pdcSrc = DC_LockDc(hdcSrc);
+    if (pdcSrc == NULL)
+        return FALSE;
+    psurfSrc = pdcSrc->dclevel.pSurface;
+    if (psurfSrc == NULL)
+    {
+        DC_UnlockDc(pdcSrc);
+        return FALSE;
+    }
+
+    rcBacking.left = 0;
+    rcBacking.top = 0;
+    rcBacking.right = e->Redirect.cx;
+    rcBacking.bottom = e->Redirect.cy;
+    rcDst = *Dest;
+    ptSrc.x = SrcX + pdcSrc->ptlDCOrig.x;
+    ptSrc.y = SrcY + pdcSrc->ptlDCOrig.y;
+    if (ptSrc.x < 0)
+    {
+        rcDst.left -= ptSrc.x;
+        ptSrc.x = 0;
+    }
+    if (ptSrc.y < 0)
+    {
+        rcDst.top -= ptSrc.y;
+        ptSrc.y = 0;
+    }
+    rcDst.right = min(rcDst.right, rcDst.left + psurfSrc->SurfObj.sizlBitmap.cx - ptSrc.x);
+    rcDst.bottom = min(rcDst.bottom, rcDst.top + psurfSrc->SurfObj.sizlBitmap.cy - ptSrc.y);
+    if (rcDst.left < 0)
+    {
+        ptSrc.x -= rcDst.left;
+        rcDst.left = 0;
+    }
+    if (rcDst.top < 0)
+    {
+        ptSrc.y -= rcDst.top;
+        rcDst.top = 0;
+    }
+    if (!RECTL_bIntersectRect(&rcDst, &rcDst, &rcBacking))
+    {
+        DC_UnlockDc(pdcSrc);
+        return TRUE;
+    }
+    ASSERT(ptSrc.x >= 0 && ptSrc.y >= 0);
+    ASSERT(ptSrc.x + (rcDst.right - rcDst.left) <= psurfSrc->SurfObj.sizlBitmap.cx);
+    ASSERT(ptSrc.y + (rcDst.bottom - rcDst.top) <= psurfSrc->SurfObj.sizlBitmap.cy);
+
+    EXLATEOBJ_vInitialize(&exlo, psurfSrc->ppal, psurfDst->ppal, 0xffffff, 0xffffff, 0);
+    ppdev = IntCompositionLockDevice();
+    Ok = IntEngCopyBits(&psurfDst->SurfObj, &psurfSrc->SurfObj, NULL, &exlo.xlo, &rcDst, &ptSrc);
+    if (Ok)
+        IntCompositionDamageBacking(psurfDst, &rcDst);
+    IntCompositionUnlockDevice(ppdev);
+    EXLATEOBJ_vCleanup(&exlo);
+    DC_UnlockDc(pdcSrc);
+    return Ok;
+}
+
 VOID
 IntCompositionOnWindowCreate(_In_ PWND Wnd)
 {
@@ -1580,10 +1835,10 @@ IntCompositionOnWindowDestroy(_In_ PWND Wnd)
     REDIRECT_ENTRY *e;
     ULONG i;
 
-    if (Wnd != NULL &&
-        g_DwmGpuOutputOwner.Window == (ULONG_PTR)UserHMGetHandle(Wnd))
+    for (i = 0; Wnd != NULL && i < DWM_MAX_GPU_OUTPUTS; ++i)
     {
-        (VOID)IntCompositionReleaseGpuOutput(TRUE);
+        if (g_DwmGpuOutputs[i].Owner.Window == (ULONG_PTR)UserHMGetHandle(Wnd))
+            (VOID)IntCompositionReleaseGpuOutput(&g_DwmGpuOutputs[i], TRUE);
     }
 
     /* Drop any GL mark: the PWND may be recycled for an unrelated window. */
@@ -1710,6 +1965,7 @@ IntCompositionCancelAnimation(_Inout_ REDIRECT_ENTRY *Entry)
 
     Entry->AnimFlags = 0;
     Entry->AnimPending = FALSE;
+    Entry->AnimDxValid = FALSE;
     if (IntCompositionAccumulatePositionDamage(&Entry->AnimDamage))
         IntCompositionMarkDamage(FALSE);
 }
@@ -1742,6 +1998,20 @@ IntCompositionStartAnimation(_Inout_ REDIRECT_ENTRY *Entry,
     Entry->AnimAnchor.y = Target->top;
     Entry->AnimFlags = Flags;
     Entry->AnimStart = (LONGLONG)KeQueryInterruptTime();
+    Entry->AnimDxValid = Flags == DWM_ANIM_MINIMIZE && Entry->Redirect.DxGlobalShare != 0 &&
+                         Entry->Redirect.DxPublishedUpdateId != 0;
+    if (Entry->AnimDxValid)
+    {
+        Entry->AnimDxGlobalShare = Entry->Redirect.DxGlobalShare;
+        Entry->AnimDxGeneration = Entry->Redirect.DxGeneration;
+        Entry->AnimDxAdapterLuid = Entry->Redirect.DxAdapterLuid;
+        Entry->AnimDxUpdateId = Entry->Redirect.DxPublishedUpdateId;
+        Entry->AnimDxInfo = Entry->Redirect.DxInfo;
+        Entry->AnimDxDrawWidth = Entry->Redirect.DxDrawWidth;
+        Entry->AnimDxDrawHeight = Entry->Redirect.DxDrawHeight;
+        Entry->AnimDxSourceWidth = Entry->Redirect.DxSourceWidth;
+        Entry->AnimDxSourceHeight = Entry->Redirect.DxSourceHeight;
+    }
     if (Flags == DWM_ANIM_MINIMIZE)
         Entry->AnimDuration = COMPOSITION_ANIM_MINIMIZE_100NS;
     else if (Flags == DWM_ANIM_MOVE || Flags == DWM_ANIM_MAXIMIZE)
@@ -1794,6 +2064,28 @@ IntCompositionAnimEdge(_In_ LONG Edge, _In_ LONG Anchor, _In_ ULONG Scale)
                            COMPOSITION_ANIM_SCALE);
 }
 
+static VOID
+IntCompositionRaiseMinimizeAnimations(_In_ ULONG Count)
+{
+    ULONG End = Count;
+    ULONG Index;
+
+    ASSERT(Count <= DWM_MAX_WINDOWS);
+    for (Index = Count; Index-- > 0;)
+    {
+        DWM_WIN Animated;
+
+        if (g_DwmFrameWindows[Index].AnimFlags != DWM_ANIM_MINIMIZE)
+            continue;
+        End--;
+        if (Index == End)
+            continue;
+        Animated = g_DwmFrameWindows[Index];
+        RtlMoveMemory(&g_DwmFrameWindows[Index], &g_DwmFrameWindows[Index + 1], (End - Index) * sizeof(DWM_WIN));
+        g_DwmFrameWindows[End] = Animated;
+    }
+}
+
 static BOOL
 IntCompositionEvaluateAnimation(_Inout_ REDIRECT_ENTRY *Entry,
                                 _In_ LONGLONG Now, _Out_ PRECTL prc,
@@ -1811,6 +2103,7 @@ IntCompositionEvaluateAnimation(_Inout_ REDIRECT_ENTRY *Entry,
         if (Entry->AnimFlags == DWM_ANIM_MOVE || Entry->AnimFlags == DWM_ANIM_MAXIMIZE)
             RECTL_bUnionRect(prcDamage, prcDamage, &Entry->AnimTarget);
         Entry->AnimFlags = 0;
+        Entry->AnimDxValid = FALSE;
         return FALSE;
     }
     if (Elapsed < 0)
@@ -2526,8 +2819,10 @@ IntCompositionCancelRedirectedBltPresent(
         return STATUS_INVALID_PARAMETER;
     }
 
-    Entry->Redirect.GdiAdmittedUpdateId =
-        Entry->Redirect.GdiConsumedUpdateId;
+    /* Retire the cancelled admitted update so future GDI updates
+     * are not blocked by an issued-but-unpublished update. */
+    Entry->Redirect.GdiConsumedUpdateId = Present->UpdateId;
+    Entry->Redirect.GdiAdmittedUpdateId = Present->UpdateId;
     return STATUS_SUCCESS;
 }
 
@@ -2595,17 +2890,22 @@ BOOL
 IntCompositionIsGpuOutputWindow(_In_opt_ PWND Window)
 {
     ULONG_PTR Registered;
+    ULONG Index;
 
     if (Window == NULL || !g_DwmAttached)
         return FALSE;
 
-    Registered = (ULONG_PTR)InterlockedCompareExchangePointer(
-        (PVOID volatile *)&g_DwmGpuOutputWindow, NULL, NULL);
-    return Registered != 0 &&
-           Registered == (ULONG_PTR)UserHMGetHandle(Window);
+    for (Index = 0; Index < DWM_MAX_GPU_OUTPUTS; ++Index)
+    {
+        Registered = (ULONG_PTR)InterlockedCompareExchangePointer(
+            (PVOID volatile *)&g_DwmGpuOutputs[Index].Window, NULL, NULL);
+        if (Registered != 0 && Registered == (ULONG_PTR)UserHMGetHandle(Window))
+            return TRUE;
+    }
+    return FALSE;
 }
 
-/* The attached compositor's registered output window, for that compositor
+/* The attached compositor's primary output window, for that compositor
  * only. */
 HWND
 IntCompositionGetGpuOutputWindow(VOID)
@@ -2613,16 +2913,19 @@ IntCompositionGetGpuOutputWindow(VOID)
     if (!g_DwmAttached || PsGetCurrentProcess() != g_DwmProcess)
         return NULL;
     return (HWND)InterlockedCompareExchangePointer(
-        (PVOID volatile *)&g_DwmGpuOutputWindow, NULL, NULL);
+        (PVOID volatile *)&g_DwmGpuOutputs[0].Window, NULL, NULL);
 }
 
+/* A complete output presented at its place on the desktop; a changed window means a concurrent claim. */
 BOOL
 IntCompositionIsGpuOutputPresent(_In_opt_ HWND Window,
                                  _In_ const RECT *SourceRect,
-                                 _In_ const RECT *DestinationRect)
+                                 _In_ const RECT *DestinationRect,
+                                 _Out_opt_ PULONG VidPnSourceId)
 {
     ULONG_PTR Registered;
-    LONG Width, Height;
+    LONG X, Y, Width, Height, Source;
+    ULONG Index;
 
     if (Window == NULL || SourceRect == NULL || DestinationRect == NULL ||
         !g_DwmAttached || PsGetCurrentProcess() != g_DwmProcess)
@@ -2630,16 +2933,33 @@ IntCompositionIsGpuOutputPresent(_In_opt_ HWND Window,
         return FALSE;
     }
 
-    Registered = (ULONG_PTR)InterlockedCompareExchangePointer(
-        (PVOID volatile *)&g_DwmGpuOutputWindow, NULL, NULL);
-    Width = InterlockedCompareExchange(&g_DwmGpuOutputWidth, 0, 0);
-    Height = InterlockedCompareExchange(&g_DwmGpuOutputHeight, 0, 0);
-    return Registered == (ULONG_PTR)Window && Width > 0 && Height > 0 &&
-           SourceRect->left == 0 && SourceRect->top == 0 &&
-           SourceRect->right == Width && SourceRect->bottom == Height &&
-           DestinationRect->left == 0 && DestinationRect->top == 0 &&
-           DestinationRect->right == Width &&
-           DestinationRect->bottom == Height;
+    for (Index = 0; Index < DWM_MAX_GPU_OUTPUTS; ++Index)
+    {
+        DWM_GPU_OUTPUT_SLOT *Slot = &g_DwmGpuOutputs[Index];
+
+        Registered = (ULONG_PTR)InterlockedCompareExchangePointer(
+            (PVOID volatile *)&Slot->Window, NULL, NULL);
+        if (Registered == 0 || Registered != (ULONG_PTR)Window)
+            continue;
+        X = InterlockedCompareExchange(&Slot->X, 0, 0);
+        Y = InterlockedCompareExchange(&Slot->Y, 0, 0);
+        Width = InterlockedCompareExchange(&Slot->Width, 0, 0);
+        Height = InterlockedCompareExchange(&Slot->Height, 0, 0);
+        Source = InterlockedCompareExchange(&Slot->VidPnSourceId, 0, 0);
+        if (Registered != (ULONG_PTR)InterlockedCompareExchangePointer(
+                (PVOID volatile *)&Slot->Window, NULL, NULL))
+            return FALSE;
+        if (Width <= 0 || Height <= 0 ||
+            SourceRect->left != 0 || SourceRect->top != 0 ||
+            SourceRect->right != Width || SourceRect->bottom != Height ||
+            DestinationRect->left != X || DestinationRect->top != Y ||
+            DestinationRect->right - X != Width || DestinationRect->bottom - Y != Height)
+            return FALSE;
+        if (VidPnSourceId != NULL)
+            *VidPnSourceId = (ULONG)Source;
+        return TRUE;
+    }
+    return FALSE;
 }
 
 VOID
@@ -2675,6 +2995,8 @@ IntCompositionPublishHeld(_Inout_ REDIRECT_ENTRY *Entry, _In_ LONGLONG Now,
     UINT64 Fence;
     BOOL Copied;
 
+    if (IntCompositionHasNoRedirectionBitmap(Entry->Wnd))
+        return FALSE;
     if (!Redirect->FrontHeld || Redirect->psurf == NULL ||
         !IntCompositionIsCompositable(Entry->Wnd) ||
         IntCompositionPaintOpen(Entry, Now))
@@ -2968,6 +3290,7 @@ IntCompositionCopyRect(_Inout_ PWND_REDIRECT r, _In_ const RECTL *prc)
 
     if (prc->left >= prc->right || prc->top >= prc->bottom)
         return;
+    ASSERT(r->psurf != NULL && r->psurfFront != NULL);
 
     Source.x = prc->left;
     Source.y = prc->top;
@@ -2984,6 +3307,7 @@ IntCompositionExchangeBuffers(_Inout_ PWND_REDIRECT r)
     ULONG Generation;
     RECTL Rect;
 
+    ASSERT(r->psurf != NULL && r->psurfFront != NULL);
     Pointer = r->psurf->SurfObj.pvBits;
     r->psurf->SurfObj.pvBits = r->psurfFront->SurfObj.pvBits;
     r->psurfFront->SurfObj.pvBits = Pointer;
@@ -3030,6 +3354,9 @@ static VOID
 IntCompositionExportDxLayer(
     _In_ PWND TopWnd,
     _Inout_ PWND_REDIRECT Redirect,
+    _In_ BOOLEAN Frozen,
+    _In_ LONG FrozenCx,
+    _In_ LONG FrozenCy,
     _Out_ PRECTL Visible);
 
 /*
@@ -3119,7 +3446,8 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
     if (Input.ScreenReadServed != 0)
     {
         InterlockedExchange(&g_ScreenReadServed, (LONG)Input.ScreenReadServed);
-        KeSetEvent(&g_ScreenReadEvent, IO_NO_INCREMENT, FALSE);
+        ASSERT(g_ScreenReadEvent != NULL);
+        KeSetEvent(g_ScreenReadEvent, IO_NO_INCREMENT, FALSE);
     }
     if (g_ScreenReadRequest != g_ScreenReadServed)
         Frame.ScreenReadRequest = (ULONG)g_ScreenReadRequest;
@@ -3176,6 +3504,8 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
 
         if (e == NULL)
             continue;
+        ASSERT(e->Wnd == NULL || !IntCompositionHasNoRedirectionBitmap(e->Wnd) ||
+               IntCompositionFrontStateAbsent(&e->Redirect));
         if (IntCompositionPublishHeld(e, now, TRUE))
             InterlockedExchange(&g_CompositionDamaged, TRUE);
         else if (e->Redirect.FrontHeld)
@@ -3207,10 +3537,28 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
         BOOL EntryDamaged;
         BOOL Held;
         BOOL HiddenMinimized = FALSE;
+        BOOL NoRedirection;
+        BOOL Frozen;
         RECTL Shown;
 
-        if (e == NULL || e->Redirect.cx <= 0 || e->Redirect.cy <= 0)
+        if (e == NULL)
             continue;
+        NoRedirection = IntCompositionHasNoRedirectionBitmap(w);
+        ASSERT(!NoRedirection || IntCompositionFrontStateAbsent(&e->Redirect));
+        if (NoRedirection)
+        {
+            if (w->rcWindow.right <= w->rcWindow.left ||
+                w->rcWindow.bottom <= w->rcWindow.top ||
+                e->Redirect.DxGlobalShare == 0 ||
+                e->Redirect.DxPublishedUpdateId == 0)
+            {
+                continue;
+            }
+        }
+        else if (e->Redirect.cx <= 0 || e->Redirect.cy <= 0)
+        {
+            continue;
+        }
         if (w->style & WS_MINIMIZE)
         {
             PWND Desktop = UserGetDesktopWindow();
@@ -3228,6 +3576,7 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
          * device lock is acquired on the first actual copy and then held for
          * the remainder of the snapshot, serializing it against redirected
          * GDI drawing. */
+        if (!NoRedirection)
         {
             BOOL bBusy = IntCompositionPaintOpen(e, now);
             BOOL bBackingDrawn =
@@ -3344,11 +3693,17 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
          * BaseUpdateId 0 until one exists, and publish the completed GPU layer
          * independently. This applies to both linear OpenGL publications and
          * opaque native textures. Never copy an unfinished GDI BACK here. */
-        if ((!e->Redirect.FrontValid && !DxPublished) || e->Redirect.psurfFront == NULL ||
-            (e->Redirect.FrontSection == NULL &&
-             e->Redirect.FrontGlobalShare == 0))
+        if (NoRedirection)
         {
-            if (e->Damaged && !PaintDeferred && !HiddenMinimized)
+            ASSERT(DxPublished);
+        }
+        else if ((!e->Redirect.FrontValid && !DxPublished) || e->Redirect.psurfFront == NULL ||
+                 (e->Redirect.FrontSection == NULL &&
+                  e->Redirect.FrontGlobalShare == 0))
+        {
+            if (PaintDeferred)
+                PaintDamageDeferred = TRUE;
+            else if (e->Damaged && !HiddenMinimized)
                 DeferredDamage = TRUE;
             continue;
         }
@@ -3368,21 +3723,36 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
         if (PaintDeferred)
             PaintDamageDeferred = TRUE;
         Held = e->Redirect.FrontHeld;
+        Frozen = NoRedirection && (w->style & WS_MINIMIZE) && e->RestoreCx > 0 && e->RestoreCy > 0;
+        if (NoRedirection && !(w->style & WS_MINIMIZE))
+        {
+            e->RestoreCx = w->rcWindow.right - w->rcWindow.left;
+            e->RestoreCy = w->rcWindow.bottom - w->rcWindow.top;
+        }
         Shown = *(PRECTL)&w->rcWindow;
         IntCompositionHeldRect(&e->Redirect, (PRECTL)&w->rcWindow, &Shown);
         g_DwmFrameWindows[count].x = Shown.left;
         g_DwmFrameWindows[count].y = Shown.top;
-        g_DwmFrameWindows[count].cx = (Held || e->Redirect.Virtual) ? e->Redirect.FrontCx : e->Redirect.cx;
-        g_DwmFrameWindows[count].cy = (Held || e->Redirect.Virtual) ? e->Redirect.FrontCy : e->Redirect.cy;
+        g_DwmFrameWindows[count].cx = Frozen ? e->RestoreCx : NoRedirection ? w->rcWindow.right - w->rcWindow.left :
+            (Held || e->Redirect.Virtual ? e->Redirect.FrontCx : e->Redirect.cx);
+        g_DwmFrameWindows[count].cy = Frozen ? e->RestoreCy : NoRedirection ? w->rcWindow.bottom - w->rcWindow.top :
+            (Held || e->Redirect.Virtual ? e->Redirect.FrontCy : e->Redirect.cy);
         g_DwmFrameWindows[count].SurfaceId = (ULONG)(e - g_Redirects);
-        g_DwmFrameWindows[count].Generation = e->Redirect.Generation;
-        g_DwmFrameWindows[count].Stride =
+        g_DwmFrameWindows[count].Generation = NoRedirection ? 0 : e->Redirect.Generation;
+        g_DwmFrameWindows[count].Stride = NoRedirection ? 0 :
             (ULONG)e->Redirect.psurfFront->SurfObj.lDelta;
         g_DwmFrameWindows[count].Damaged = wasDamaged ? 1 : 0;
         g_DwmFrameWindows[count].DxGlobalShare = e->Redirect.DxGlobalShare;
         g_DwmFrameWindows[count].DxGeneration = e->Redirect.DxGeneration;
         g_DwmFrameWindows[count].DxAdapterLuid = e->Redirect.DxAdapterLuid;
         g_DwmFrameWindows[count].DxUpdateId = e->Redirect.DxPublishedUpdateId;
+        if (e->AnimDxValid && e->AnimFlags == DWM_ANIM_MINIMIZE)
+        {
+            g_DwmFrameWindows[count].DxGlobalShare = e->AnimDxGlobalShare;
+            g_DwmFrameWindows[count].DxGeneration = e->AnimDxGeneration;
+            g_DwmFrameWindows[count].DxAdapterLuid = e->AnimDxAdapterLuid;
+            g_DwmFrameWindows[count].DxUpdateId = e->AnimDxUpdateId;
+        }
         {
             /* The compositor may read this frame from now on, so only it
              * may release a retained publication. */
@@ -3390,7 +3760,8 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
             if (Publication != NULL)
                 Publication->Delivered = TRUE;
         }
-        IntCompositionExportDxLayer(w, &e->Redirect, &g_DwmFrameWindows[count].DxClip);
+        IntCompositionExportDxLayer(w, &e->Redirect, Frozen, e->RestoreCx, e->RestoreCy,
+                                    &g_DwmFrameWindows[count].DxClip);
         g_DwmFrameWindows[count].DxClientX = e->Redirect.DxClientX;
         g_DwmFrameWindows[count].DxClientY = e->Redirect.DxClientY;
         g_DwmFrameWindows[count].DxWidth = e->Redirect.DxInfo.Width;
@@ -3401,22 +3772,35 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
         g_DwmFrameWindows[count].DxSourceHeight = e->Redirect.DxSourceHeight ? e->Redirect.DxSourceHeight : e->Redirect.DxInfo.Height;
         g_DwmFrameWindows[count].DxPitch = e->Redirect.DxInfo.Pitch;
         g_DwmFrameWindows[count].DxFormat = e->Redirect.DxInfo.Format;
+        if (e->AnimDxValid && e->AnimFlags == DWM_ANIM_MINIMIZE)
+        {
+            g_DwmFrameWindows[count].DxWidth = e->AnimDxInfo.Width;
+            g_DwmFrameWindows[count].DxHeight = e->AnimDxInfo.Height;
+            g_DwmFrameWindows[count].DxDrawWidth = e->AnimDxDrawWidth ? e->AnimDxDrawWidth : e->AnimDxInfo.Width;
+            g_DwmFrameWindows[count].DxDrawHeight = e->AnimDxDrawHeight ? e->AnimDxDrawHeight : e->AnimDxInfo.Height;
+            g_DwmFrameWindows[count].DxSourceWidth = e->AnimDxSourceWidth ? e->AnimDxSourceWidth : e->AnimDxInfo.Width;
+            g_DwmFrameWindows[count].DxSourceHeight = e->AnimDxSourceHeight ? e->AnimDxSourceHeight : e->AnimDxInfo.Height;
+            g_DwmFrameWindows[count].DxPitch = e->AnimDxInfo.Pitch;
+            g_DwmFrameWindows[count].DxFormat = e->AnimDxInfo.Format;
+        }
         g_DwmFrameWindows[count].BaseGlobalShare =
-            e->Redirect.FrontGlobalShare;
+            NoRedirection ? 0 : e->Redirect.FrontGlobalShare;
         g_DwmFrameWindows[count].BaseGeneration =
-            e->Redirect.BaseGeneration;
+            NoRedirection ? 0 : e->Redirect.BaseGeneration;
         g_DwmFrameWindows[count].BaseUpdateId =
-            e->Redirect.BaseUpdateId;
+            NoRedirection ? 0 : e->Redirect.BaseUpdateId;
         g_DwmFrameWindows[count].BasePreviousUpdateId =
-            e->Redirect.BasePreviousUpdateId;
+            NoRedirection ? 0 : e->Redirect.BasePreviousUpdateId;
         g_DwmFrameWindows[count].BaseDirtyRect =
             e->Redirect.BaseDirtyRect;
-        g_DwmFrameWindows[count].BaseWidth = (ULONG)e->Redirect.FrontCx;
-        g_DwmFrameWindows[count].BaseHeight = (ULONG)e->Redirect.FrontCy;
-        g_DwmFrameWindows[count].BasePitch =
+        if (NoRedirection)
+            RECTL_vSetEmptyRect(&g_DwmFrameWindows[count].BaseDirtyRect);
+        g_DwmFrameWindows[count].BaseWidth = NoRedirection ? 0 : (ULONG)e->Redirect.FrontCx;
+        g_DwmFrameWindows[count].BaseHeight = NoRedirection ? 0 : (ULONG)e->Redirect.FrontCy;
+        g_DwmFrameWindows[count].BasePitch = NoRedirection ? 0 :
             (ULONG)e->Redirect.psurfFront->SurfObj.lDelta;
         g_DwmFrameWindows[count].BaseFormat =
-            DWM_DX_FORMAT_B8G8R8A8_UNORM;
+            NoRedirection ? 0 : DWM_DX_FORMAT_B8G8R8A8_UNORM;
         g_DwmFrameWindows[count].BlurFlags = e->BlurFlags;
         g_DwmFrameWindows[count].BlurRectBase = blurRectCount;
         g_DwmFrameWindows[count].BlurRectCount = 0;
@@ -3436,11 +3820,47 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
         g_DwmFrameWindows[count].CornerRadius = IntCompositionCornerRadius(w);
         {
             const RECTL *Client = Held ? &e->Redirect.rcFrontClient : &e->Redirect.rcClient;
+            RECTL LiveClient;
 
+            if (Frozen)
+            {
+                Client = &e->RestoreClient;
+            }
+            else if (NoRedirection)
+            {
+                LiveClient.left = max(w->rcClient.left - w->rcWindow.left, 0);
+                LiveClient.top = max(w->rcClient.top - w->rcWindow.top, 0);
+                LiveClient.right = min(w->rcClient.right - w->rcWindow.left,
+                                       w->rcWindow.right - w->rcWindow.left);
+                LiveClient.bottom = min(w->rcClient.bottom - w->rcWindow.top,
+                                        w->rcWindow.bottom - w->rcWindow.top);
+                Client = &LiveClient;
+                if (!(w->style & WS_MINIMIZE))
+                    e->RestoreClient = LiveClient;
+            }
             g_DwmFrameWindows[count].ClientX = Client->left;
             g_DwmFrameWindows[count].ClientY = Client->top;
             g_DwmFrameWindows[count].ClientWidth = Client->right - Client->left;
             g_DwmFrameWindows[count].ClientHeight = Client->bottom - Client->top;
+        }
+        g_DwmFrameWindows[count].ResizeBorderLeft = 0;
+        g_DwmFrameWindows[count].ResizeBorderRight = 0;
+        g_DwmFrameWindows[count].ResizeBorderBottom = 0;
+        g_DwmFrameWindows[count].SourceX = 0;
+        g_DwmFrameWindows[count].SourceY = 0;
+        if (!(w->style & (WS_CHILD | WS_MINIMIZE)) && g_DwmFrameWindows[count].ClientY == 0 &&
+            !(IntCompositionFrameProperty(w, AtomDwmCaptionState) & DWM_CAPTION_STATE_VALID) &&
+            ((w->style & WS_THICKFRAME) || (w->style & WS_CAPTION) == WS_CAPTION))
+        {
+            PDWM_WIN Frame = &g_DwmFrameWindows[count];
+            SIZE Border;
+
+            UserGetWindowBorders(w, w->style, w->ExStyle, &Border, FALSE);
+            Frame->ResizeBorderLeft = max(0, min(Border.cx, Frame->ClientX) - UserGetSystemMetrics(SM_CXBORDER));
+            Frame->ResizeBorderRight = max(0, min(Border.cx, Frame->cx - Frame->ClientX - Frame->ClientWidth) -
+                                              UserGetSystemMetrics(SM_CXBORDER));
+            Frame->ResizeBorderBottom = max(0, min(Border.cy, Frame->cy - Frame->ClientY - Frame->ClientHeight) -
+                                               UserGetSystemMetrics(SM_CYBORDER));
         }
         if (AtomDwmTransition != 0)
         {
@@ -3686,6 +4106,7 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
     else if (PaintDamageDeferred)
         InterlockedExchange(&g_CompositionDamaged, TRUE);
 
+    IntCompositionRaiseMinimizeAnimations(count);
     Frame.Count = count;
     Frame.FullDamage = fullDamage ? 1 : 0;
     Frame.Dirty = (fullDamage || PositionDamageValid || ReadyDamage ||
@@ -3725,7 +4146,7 @@ IntCompositionDwmGetFrame(_In_ PVOID pUser)
         IntCompositionMarkDamage(TRUE);
     else
     {
-        ++g_DwmFrameIssued;
+        IntCompositionFrameIssued(Frame.Dirty != 0);
         g_DwmLastFrameTime = (LONGLONG)KeQueryInterruptTime();
     }
     return Status;
@@ -3818,7 +4239,7 @@ IntCompositionDwmTeardown(VOID)
     g_DwmScreenMirror = FALSE;
     IntCompositionWakeFlushWaiters();
     IntCompositionReleaseFrameSurfaces();
-    (VOID)IntCompositionReleaseGpuOutput(TRUE);
+    (VOID)IntCompositionReleaseGpuOutputs(TRUE);
     /* Damage raised from the GDI finish path holds this same PDEV lock while
      * reading/signaling g_DwmWakeEvent. Clear it before dropping the object
      * reference so KeSetEvent can never race a freed event. */
@@ -3864,6 +4285,15 @@ DxgkEngRefreshComposition(VOID)
 }
 
 VOID
+IntCompositionUnload(VOID)
+{
+    PKEVENT ScreenReadEvent = InterlockedExchangePointer((PVOID *)&g_ScreenReadEvent, NULL);
+
+    if (ScreenReadEvent != NULL)
+        ExFreePoolWithTag(ScreenReadEvent, 'rSwD');
+}
+
+VOID
 IntCompositionCleanupProcess(_In_ PEPROCESS Process)
 {
     PWND Desktop;
@@ -3896,13 +4326,15 @@ IntCompositionDwmSetGpuOutput(_In_ PVOID pUser)
     }
     _SEH2_END;
 
-    if (Request.StructSize != sizeof(Request) || Request.Reserved != 0 ||
+    if (Request.StructSize != sizeof(Request) ||
         !g_DwmAttached || PsGetCurrentProcess() != g_DwmProcess)
     {
         return STATUS_ACCESS_DENIED;
     }
+    if (Request.Output >= DWM_MAX_GPU_OUTPUTS)
+        return STATUS_INVALID_PARAMETER;
     if (Request.Window == 0)
-        return IntCompositionReleaseGpuOutput(FALSE);
+        return IntCompositionReleaseGpuOutput(&g_DwmGpuOutputs[Request.Output], FALSE);
     if (Request.Width == 0 || Request.Height == 0 ||
         Request.Width > MAXLONG || Request.Height > MAXLONG ||
         Request.Window > MAXULONG_PTR)
@@ -3917,7 +4349,7 @@ IntCompositionDwmSetGpuOutput(_In_ PVOID pUser)
         return STATUS_ACCESS_DENIED;
     }
 
-    return IntCompositionClaimGpuOutput(&Request);
+    return IntCompositionClaimGpuOutput(&Request, Window);
 }
 
 /*
@@ -3940,8 +4372,16 @@ IntCompositionDwmAttach(_In_ PVOID pUser)
     NTSTATUS Status = STATUS_SUCCESS;
     NTSTATUS RegisterStatus;
 
-    if (InterlockedCompareExchange(&g_ScreenReadEventReady, 1, 0) == 0)
-        KeInitializeEvent(&g_ScreenReadEvent, NotificationEvent, FALSE);
+    if (g_ScreenReadEvent == NULL)
+    {
+        PKEVENT ScreenReadEvent = ExAllocatePoolZero(NonPagedPoolNx, sizeof(*ScreenReadEvent), 'rSwD');
+
+        if (ScreenReadEvent == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        KeInitializeEvent(ScreenReadEvent, NotificationEvent, FALSE);
+        if (InterlockedCompareExchangePointer((PVOID *)&g_ScreenReadEvent, ScreenReadEvent, NULL) != NULL)
+            ExFreePoolWithTag(ScreenReadEvent, 'rSwD');
+    }
 
     _SEH2_TRY
     {
@@ -4150,6 +4590,9 @@ static VOID
 IntCompositionExportDxLayer(
     _In_ PWND TopWnd,
     _Inout_ PWND_REDIRECT Redirect,
+    _In_ BOOLEAN Frozen,
+    _In_ LONG FrozenCx,
+    _In_ LONG FrozenCy,
     _Out_ PRECTL Visible)
 {
     PWND SourceWnd = Redirect->DxWindow ?
@@ -4158,13 +4601,28 @@ IntCompositionExportDxLayer(
                      Redirect->Virtual ? Redirect->PhysCy : Redirect->cy};
     RECTL Client, Clip;
 
+    ASSERT(!Frozen || (FrozenCx > 0 && FrozenCy > 0));
+    if (Backing.right <= 0 || Backing.bottom <= 0)
+    {
+        Backing.right = Frozen ? FrozenCx : TopWnd->rcWindow.right - TopWnd->rcWindow.left;
+        Backing.bottom = Frozen ? FrozenCy : TopWnd->rcWindow.bottom - TopWnd->rcWindow.top;
+    }
     RtlZeroMemory(Visible, sizeof(*Visible));
     if (SourceWnd == NULL)
         return;
-    Client.left = SourceWnd->rcClient.left - TopWnd->rcWindow.left;
-    Client.top = SourceWnd->rcClient.top - TopWnd->rcWindow.top;
-    Client.right = Client.left + (SourceWnd->rcClient.right - SourceWnd->rcClient.left);
-    Client.bottom = Client.top + (SourceWnd->rcClient.bottom - SourceWnd->rcClient.top);
+    if (Frozen)
+    {
+        Client = Redirect->DxRestoreClient;
+    }
+    else
+    {
+        Client.left = SourceWnd->rcClient.left - TopWnd->rcWindow.left;
+        Client.top = SourceWnd->rcClient.top - TopWnd->rcWindow.top;
+        Client.right = Client.left + (SourceWnd->rcClient.right - SourceWnd->rcClient.left);
+        Client.bottom = Client.top + (SourceWnd->rcClient.bottom - SourceWnd->rcClient.top);
+        if (!(TopWnd->style & WS_MINIMIZE))
+            Redirect->DxRestoreClient = Client;
+    }
     if (Redirect->FrontHeld)
     {
         Backing = Redirect->rcFrontClient;
@@ -4221,6 +4679,8 @@ IntCompositionIssueGdiUpdate(
     _In_ BOOLEAN SupersedeUnadmitted,
     _Out_ PULONGLONG UpdateId)
 {
+    if (IntCompositionHasNoRedirectionBitmap(TopWnd))
+        return STATUS_NOT_SUPPORTED;
     if (IntCompositionEnsureSurface(TopWnd, &Entry->Redirect) == NULL ||
         Entry->Redirect.BackGlobalShare == 0)
     {
@@ -4242,6 +4702,7 @@ IntCompositionIssueGdiUpdate(
         return STATUS_DEVICE_BUSY;
     }
 
+    ASSERT(UserIsEnteredExclusive());
     if (++g_GdiUpdateSequence == 0)
         ++g_GdiUpdateSequence;
     Entry->Redirect.GdiIssuedUpdateId = g_GdiUpdateSequence;
@@ -4530,6 +4991,13 @@ IntCompositionDwmDxSurface(_In_ PVOID pUser)
                 ULONG Index;
 #if defined(REACTOS_GRAPHICS_DRIVER_MODEL_WDDM)
                 Status = WddmBridgeValidateSharedResourceOwner(&Request.AdapterLuid, Request.GlobalShare);
+                /* Without the bridge a global share handle exists only for legacy sharing, which any process may open */
+                /* TODO: validate the share owner through a graphics kernel that has no bridge */
+                if (Status == STATUS_INVALID_DEVICE_REQUEST &&
+                    WddmBridgeRequireReady() == STATUS_INVALID_DEVICE_REQUEST)
+                {
+                    Status = STATUS_SUCCESS;
+                }
 #else
                 Status = STATUS_NOT_SUPPORTED;
 #endif
@@ -4777,6 +5245,8 @@ IntCompositionDwmDxSurface(_In_ PVOID pUser)
             PPDEVOBJ ppdev;
             RECT DirtyRect;
 
+            if (IntCompositionHasNoRedirectionBitmap(TopWnd))
+                return STATUS_NOT_SUPPORTED;
             if (Request.UpdateId == 0 ||
                 Request.UpdateId != Entry->Redirect.GdiIssuedUpdateId ||
                 Request.UpdateId <= Entry->Redirect.GdiConsumedUpdateId ||
@@ -4857,8 +5327,14 @@ IntCompositionDwmDxSurface(_In_ PVOID pUser)
             /* The ICD update rectangle addresses the client-sized shared
              * allocation. The compositor applies rcClient when placing that
              * allocation in the top-level window backing store. */
-            if ((Request.Flags & ~1u) != 0)
+            if ((Request.Flags & ~(1u | DWM_DX_UPDATE_PREMULTIPLIED)) != 0)
                 return STATUS_INVALID_PARAMETER;
+            if (Request.Flags & DWM_DX_UPDATE_PREMULTIPLIED)
+                Entry->Redirect.DxFlags |= DWM_DX_PUBLISH_PREMULTIPLIED;
+            else
+                Entry->Redirect.DxFlags &= ~DWM_DX_PUBLISH_PREMULTIPLIED;
+            ASSERT(!!(Entry->Redirect.DxFlags & DWM_DX_PUBLISH_PREMULTIPLIED) ==
+                   !!(Request.Flags & DWM_DX_UPDATE_PREMULTIPLIED));
             RECTL_vOffsetRect(&Request.UpdateRect,
                               SourceWnd->rcWindow.left - SourceWnd->rcClient.left,
                               SourceWnd->rcWindow.top - SourceWnd->rcClient.top);
@@ -5124,6 +5600,21 @@ IntCompositionVisRgnBounded(
     return VisRgn;
 }
 
+PREGION
+IntCompositionComputeVisibleRegion(
+    _In_ PWND Wnd,
+    _In_ BOOLEAN ClientArea,
+    _In_ BOOLEAN ClipChildren,
+    _In_ BOOLEAN ClipSiblings)
+{
+    PWND Ancestor = gbCompositionEnabled ? IntCompositionTopLevel(Wnd) : NULL;
+
+    if (Ancestor != NULL && Ancestor != Wnd && IntCompositionGetRedirectSurface(Ancestor) != NULL)
+        return IntCompositionVisRgnBounded(Wnd, Ancestor, ClientArea, ClipChildren, ClipSiblings);
+
+    return VIS_ComputeVisibleRegion(Wnd, ClientArea, ClipChildren, ClipSiblings);
+}
+
 /* Restore a locked, redirected DC to the PDEV primary (mirrors DC_vUpdateDC). */
 static VOID
 IntCompositionRestoreDC(_Inout_ PDC pdc)
@@ -5146,6 +5637,84 @@ IntCompositionRestoreDC(_Inout_ PDC pdc)
  * absolutely from the window rects, so re-running it (UserGetDCEx reuse,
  * DceResetActiveDCEs after a move/resize) always yields the current state.
  */
+/* PrintWindow without composition gives the printed top-level window a backing for the length of the call */
+static PWND g_PrintRedirectWnd = NULL;
+
+BOOL
+IntCompositionBeginPrintRedirect(_In_ PWND Wnd)
+{
+    REDIRECT_ENTRY *e;
+
+    ASSERT(UserIsEnteredExclusive());
+    ASSERT(Wnd != NULL);
+
+    if (gbCompositionEnabled || g_PrintRedirectWnd != NULL)
+        return FALSE;
+    if (Wnd == UserGetDesktopWindow() || Wnd->spwndParent != UserGetDesktopWindow())
+        return FALSE;
+
+    e = IntCompositionFind(Wnd);
+    ASSERT(e == NULL);
+    if (e == NULL)
+        e = IntCompositionAlloc(Wnd);
+    if (e == NULL)
+        return FALSE;
+
+    if (IntCompositionEnsureSurface(Wnd, &e->Redirect) == NULL)
+    {
+        IntCompositionFreeSurface(&e->Redirect, FALSE);
+        e->Wnd = NULL;
+        g_RedirectWnds[e - g_Redirects] = NULL;
+        return FALSE;
+    }
+
+    g_PrintRedirectWnd = Wnd;
+    DceResetActiveDCEs(Wnd);
+    return TRUE;
+}
+
+VOID
+IntCompositionEndPrintRedirect(_In_ PWND Wnd)
+{
+    REDIRECT_ENTRY *e;
+
+    ASSERT(UserIsEnteredExclusive());
+    ASSERT(Wnd != NULL);
+    ASSERT(g_PrintRedirectWnd == Wnd);
+
+    g_PrintRedirectWnd = NULL;
+
+    /* Composition switched on during the paint keeps the backing as its own */
+    if (gbCompositionEnabled)
+        return;
+
+    DceUnredirectAllDCs();
+    e = IntCompositionFind(Wnd);
+    if (e != NULL)
+    {
+        IntCompositionFreeSurface(&e->Redirect, FALSE);
+        IntCompositionFreeBlur(e);
+        e->Wnd = NULL;
+        g_RedirectWnds[e - g_Redirects] = NULL;
+    }
+    DceResetActiveDCEs(Wnd);
+}
+
+static PDC
+IntCompositionLockWindowDC(_In_ HDC hDC, _Out_ PBOOL Foreign)
+{
+    PDC pdc = DC_LockDc(hDC);
+
+    *Foreign = FALSE;
+    if (pdc == NULL)
+    {
+        ASSERT(UserIsEnteredExclusive());
+        pdc = DC_LockDcAnyOwner(hDC);
+        *Foreign = (pdc != NULL);
+    }
+    return pdc;
+}
+
 VOID
 IntCompositionRedirectDC(_In_opt_ PWND Wnd, _In_ HDC hDC, _In_ ULONG DcxFlags, _In_opt_ HRGN hrgnClip, _In_ BOOL Revalidate)
 {
@@ -5157,8 +5726,10 @@ IntCompositionRedirectDC(_In_opt_ PWND Wnd, _In_ HDC hDC, _In_ ULONG DcxFlags, _
     PREGION prgn;
     BOOL bRedirect = FALSE;
     BOOL Virtual;
+    BOOL Foreign;
 
-    if (gbCompositionEnabled && Wnd != NULL)
+    if (Wnd != NULL &&
+        (gbCompositionEnabled || (g_PrintRedirectWnd != NULL && IntCompositionTopLevel(Wnd) == g_PrintRedirectWnd)))
     {
         ancestor = IntCompositionTopLevel(Wnd);
         if (ancestor != NULL)
@@ -5191,7 +5762,7 @@ IntCompositionRedirectDC(_In_opt_ PWND Wnd, _In_ HDC hDC, _In_ ULONG DcxFlags, _
         }
     }
 
-    pdc = DC_LockDc(hDC);
+    pdc = IntCompositionLockWindowDC(hDC, &Foreign);
     if (pdc == NULL)
         return;
 
@@ -5200,13 +5771,16 @@ IntCompositionRedirectDC(_In_opt_ PWND Wnd, _In_ HDC hDC, _In_ ULONG DcxFlags, _
         /* A reused DC that was previously redirected (recycled cache entry,
          * or composition disabled meanwhile): restore the primary so the
          * backing reference is not stranded. */
-        if (pdc->fs & DC_REDIRECTION)
+        /* TODO: restore the primary of a DC owned by another process; it keeps its backing until its owner gets it again */
+        if ((pdc->fs & DC_REDIRECTION) && !Foreign)
             IntCompositionRestoreDC(pdc);
         DC_UnlockDc(pdc);
         return;
     }
 
-    if (pdc->dctype != DCTYPE_DIRECT)
+    /* TODO: rebuild the clip of another process's DC with a DCE clip region; that region is the owner's */
+    if (pdc->dctype != DCTYPE_DIRECT ||
+        (Foreign && (DcxFlags & (DCX_INTERSECTRGN | DCX_EXCLUDERGN)) && hrgnClip != NULL))
     {
         DC_UnlockDc(pdc);
         return;
@@ -5285,6 +5859,8 @@ IntCompositionRedirectDC(_In_opt_ PWND Wnd, _In_ HDC hDC, _In_ ULONG DcxFlags, _
         prgn = IntSysCreateRectpRgn(0, 0, 0, 0);
     if (prgn == NULL)
         return;
+    if (ancestor != g_UpdateLayeredDrawWnd && IntIsUpdateLayeredWindow(ancestor))
+        REGION_SetRectRgn(prgn, 0, 0, 0, 0);
     if (Virtual)
     {
         PREGION prgnLogical = UserDpiCreateLogicalRegion(prgn);
@@ -5345,7 +5921,7 @@ IntCompositionRedirectDC(_In_opt_ PWND Wnd, _In_ HDC hDC, _In_ ULONG DcxFlags, _
     if (IntIsLockUpdateSuppressed(Wnd, DcxFlags))
         REGION_SetRectRgn(prgn, 0, 0, 0, 0);
 
-    pdc = DC_LockDc(hDC);
+    pdc = IntCompositionLockWindowDC(hDC, &Foreign);
     if (pdc == NULL)
     {
         REGION_Delete(prgn);
@@ -5382,9 +5958,13 @@ IntCompositionWatchdog(VOID)
 {
     LONGLONG Now;
     LONGLONG WakePending;
+    ULONG Index;
 
-    if (g_DwmGpuOutputWindow == NULL && g_DwmGpuOutputOwner.Generation != 0)
-        (VOID)IntCompositionReleaseGpuOutput(TRUE);
+    for (Index = 0; Index < DWM_MAX_GPU_OUTPUTS; ++Index)
+    {
+        if (g_DwmGpuOutputs[Index].Window == NULL && g_DwmGpuOutputs[Index].Owner.Generation != 0)
+            (VOID)IntCompositionReleaseGpuOutput(&g_DwmGpuOutputs[Index], TRUE);
+    }
 
     if (!g_DwmAttached || g_DwmProcess == NULL)
         return;

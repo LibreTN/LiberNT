@@ -541,7 +541,7 @@ SdBusAdma2ScatterGatherCallback(
  *
  * @return NTSTATUS from GetScatterGatherList.
  */
-static NTSTATUS
+NTSTATUS
 SdBusGetScatterGatherListAtDispatch(
     _In_ PFDO_EXTENSION FdoExtension,
     _In_ PMDL Mdl,
@@ -592,7 +592,7 @@ SdBusGetScatterGatherListAtDispatch(
  * @param[in] ScatterGatherList  SG list previously returned by HAL mapping.
  * @param[in] WriteToDevice      Original DMA direction used for mapping.
  */
-static VOID
+VOID
 SdBusPutScatterGatherListAtDispatch(
     _In_ PFDO_EXTENSION FdoExtension,
     _In_ PSCATTER_GATHER_LIST ScatterGatherList,
@@ -1228,12 +1228,35 @@ SdBusSendSdhciCommand(
     /* Build ADMA2 descriptor table for this transfer */
     if (TransferPath == SdTransferPathAdma2)
     {
-        Adma2DescCount = SdBusBuildAdma2Table(FdoExtension,
-                                              Mdl,
-                                              DataLength,
-                                              &Adma2BuildStatus);
+        if (FdoExtension->UseDmaMappingForAdma2 && FdoExtension->Adma2TableFromAdapter)
+        {
+            NTSTATUS MapStatus;
 
-        if (Adma2DescCount == 0 &&
+            MapStatus = SdBusBuildAdma2TableFromDmaMapping(FdoExtension,
+                                                           Mdl,
+                                                           DataLength,
+                                                           WriteToDevice,
+                                                           &Adma2DescCount,
+                                                           &ActiveScatterGatherList,
+                                                           &Adma2BuildStatus);
+            ASSERT(NT_SUCCESS(MapStatus) == (ActiveScatterGatherList != NULL));
+            if (!NT_SUCCESS(MapStatus))
+            {
+                DPRINT1("SdBusSendSdhciCommand: ADMA2 mapping of %lu bytes failed (0x%08lx), using SDMA or PIO\n",
+                        DataLength,
+                        MapStatus);
+            }
+        }
+        else
+        {
+            Adma2DescCount = SdBusBuildAdma2Table(FdoExtension,
+                                                  Mdl,
+                                                  DataLength,
+                                                  &Adma2BuildStatus);
+        }
+
+        if (Adma2DescCount == 0 && ActiveScatterGatherList == NULL &&
+            !FdoExtension->Adma2TableFromAdapter &&
             Adma2BuildStatus == SdAdma2BuildAddressTooHigh)
         {
             if (FdoExtension->DmaBuffer != NULL &&
@@ -1285,7 +1308,8 @@ SdBusSendSdhciCommand(
                 DPRINT1("SdBusSendSdhciCommand: ADMA2 descriptor table too small "
                         "for %lu bytes, falling back\n", DataLength);
             }
-            else if (Adma2BuildStatus == SdAdma2BuildMapFailed)
+            else if (Adma2BuildStatus == SdAdma2BuildMapFailed &&
+                     !FdoExtension->Adma2TableFromAdapter)
             {
                 DPRINT1("SdBusSendSdhciCommand: ADMA2 DMA mapping unavailable, "
                         "disabling ADMA2 for this controller\n");
@@ -1327,7 +1351,7 @@ SdBusSendSdhciCommand(
         }
     }
 
-    if (TransferPath == SdTransferPathAdma2)
+    if (TransferPath == SdTransferPathAdma2 && ActiveScatterGatherList == NULL)
     {
         /* Direct ADMA reaches the caller's pages. This is a no-op on coherent
          * machines and mandatory cache maintenance on non-coherent ARM/ARM64. */
@@ -2478,6 +2502,43 @@ SdBusSetHostBusWidth(
     }
     SdBusWriteReg8(FdoExtension, SDHCI_HOST_CONTROL, HostControl);
     FdoExtension->CurrentBusWidth = BusWidth;
+}
+
+VOID
+SdBusSetHostHighSpeed(
+    _In_ PFDO_EXTENSION FdoExtension,
+    _In_ BOOLEAN HighSpeed)
+{
+    UCHAR HostControl;
+
+    ASSERT(!HighSpeed || (FdoExtension->HostCapabilities & SDHCI_CAP_HIGH_SPEED));
+    FdoExtension->HostHighSpeed = HighSpeed;
+    if (FdoExtension->HostType != SdBusHostSdhci)
+    {
+        return;
+    }
+
+    HostControl = SdBusReadReg8(FdoExtension, SDHCI_HOST_CONTROL);
+    if (HighSpeed)
+    {
+        HostControl |= SDHCI_HC_HIGH_SPEED;
+    }
+    else
+    {
+        HostControl &= ~SDHCI_HC_HIGH_SPEED;
+    }
+    SdBusWriteReg8(FdoExtension, SDHCI_HOST_CONTROL, HostControl);
+}
+
+BOOLEAN
+SdBusHostIsHighSpeed(
+    _In_ PFDO_EXTENSION FdoExtension)
+{
+    if (FdoExtension->HostType == SdBusHostSdhci)
+    {
+        return (SdBusReadReg8(FdoExtension, SDHCI_HOST_CONTROL) & SDHCI_HC_HIGH_SPEED) != 0;
+    }
+    return FdoExtension->HostHighSpeed;
 }
 
 static VOID

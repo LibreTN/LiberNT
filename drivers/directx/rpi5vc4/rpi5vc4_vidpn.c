@@ -13,7 +13,7 @@
 #include "rpi5vc4_crtc.h"
 
 #define NDEBUG
-#include <reactos/debug.h>
+#include <libernt/debug.h>
 
 /* ========================================================================
  * Native (firmware) mode helpers
@@ -558,6 +558,8 @@ Rpi5Vc4FlipDpcRoutine(
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
 
     if (DeviceExtension == NULL || DeviceExtension->StopAccepting ||
         DeviceExtension->FlipWorkItem == NULL)

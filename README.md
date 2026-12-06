@@ -5,7 +5,7 @@
 </p>
 
 > [!IMPORTANT]
-> LiberNT is in active development. The builds on the [Releases](https://github.com/LiberNT/LiberNT/releases) page are Debug pre-releases for testing: run them in a virtual machine or on spare hardware, not on a computer you depend on.
+> LiberNT is in active development. The builds on the [LiberNT download](https://libernt.com/download) and [Releases](https://github.com/LiberNT/LiberNT/releases) page are pre-releases for testing: run them in a virtual machine or on spare hardware, not on a computer you depend on.
 
 <div align="center">
 
@@ -14,20 +14,20 @@
 
 **Built out of love for the NT architecture. Windows® 11 compatible, for amd64, arm64 and riscv64.**
 
-[![Build](https://img.shields.io/github/actions/workflow/status/LiberNT/LiberNT/build.yml?branch=main-nt10&label=Build&style=for-the-badge&logo=githubactions&logoColor=white)](https://github.com/LiberNT/LiberNT/actions/workflows/build.yml)
+[![Build](https://img.shields.io/github/actions/workflow/status/LiberNT/LiberNT/build.yml?branch=master&label=Build&style=for-the-badge&logo=githubactions&logoColor=white)](https://github.com/LiberNT/LiberNT/actions/workflows/build.yml)
 [![License: GPL 3.0](https://img.shields.io/badge/License-GPL_3.0-0161B6?style=for-the-badge&logo=gnu&logoColor=white)](#license)
-[![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/BpcKg7FZ2)
+[![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/ETvp4kxHDZ)
 [![Matrix](https://img.shields.io/badge/Matrix-%23libernt-000000?style=for-the-badge&logo=matrix&logoColor=white)](https://matrix.to/#/#libernt:matrix.org)
 
 <img src="https://img.shields.io/github/repo-size/LiberNT/LiberNT?style=flat-square&color=blue" alt="Repo Size">
 <img src="https://img.shields.io/github/stars/LiberNT/LiberNT?style=flat-square&color=yellow" alt="Stars">
 <img src="https://img.shields.io/github/forks/LiberNT/LiberNT?style=flat-square&color=lightgrey" alt="Forks">
-<img src="https://img.shields.io/github/last-commit/LiberNT/LiberNT/main-nt10?style=flat-square&color=green" alt="Last Commit">
+<img src="https://img.shields.io/github/last-commit/LiberNT/LiberNT/master?style=flat-square&color=green" alt="Last Commit">
 <img src="https://img.shields.io/github/issues/LiberNT/LiberNT?style=flat-square&color=orange" alt="Issues">
 
 <br>
 
-[![Download the latest build](https://img.shields.io/badge/Download-Latest_build-0161B6?style=for-the-badge&logo=github&logoColor=white)](https://github.com/LiberNT/LiberNT/releases)
+[![Download the latest build](https://img.shields.io/badge/Download-Latest_build-0161B6?style=for-the-badge&logoColor=white)](https://libernt.com/download)
 
 </div>
 
@@ -105,7 +105,7 @@ LiberNT brings modern hardware and platforms to the NT architecture.
 | **amd64** | ✓ | ✓ | Clang (default) or GCC |
 | **arm64** | ✓ | ✓ | Includes Raspberry Pi support |
 | **riscv64** | ✓ | ✓ | A separate image is built for JH7110 boards |
-| **i386** | | ✓ | 32-bit x86 |
+| **i386** | ✓ | ✓ | 32-bit x86 |
 
 Release builds also include PowerPC images.
 
@@ -115,23 +115,23 @@ Release builds also include PowerPC images.
 
 ### Step 1: Download a Build
 
-Every build on the [Releases](https://github.com/LiberNT/LiberNT/releases) page comes as one ZIP file per image and architecture:
+Choose the setup CD or a preinstalled disk image for your architecture on the [LiberNT download](https://libernt.com/download) or [Releases](https://github.com/LiberNT/LiberNT/releases) page.
 
 | File | What it is |
 | --- | --- |
-| `bootcd-iso-…-<arch>-…zip` | `bootcd.iso`, a CD image that runs LiberNT or starts LiberNT Setup |
-| `LiberNT-img-…-<arch>-…zip` | `LiberNT.img`, a disk with LiberNT already installed |
-| `LiberNT-vhd-…-<arch>-…zip` | `LiberNT.vhd`, the same preinstalled disk for VHD-based virtual machines |
-| `LiberNT-vhdx-…-<arch>-…zip` | `LiberNT.vhdx`, the same preinstalled disk for Hyper-V Generation 2 |
+| `.iso` (sometimes inside a `bootcd-iso-….zip` download) | A CD image that runs LiberNT or starts LiberNT Setup |
+| `LiberNT-img-….zip` | A ZIP file that holds `LiberNT.img`, a disk with LiberNT already installed |
 
 > [!NOTE]
-> These are Clang Debug builds, made by GitHub Actions from the `main-nt10` branch.
+> These are Clang Debug builds, made by GitHub Actions from the `master` branch.
+
+If the download ends in `.zip`, extract it once. On Windows, right-click the ZIP and choose **Extract All**. On Linux with `unzip` installed, run `unzip "name-of-your-download.zip"` using the actual filename. Use the resulting image file in the steps below.
 
 ### Step 2: Boot It
 
 The quickest way to try LiberNT is the preinstalled disk:
 
-1. Unzip `LiberNT.img` (or `LiberNT.vhd`)
+1. Locate the preinstalled disk image (`LiberNT.img`, `LiberNT.vhd`, or `LiberNT.vhdx`).
 2. Start it in a virtual machine such as **QEMU**, or use the VHD in **VirtualBox** or a **Hyper-V** Generation 1 virtual machine. Hyper-V Generation 2 takes only `LiberNT.vhdx`, with Secure Boot turned off
 3. Or write `LiberNT.img` to a USB drive or an SD card and boot the machine from it. It boots with UEFI or BIOS
 
@@ -140,7 +140,7 @@ The quickest way to try LiberNT is the preinstalled disk:
 
 ### Step 3: Install LiberNT
 
-Boot `bootcd.iso` in a virtual machine or on a PC, and follow the instructions of **LiberNT Setup**.
+In a virtual machine, attach the intact `.iso` file to the virtual CD/DVD drive and boot from it. On a PC, boot from media created from the ISO. Follow the instructions of **LiberNT Setup**.
 
 The preinstalled disk also carries LiberNT Setup. Run `C:\<architecture>\libernt.exe`, for example `C:\arm64\libernt.exe`, to install LiberNT on another disk from the running system.
 
@@ -222,7 +222,7 @@ ninja liberntimg
 
 | Command | Creates | Use it to |
 | --- | --- | --- |
-| `ninja bootcd` | `bootcd.iso` | Install LiberNT from a CD image, in a virtual machine or on a PC. |
+| `ninja liberntiso` | `LiberNT.iso` | Install LiberNT from a CD image, in a virtual machine or on a PC. |
 | `ninja liberntimg` | `LiberNT.img` | Boot a disk with LiberNT already installed. Start it in a virtual machine such as QEMU, or write it to a USB drive or SD card. It boots with UEFI or BIOS. |
 | `ninja liberntvhd` | `LiberNT.vhd`, `LiberNT.vhdx` | Use the same preinstalled disk in virtual machines: the VHD in VirtualBox and Hyper-V Generation 1, the VHDX in Hyper-V Generation 2, which does not take VHD disks. |
 
@@ -269,7 +269,7 @@ LiberNT/
 
 Report bugs and suggest features in [Issues](https://github.com/LiberNT/LiberNT/issues), and find guides and notes in the [Wiki](https://github.com/LiberNT/LiberNT/wiki).
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [PULL_REQUEST_MANAGEMENT.md](PULL_REQUEST_MANAGEMENT.md). If you're planning a larger change, ask in [Issues](https://github.com/LiberNT/LiberNT/issues) or on [Discord](https://discord.gg/BpcKg7FZ2) first.
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [PULL_REQUEST_MANAGEMENT.md](PULL_REQUEST_MANAGEMENT.md). If you're planning a larger change, ask in [Issues](https://github.com/LiberNT/LiberNT/issues) or on [Discord](https://discord.gg/ETvp4kxHDZ) first.
 
 > [!WARNING]
 > **Legal notice:** If you have seen proprietary Microsoft Windows source code (including but not limited to the leaked Windows NT 3.5, NT 4, 2000 source code and the Windows Research Kernel), your contribution won't be accepted because of potential copyright violation.
@@ -308,10 +308,10 @@ LiberNT is an independent project. It is not affiliated with, endorsed by or spo
 
 ## About
 
-LiberNT is built by the **LiberNT contributors**. It was started by [Ahmed Arif](https://github.com/ahmedarif193) and is maintained by [Ahmed Arif](https://github.com/ahmedarif193), [Ostap Brehin](https://github.com/osbre) and [Vivyy](https://github.com/enginelesscc).
+LiberNT is built by the **LiberNT contributors**. It was started by [Ahmed Arif](https://github.com/ahmedarif193) and is maintained by [Ahmed Arif](https://github.com/ahmedarif193), [Ostap Brehin](https://github.com/osbre), [Vivyy](https://github.com/enginelesscc) and [mikuta0407](https://github.com/mikuta0407).
 
 - [Visit the LiberNT organization](https://github.com/LiberNT)
 - [Website](https://libernt.com)
 - [Download the latest build](https://github.com/LiberNT/LiberNT/releases)
 - [Wiki](https://github.com/LiberNT/LiberNT/wiki)
-- Chat on [Discord](https://discord.gg/BpcKg7FZ2) or [Matrix](https://matrix.to/#/#libernt:matrix.org)
+- Chat on [Discord](https://discord.gg/ETvp4kxHDZ) or [Matrix](https://matrix.to/#/#libernt:matrix.org)

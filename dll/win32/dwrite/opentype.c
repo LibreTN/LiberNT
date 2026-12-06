@@ -1402,6 +1402,16 @@ HRESULT opentype_try_get_font_table(const struct file_stream_desc *stream_desc, 
                     *table_size = length;
                 hr = IDWriteFontFileStream_ReadFileFragment(stream_desc->stream, table_data, offset,
                         length, table_context);
+                if (FAILED(hr))
+                {
+                    if (found)
+                        *found = FALSE;
+                    if (table_size)
+                        *table_size = 0;
+                    *table_data = NULL;
+                    *table_context = NULL;
+                    hr = DWRITE_E_FILEFORMAT;
+                }
                 break;
             }
             table_record++;
@@ -1704,6 +1714,37 @@ static UINT16 opentype_cmap_format4_get_glyph(const struct dwrite_cmap *cmap, un
 static unsigned int opentype_cmap_format4_get_ranges(const struct dwrite_cmap *cmap, unsigned int count,
         DWRITE_UNICODE_RANGE *ranges)
 {
+#ifdef __REACTOS__
+    unsigned int i, n = 0;
+    UINT16 first, last, prev_last = 0;
+
+    /* The 0xffff terminator segment is not a range, and adjacent segments form one range */
+    for (i = 0; i < cmap->u.format4.seg_count; ++i)
+    {
+        first = GET_BE_WORD(cmap->u.format4.starts[i]);
+        last = GET_BE_WORD(cmap->u.format4.ends[i]);
+        if (last == 0xffff)
+            break;
+
+        if (n && first == prev_last + 1)
+        {
+            if (n <= count)
+                ranges[n - 1].last = last;
+        }
+        else
+        {
+            if (n < count)
+            {
+                ranges[n].first = first;
+                ranges[n].last = last;
+            }
+            n++;
+        }
+        prev_last = last;
+    }
+
+    return n;
+#else
     unsigned int i;
 
     count = min(count, cmap->u.format4.seg_count);
@@ -1715,12 +1756,17 @@ static unsigned int opentype_cmap_format4_get_ranges(const struct dwrite_cmap *c
     }
 
     return cmap->u.format4.seg_count;
+#endif
 }
 
 static UINT16 opentype_cmap_format6_10_get_glyph(const struct dwrite_cmap *cmap, unsigned int ch)
 {
     const UINT16 *glyphs = cmap->data;
+#ifdef __REACTOS__
+    if (ch < cmap->u.format6_10.first || ch >= cmap->u.format6_10.last) return 0;
+#else
     if (ch < cmap->u.format6_10.first || ch > cmap->u.format6_10.last) return 0;
+#endif
     return glyphs[ch - cmap->u.format6_10.first];
 }
 
@@ -1768,6 +1814,35 @@ static unsigned int opentype_cmap_format12_13_get_ranges(const struct dwrite_cma
 {
     unsigned int i, group_count = cmap->u.format12_13.group_count;
     const UINT32 *groups = cmap->data;
+#ifdef __REACTOS__
+    unsigned int n = 0;
+    UINT32 first, last, prev_last = 0;
+
+    /* Adjacent groups form one range */
+    for (i = 0; i < group_count; ++i)
+    {
+        first = GET_BE_DWORD(groups[3 * i]);
+        last = GET_BE_DWORD(groups[3 * i + 1]);
+
+        if (n && first == prev_last + 1)
+        {
+            if (n <= count)
+                ranges[n - 1].last = last;
+        }
+        else
+        {
+            if (n < count)
+            {
+                ranges[n].first = first;
+                ranges[n].last = last;
+            }
+            n++;
+        }
+        prev_last = last;
+    }
+
+    return n;
+#else
 
     count = min(count, group_count);
 
@@ -1778,6 +1853,7 @@ static unsigned int opentype_cmap_format12_13_get_ranges(const struct dwrite_cma
     }
 
     return group_count;
+#endif
 }
 
 static UINT16 opentype_cmap_format13_get_glyph(const struct dwrite_cmap *cmap, unsigned int ch)
@@ -1871,6 +1947,10 @@ void dwrite_cmap_init(struct dwrite_cmap *cmap, IDWriteFontFile *file, unsigned 
 
     num_records = table_read_be_word(&table, 2);
     records = table_read_ensure(&table, 4, sizeof(*records) * num_records);
+#ifdef __REACTOS__
+    if (!records)
+        goto failed;
+#endif
 
     for (i = 0; i < ARRAY_SIZE(encodings); ++i)
     {
@@ -1901,12 +1981,31 @@ void dwrite_cmap_init(struct dwrite_cmap *cmap, IDWriteFontFile *file, unsigned 
         case 4:
             length = table_read_be_word(&table, offset + 2);
             cmap->u.format4.seg_count = count = table_read_be_word(&table, offset + 6) / 2;
+#ifdef __REACTOS__
+            cmap->u.format4.ends = table_read_ensure(&table, offset + 14, count * 8 + 2);
+            if (!cmap->u.format4.ends)
+            {
+                cmap->u.format4.seg_count = 0;
+                break;
+            }
+#else
             cmap->u.format4.ends = table_read_ensure(&table, offset + 14, count * 2);
+#endif
             cmap->u.format4.starts = cmap->u.format4.ends + count + 1;
             cmap->u.format4.id_delta = cmap->u.format4.starts + count;
             cmap->u.format4.id_range_offset = cmap->u.format4.id_delta + count;
             cmap->u.format4.glyph_id_array = cmap->data = cmap->u.format4.id_range_offset + count;
+#ifdef __REACTOS__
+            {
+                unsigned int fixed = 16 + 8 * count;
+                unsigned int declared = length > fixed ? length - fixed : 0;
+                unsigned int available = table.size - (offset + fixed);
+
+                cmap->u.format4.glyph_id_array_len = min(declared, available) / 2;
+            }
+#else
             cmap->u.format4.glyph_id_array_len = (length - 16 - 8 * count) / 2;
+#endif
             cmap->get_glyph = opentype_cmap_format4_get_glyph;
             cmap->get_ranges = opentype_cmap_format4_get_ranges;
             break;
@@ -1924,6 +2023,13 @@ void dwrite_cmap_init(struct dwrite_cmap *cmap, IDWriteFontFile *file, unsigned 
         case 12:
         case 13:
             cmap->u.format12_13.group_count = count = table_read_be_dword(&table, offset + 12);
+#ifdef __REACTOS__
+            if (count > table.size / (3 * 4))
+            {
+                cmap->u.format12_13.group_count = 0;
+                break;
+            }
+#endif
             cmap->data = table_read_ensure(&table, offset + 16, count * 3 * 4);
             cmap->get_glyph = format == 12 ? opentype_cmap_format12_get_glyph : opentype_cmap_format13_get_glyph;
             cmap->get_ranges = opentype_cmap_format12_13_get_ranges;

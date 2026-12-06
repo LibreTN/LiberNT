@@ -9,13 +9,14 @@
 #include "kddll.h"
 
 #include <arc/arc.h>
+#include <kdterm.h>
 #include <stdlib.h>
 #include <ndk/halfuncs.h>
 #include <ndk/inbvfuncs.h>
 
 #include <cportlib/cportlib.h>
 #include <cportlib/uartinfo.h>
-#include <reactos/drivers/bootvid/bootvid.h>
+#include <libernt/drivers/bootvid/bootvid.h>
 
 /* GLOBALS ********************************************************************/
 
@@ -73,6 +74,14 @@ ULONG KdpDbgPrint(const char *Format, ...)
 #endif
 
 /* FUNCTIONS ******************************************************************/
+
+NTSTATUS
+NTAPI
+KdQueryTerminalInterface(PKD_TERMINAL_INTERFACE Interface)
+{
+    RtlZeroMemory(Interface, sizeof(*Interface));
+    return STATUS_NOT_SUPPORTED;
+}
 
 NTSTATUS
 NTAPI

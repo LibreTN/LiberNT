@@ -161,7 +161,7 @@ static HDDEDATA CALLBACK ddeCb(UINT uType, UINT uFmt, HCONV hConv,
 
     if (winetest_debug > 2)
         trace("dde_cb: %04x, %04x, %p, %p, %p, %p, %08Ix, %08Ix\n",
-              uType, uFmt, hConv, hsz1, hsz2, hData, dwData1, dwData2);
+              uType, uFmt, hConv, hsz1, hsz2, hData, (size_t)dwData1, (size_t)dwData2);
 
     switch (uType)
     {
@@ -300,7 +300,7 @@ static void doChild(int argc, char** argv)
             while (GetMessageA(&msg, NULL, 0, 0))
             {
                 if (winetest_debug > 2)
-                    trace("msg %d lParam=%Id wParam=%Iu\n", msg.message, msg.lParam, msg.wParam);
+                    trace("msg %d lParam=%Id wParam=%Iu\n", msg.message, (ptrdiff_t)msg.lParam, msg.wParam);
                 DispatchMessageA(&msg);
             }
 
@@ -547,7 +547,15 @@ static INT_PTR shell_execute_(const char* file, int line, LPCSTR verb, LPCSTR fi
     if (rc > 32)
     {
         int wait_rc;
+#ifdef __REACTOS__
+        DWORD start = GetTickCount();
+        do
+            wait_rc = WaitForSingleObject(hEvent, 100);
+        while (wait_rc == WAIT_TIMEOUT && GetTickCount() - start < 120000 &&
+               !FindWindowA("#32770", "Windows") && !FindWindowA("Shell_Flyout", ""));
+#else
         wait_rc=WaitForSingleObject(hEvent, 5000);
+#endif
         if (wait_rc == WAIT_TIMEOUT)
         {
             HWND wnd = FindWindowA("#32770", "Windows");
@@ -649,7 +657,11 @@ static INT_PTR shell_execute_ex_(const char* file, int line,
         DWORD wait_rc, rc;
         if (sei.hProcess!=NULL)
         {
+#ifdef __REACTOS__
+            wait_rc=WaitForSingleObject(sei.hProcess, 120000);
+#else
             wait_rc=WaitForSingleObject(sei.hProcess, 5000);
+#endif
             okShell_(file, line)(wait_rc==WAIT_OBJECT_0,
                                  "WaitForSingleObject(hProcess) returned %ld\n",
                                  wait_rc);
@@ -659,7 +671,11 @@ static INT_PTR shell_execute_ex_(const char* file, int line,
                 okShell_(file, line)(rc == 0, "child returned %lu\n", rc);
             CloseHandle(sei.hProcess);
         }
+#ifdef __REACTOS__
+        wait_rc=WaitForSingleObject(hEvent, 120000);
+#else
         wait_rc=WaitForSingleObject(hEvent, 5000);
+#endif
         todo_wine_if(_todo_wait)
             okShell_(file, line)(wait_rc==WAIT_OBJECT_0,
                                  "WaitForSingleObject returned %ld\n", wait_rc);
@@ -2460,7 +2476,11 @@ static DWORD WINAPI hooked_WaitForInputIdle(HANDLE process, DWORD timeout)
     waitforinputidle_count++;
     if (winetest_debug > 1)
         trace("WaitForInputIdle() waiting for dde event timeout=min(%lu,5s)\n", timeout);
+#ifdef __REACTOS__
+    timeout = timeout < 120000 ? timeout : 120000;
+#else
     timeout = timeout < 5000 ? timeout : 5000;
+#endif
     return WaitForSingleObject(dde_ready_event, timeout);
 }
 

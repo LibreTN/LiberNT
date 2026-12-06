@@ -2,15 +2,34 @@
 list(APPEND SOURCE
     ../include/msgtrace.c
     button.c
+    ButtonClickPoint.c
+    ButtonImeContext.c
+    ClassModule.c
+    DllGetVersion.c
+    EditCreateNotify.c
+    EditImeContext.c
     imagelist.c
+    ListViewActivate.c
     ListViewGroups.c
+    ListViewHover.c
+    ListViewIconLabel.c
+    ListViewLabelEdit.c
+    ListViewListMode.c
+    ListViewRedrawHeader.c
+    ListViewSnapToGrid.c
+    ListViewWorkAreas.c
     LoadIconWithScaleDown.c
+    OwnerDrawButtonCues.c
     propsheet.c
     PropSheetRecalc.c
+    PropSheetTitle.c
     TabControlKeys.c
     StatusBarResize.c
     SysLinkIdealSize.c
     TaskDialogTitle.c
+    TreeViewItemOffset.c
+    TreeViewItemRect.c
+    TreeViewLabelEdit.c
     testlist.c
     themestate.c
     toolbar.c
@@ -23,6 +42,6 @@ add_executable(comctl32_apitest
 
 target_link_libraries(comctl32_apitest wine)
 set_module_type(comctl32_apitest win32cui)
-add_importlibs(comctl32_apitest uxtheme comctl32 ole32 user32 gdi32 version msvcrt kernel32 ntdll)
+add_importlibs(comctl32_apitest uxtheme comctl32 ole32 imm32 user32 gdi32 version msvcrt kernel32 ntdll)
 add_rostests_file(TARGET comctl32_apitest)
 add_rostests_file(FILE "${CMAKE_CURRENT_SOURCE_DIR}/comctl32v5.manifest")

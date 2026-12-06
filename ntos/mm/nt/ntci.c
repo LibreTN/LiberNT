@@ -8,7 +8,7 @@
  */
 
 #include <mm/nt/mint.h>
-#include <reactos/ci.h>
+#include <libernt/ci.h>
 #include "catalog.h"
 
 #define TAG_CODE_INTEGRITY 'gImM'
@@ -81,22 +81,23 @@ MiCiReadFile(void *Context, uint64_t Offset, void *Buffer, size_t Length)
     return 1;
 }
 
+static
 NTSTATUS
-MiValidateImageSigningPolicy(
-    _In_ PFILE_OBJECT FileObject)
+MiVerifyImageSigning(
+    _In_ PFILE_OBJECT FileObject,
+    _Out_ PBOOLEAN VerifiedOut)
 {
-    ULONG Policy = PsGetProcessMitigationPolicyFlags(PsGetCurrentProcess(), PSP_SIGNATURE_POLICY);
     MI_CI_FILE File = { FileObject, NULL, STATUS_SUCCESS };
     SIZE_T Low = 0, High = RTL_NUMBER_OF(MiSystemImageCatalog), Middle;
     LARGE_INTEGER Size, Time;
     BOOLEAN Verified = FALSE;
+    ULONGLONG Extent = 0;
     UCHAR Digest[32];
     NTSTATUS Status;
 
     PAGED_CODE();
 
-    if (!(Policy & 9) || ExGetPreviousMode() != UserMode)
-        return STATUS_SUCCESS;
+    *VerifiedOut = FALSE;
 
     Status = FsRtlGetFileSize(FileObject, &Size);
     if (!NT_SUCCESS(Status))
@@ -109,24 +110,34 @@ MiValidateImageSigningPolicy(
     if (File.Bounce == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
 
+    if (!CiCatalogImage(MiCiReadFile, &File, Size.QuadPart, &Extent, NULL))
+    {
+        if (!NT_SUCCESS(File.Status))
+        {
+            ExFreePoolWithTag(File.Bounce, TAG_CODE_INTEGRITY);
+            return File.Status;
+        }
+        Extent = 0;
+    }
+
     while (Low < High)
     {
         Middle = Low + (High - Low) / 2;
-        if (MiSystemImageCatalog[Middle].Size < (ULONGLONG)Size.QuadPart)
+        if (MiSystemImageCatalog[Middle].Size < Extent)
             Low = Middle + 1;
         else
             High = Middle;
     }
 
-    if (Low < RTL_NUMBER_OF(MiSystemImageCatalog) && MiSystemImageCatalog[Low].Size == (ULONGLONG)Size.QuadPart)
+    if (Extent != 0 && Low < RTL_NUMBER_OF(MiSystemImageCatalog) && MiSystemImageCatalog[Low].Size == Extent)
     {
-        if (!CiHashFile(MiCiReadFile, &File, Size.QuadPart, Digest))
+        if (!CiCatalogImage(MiCiReadFile, &File, Size.QuadPart, &Extent, Digest))
         {
             ExFreePoolWithTag(File.Bounce, TAG_CODE_INTEGRITY);
             return NT_SUCCESS(File.Status) ? STATUS_INSUFFICIENT_RESOURCES : File.Status;
         }
 
-        while (Low < RTL_NUMBER_OF(MiSystemImageCatalog) && MiSystemImageCatalog[Low].Size == (ULONGLONG)Size.QuadPart)
+        while (Low < RTL_NUMBER_OF(MiSystemImageCatalog) && MiSystemImageCatalog[Low].Size == Extent)
         {
             if (RtlCompareMemory(Digest, MiSystemImageCatalog[Low].Hash, sizeof(Digest)) == sizeof(Digest))
             {
@@ -149,7 +160,39 @@ MiValidateImageSigningPolicy(
     if (!NT_SUCCESS(File.Status))
         return File.Status;
 
-    if (Verified)
+    *VerifiedOut = Verified;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+MiValidateImageSigningPolicy(
+    _In_ PFILE_OBJECT FileObject,
+    _Inout_ PLONG SigningState)
+{
+    ULONG Policy = PsGetProcessMitigationPolicyFlags(PsGetCurrentProcess(), PSP_SIGNATURE_POLICY);
+    BOOLEAN Verified;
+    NTSTATUS Status;
+    LONG State;
+
+    PAGED_CODE();
+
+    if (!(Policy & 9) || ExGetPreviousMode() != UserMode)
+        return STATUS_SUCCESS;
+
+    State = InterlockedCompareExchange(SigningState, MI_IMAGE_SIGNING_UNKNOWN, MI_IMAGE_SIGNING_UNKNOWN);
+    if (State == MI_IMAGE_SIGNING_UNKNOWN)
+    {
+        Status = MiVerifyImageSigning(FileObject, &Verified);
+        if (!NT_SUCCESS(Status))
+            return Status;
+
+        State = Verified ? MI_IMAGE_SIGNING_VERIFIED : MI_IMAGE_SIGNING_UNVERIFIED;
+        InterlockedCompareExchange(SigningState, State, MI_IMAGE_SIGNING_UNKNOWN);
+    }
+
+    ASSERT(State == MI_IMAGE_SIGNING_VERIFIED || State == MI_IMAGE_SIGNING_UNVERIFIED);
+
+    if (State == MI_IMAGE_SIGNING_VERIFIED)
         return STATUS_SUCCESS;
 
     return (Policy & 1) ? STATUS_INVALID_IMAGE_HASH : STATUS_SUCCESS;

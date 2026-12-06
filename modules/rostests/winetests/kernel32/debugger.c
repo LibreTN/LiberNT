@@ -1194,8 +1194,8 @@ static void test_debug_loop_wow64(void)
         ret = WaitForDebugEvent( &ev, POLL_EVENT_TIMEOUT );
         if (!ret)
         {
-            /* the debuggee is settled once its main window is up and its events have stopped */
-            if (has_visible_window( pi.dwProcessId ) || GetTickCount() - last_event >= 2000) break;
+            /* the debuggee is settled once its main window is up; emulated code can stay silent for seconds */
+            if (has_visible_window( pi.dwProcessId ) || GetTickCount() - last_event >= 120000) break;
             --order;
             continue;
         }
@@ -1247,6 +1247,13 @@ static void test_debug_loop_wow64(void)
         default:
             ok(0, "Unexpected event: %lu\n", ev.dwDebugEventCode);
             /* fall through */
+#ifdef __REACTOS__
+        /* The debuggee may still be loading when its window shows */
+        case LOAD_DLL_DEBUG_EVENT:
+            if (ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT && ev.u.LoadDll.hFile) CloseHandle( ev.u.LoadDll.hFile );
+            /* fall through */
+        case CREATE_THREAD_DEBUG_EVENT:
+#endif
         case EXIT_THREAD_DEBUG_EVENT:
             ret = ContinueDebugEvent( ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE );
             ok(ret, "ContinueDebugEvent failed, last error %#lx.\n", GetLastError());

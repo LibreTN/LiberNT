@@ -222,6 +222,7 @@ DbgCapLocateKernelLog(VOID)
 
 static
 VOID
+NTAPI
 DbgCapPrintCallback(
     _In_ PSTRING Output,
     _In_ ULONG ComponentId,
@@ -260,6 +261,8 @@ DbgCapDpcRoutine(
     UNREFERENCED_PARAMETER(DeferredContext);
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
 
     KeSetEvent(&DbgCap.DataEvent, IO_NO_INCREMENT, FALSE);
 }

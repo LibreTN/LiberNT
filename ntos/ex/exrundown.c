@@ -34,7 +34,7 @@ static
 ULONG
 ExpRundownSlotCount(VOID)
 {
-    return KeNumberProcessors;
+    return KeProcessorCount;
 }
 
 static
@@ -43,7 +43,7 @@ ExpRundownSlotStride(VOID)
 {
     ULONG Alignment;
 
-    if (KeNumberProcessors == 1)
+    if (KeProcessorCount == 1)
     {
         return sizeof(EX_RUNDOWN_REF);
     }
@@ -334,7 +334,7 @@ ExfAcquireRundownProtectionCacheAwareEx(
     PEX_RUNDOWN_REF RunRef;
 
     RunRef = ExGetRunRefForGivenProcessor(RunRefCacheAware,
-                                          KeGetCurrentProcessorNumber());
+                                          KeGetCurrentPrcb()->Number);
 
     return ExfAcquireRundownProtectionEx(RunRef, Count);
 }
@@ -356,7 +356,7 @@ ExfReleaseRundownProtectionCacheAwareEx(
     PEX_RUNDOWN_REF RunRef;
 
     RunRef = ExGetRunRefForGivenProcessor(RunRefCacheAware,
-                                          KeGetCurrentProcessorNumber());
+                                          KeGetCurrentPrcb()->Number);
 
     ExpReleaseRundown(RunRef, Count, TRUE);
 }
@@ -459,3 +459,53 @@ ExfReInitializeRundownProtectionCacheAware(
 }
 
 /* EOF */
+
+#define EXP_CARR_TAG 'rraC'
+
+VOID
+NTAPI
+ExInitializeRundownProtectionCacheAwareEx(
+    _Out_ PEX_RUNDOWN_REF_CACHE_AWARE RunRefCacheAware,
+    _In_ ULONG Flags)
+{
+    ULONG Number = ExpRundownSlotCount();
+    ULONG Stride = ExpRundownSlotStride();
+    POOL_TYPE PoolType;
+    PEX_RUNDOWN_REF RunRefs;
+    ULONG Index;
+
+    PAGED_CODE();
+    ASSERT((Flags & ~EX_CARR_VALID_FLAGS) == 0);
+
+    PoolType = (Flags & EX_CARR_ALLOCATE_NONPAGED_POOL) ? NonPagedPoolNx : PagedPool;
+    RunRefs = ExAllocatePoolZero(PoolType, (SIZE_T)Stride * Number, EXP_CARR_TAG);
+    if (RunRefs == NULL)
+        ExRaiseStatus(STATUS_INSUFFICIENT_RESOURCES);
+
+    RunRefCacheAware->RunRefs = RunRefs;
+    RunRefCacheAware->PoolToFree = RunRefs;
+    RunRefCacheAware->RunRefSize = Stride;
+    RunRefCacheAware->Number = Number;
+
+    for (Index = 0; Index < Number; Index++)
+    {
+        ExfInitializeRundownProtection(
+            ExGetRunRefForGivenProcessor(RunRefCacheAware, Index));
+    }
+}
+
+VOID
+NTAPI
+ExCleanupRundownProtectionCacheAware(
+    _Inout_ PEX_RUNDOWN_REF_CACHE_AWARE RunRefCacheAware)
+{
+    PAGED_CODE();
+
+    if (RunRefCacheAware->PoolToFree != NULL)
+    {
+        ExFreePoolWithTag(RunRefCacheAware->PoolToFree, EXP_CARR_TAG);
+        RunRefCacheAware->PoolToFree = NULL;
+        RunRefCacheAware->RunRefs = NULL;
+        RunRefCacheAware->Number = 0;
+    }
+}

@@ -7,6 +7,8 @@
 
 #pragma once
 
+#define DG_QUEUE_LIMIT 0x10000
+
 #define UDP_STARTING_PORT 0x8000
 #define UDP_DYNAMIC_PORTS 0x8000
 
@@ -43,12 +45,36 @@ VOID UDPSend(
   PVOID Context,
   PDATAGRAM_SEND_REQUEST SendRequest);
 
+typedef struct _UDP_SEND_CONTROL
+{
+    BOOLEAN PktInfo;
+    BOOLEAN HopLimit;
+    BOOLEAN SendMsgSizeSet;
+    BOOLEAN DontFragmentSet;
+    BOOLEAN DontFragment;
+    UCHAR Ttl;
+    UCHAR Ecn;
+    IP_ADDRESS Source;
+    ULONG InterfaceIndex;
+    ULONG SendMsgSize;
+} UDP_SEND_CONTROL, *PUDP_SEND_CONTROL;
+
+NTSTATUS UDPParseSendControl(
+    PTDI_CONNECTION_INFORMATION ConnInfo,
+    BOOLEAN IgnorePktInfo,
+    BOOLEAN Ipv6,
+    PUDP_SEND_CONTROL Control);
+
 NTSTATUS UDPSendDatagram(
     PADDRESS_FILE AddrFile,
     PTDI_CONNECTION_INFORMATION ConnInfo,
     PCHAR BufferData,
     ULONG DataSize,
     PULONG DataUsed );
+
+VOID UDPReceiveUnreachable(
+    PIP_INTERFACE Interface,
+    PIP_PACKET IPPacket);
 
 VOID UDPReceive(
     PIP_INTERFACE Interface,
@@ -60,6 +86,8 @@ NTSTATUS UDPStartup(
 NTSTATUS UDPShutdown(
   VOID);
 UINT UDPAllocatePort( UINT HintPort );
+struct _MIB_UDPSTATS;
+VOID UDPGetStatistics(struct _MIB_UDPSTATS *Statistics);
 VOID UDPFreePort( UINT Port );
 
 NTSTATUS LibIP6QueryTable(

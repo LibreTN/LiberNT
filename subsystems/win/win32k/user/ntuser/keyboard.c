@@ -112,6 +112,16 @@ IntKeyboardGetIndicatorTrans(HANDLE hKeyboardDevice,
         return Status;
     }
 
+    /* The table is the driver's answer: its count must fit in what the driver returned */
+    if (Block.Information < FIELD_OFFSET(KEYBOARD_INDICATOR_TRANSLATION, IndicatorList) ||
+        Block.Information > dwSize ||
+        pRet->NumberOfIndicatorKeys >
+            (Block.Information - FIELD_OFFSET(KEYBOARD_INDICATOR_TRANSLATION, IndicatorList)) / sizeof(INDICATOR_LIST))
+    {
+        ExFreePoolWithTag(pRet, USERTAG_KBDTABLE);
+        return STATUS_DEVICE_DATA_ERROR;
+    }
+
     *ppIndicatorTrans = pRet;
     return Status;
 }
@@ -518,7 +528,7 @@ IntToUnicodeEx(UINT wVirtKey,
                 if (wchDead && cchBuff > iRet)
                     pwszBuff[iRet++] = wchDead;
                 wchDead = 0;
-                for (i = 0; i < pKbdTbl->nLgMaxd && cchBuff > iRet; i++)
+                for (i = 0; i < pKbdTbl->nLgMax && cchBuff > iRet; i++)
                 {
                     if (pLigature->wch[i] == WCH_NONE || !pLigature->wch[i])
                         break;
@@ -754,7 +764,7 @@ NtUserGetAsyncKeyState(INT Key)
         return (SHORT)0x8000;
 
     UserEnterShared();
-    UserDomainLockExclusive(DLT_ASYNCKEYSTATE);
+    BOOLEAN bDom0 = UserDomainLockExclusive(DLT_ASYNCKEYSTATE);
 
     if (IS_KEY_DOWN(gafAsyncKeyState, Key))
         wRet |= 0x8000; // If down, windows returns 0x8000.
@@ -762,7 +772,7 @@ NtUserGetAsyncKeyState(INT Key)
         wRet |= 0x1;
     gafAsyncKeyStateRecentDown[Key / 8] &= ~(1 << (Key % 8));
 
-    UserDomainUnlockExclusive(DLT_ASYNCKEYSTATE);
+    UserDomainUnlockExclusive(DLT_ASYNCKEYSTATE, bDom0);
     UserLeave();
 
     TRACE("Leave NtUserGetAsyncKeyState, ret=%u\n", wRet);
@@ -934,7 +944,6 @@ IntLanguageToggle(
     PWND pWnd;
     PTHREADINFO pti;
     PKL pkl;
-    WPARAM wParam = 0;
 
     if (!pFocusQueue)
     {
@@ -955,10 +964,7 @@ IntLanguageToggle(
     else if (nKeyState == INPUTLANGCHANGE_BACKWARD)
         pkl = IntGetNextKL(pkl, FALSE, bSameLang);
 
-    if (gSystemFS & pkl->dwFontSigs)
-        wParam |= INPUTLANGCHANGE_SYSCHARSET;
-
-    UserPostMessage(UserHMGetHandle(pWnd), WM_INPUTLANGCHANGEREQUEST, wParam, (LPARAM)pkl->hkl);
+    IntSetForegroundKeyboardLayout(pkl->hkl);
 }
 
 /* Check Language Toggle by [Left Alt]+Shift or Ctrl+Shift */
@@ -1348,6 +1354,15 @@ ProcessKeyEvent(WORD wVk, WORD wScanCode, DWORD dwFlags, BOOL bInjected, DWORD d
        TRACE("Alt-Tab/Esc Pressed wParam %x\n",wVk);
     }
 
+    /* Another key pressed while the toggle combination is held makes it a different shortcut */
+    if (bIsDown && wSimpleVk != VK_SHIFT)
+    {
+        if (wSimpleVk != (gdwLanguageToggleKey == 1 ? VK_MENU : VK_CONTROL))
+            gLanguageToggleKeyState = 0;
+        if (wSimpleVk != (gdwLayoutToggleKey == 1 ? VK_MENU : VK_CONTROL))
+            gLayoutToggleKeyState = 0;
+    }
+
     /*
      * Check Language/Layout Toggle by [Left Alt]+Shift or Ctrl+Shift.
      * @see https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-2000-server/cc976564%28v=technet.10%29
@@ -1467,6 +1482,8 @@ ProcessKeyEvent(WORD wVk, WORD wScanCode, DWORD dwFlags, BOOL bInjected, DWORD d
         {
             INPUT_MESSAGE_SOURCE KbdSource = { IMDT_KEYBOARD, bInjected ? IMO_INJECTED : IMO_HARDWARE };
             MsqPostMessageEx(pti, &Msg, TRUE, QS_KEY, 0, dwExtraInfo, &KbdSource);
+            if (bIsDown)
+                gppiLastInput = pti->ppi;
         }
     }
     return TRUE;
@@ -1850,7 +1867,7 @@ NtUserMapVirtualKeyEx(UINT uCode, UINT uType, DWORD keyboardId, HKL dwhkl)
     {
         PKL pKl;
 
-        pKl = UserHklToKbl(dwhkl);
+        pKl = UserHklToTranslationKbl(dwhkl);
         if (pKl)
             pKbdTbl = pKl->spkf->pKbdTbl;
     }
@@ -1924,10 +1941,10 @@ NtUserToUnicodeEx(
     RtlZeroMemory(pwszBuff, sizeof(WCHAR) * cchBuff);
 
     UserEnterShared();
-    UserDomainLockExclusive(DLT_ASYNCKEYSTATE);
+    BOOLEAN bDom1 = UserDomainLockExclusive(DLT_ASYNCKEYSTATE);
 
     if (dwhkl)
-        pKl = UserHklToKbl(dwhkl);
+        pKl = UserHklToTranslationKbl(dwhkl);
 
     if (!pKl)
     {
@@ -1964,7 +1981,7 @@ NtUserToUnicodeEx(
         SetLastNtError(Status);
     }
 
-    UserDomainUnlockExclusive(DLT_ASYNCKEYSTATE);
+    UserDomainUnlockExclusive(DLT_ASYNCKEYSTATE, bDom1);
     UserLeave();
     TRACE("Leave NtUserSetKeyboardState, ret=%i\n", iRet);
     return iRet;
@@ -1995,7 +2012,7 @@ NtUserGetKeyNameText(LONG lParam, LPWSTR lpString, int cchSize)
 
     /* Get current keyboard layout */
     pti = PsGetCurrentThreadWin32Thread();
-    pKbdTbl = pti ? pti->KeyboardLayout->spkf->pKbdTbl : NULL;
+    pKbdTbl = (pti && pti->KeyboardLayout) ? pti->KeyboardLayout->spkf->pKbdTbl : NULL;
 
     if (!pKbdTbl || cchSize < 1)
     {
@@ -2121,7 +2138,7 @@ NtUserVkKeyScanEx(
     {
         // Use given keyboard layout
         if (dwhkl)
-            pKl = UserHklToKbl(dwhkl);
+            pKl = UserHklToTranslationKbl(dwhkl);
     }
     else
     {

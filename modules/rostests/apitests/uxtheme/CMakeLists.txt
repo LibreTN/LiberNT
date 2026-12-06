@@ -1,6 +1,7 @@
 
 list(APPEND SOURCE
     CaptionGlyphs.c
+    ClassList.c
     CloseThemeData.c
     ColorPreference.c
     DrawThemeParentBackground.c
@@ -9,9 +10,15 @@ list(APPEND SOURCE
     NonClientBorder.c
     NonClientCaption.c
     NonClientHitTest.c
+    PanningFeedback.c
+    PreferredAppMode.c
+    SettingsBorderPaint.c
     SetWindowTheme.c
+    StatusBarTheme.c
     TextScaling.c
+    ThemeChangeRedraw.c
     ThemeDpi.c
+    ThemeParts.c
     SetThemeAppProperties.c
     ThemeRendering.c
     ThemeShellTransition.c
@@ -22,5 +29,5 @@ list(APPEND SOURCE
 add_executable(uxtheme_apitest ${SOURCE})
 target_link_libraries(uxtheme_apitest wine ${PSEH_LIB})
 set_module_type(uxtheme_apitest win32cui)
-add_importlibs(uxtheme_apitest uxtheme comctl32 user32 gdi32 msvcrt kernel32)
+add_importlibs(uxtheme_apitest uxtheme dwmapi comctl32 user32 gdi32 msvcrt kernel32)
 add_rostests_file(TARGET uxtheme_apitest)

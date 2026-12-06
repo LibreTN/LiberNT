@@ -25,7 +25,9 @@
 #include <cmfuncs.h>
 #include <rtlfuncs.h>
 #include <setypes.h>
+#include <sddl.h>
 #include <umpnpmgr/sysguid.h>
+#include <umpnpmgr/pnpsetup.h>
 #include <wdmguid.h>
 #include <cfgmgr32.h>
 #include <regstr.h>
@@ -33,6 +35,7 @@
 #include <shlwapi.h>
 #include <winsvc_undoc.h>
 #include <pnp_s.h>
+#include <pnpsw_s.h>
 #include <plugplay_s.h>
 #include <dll/newdevp.h>
 
@@ -120,6 +123,10 @@ IsDeviceDoNotInstall(
     _In_ PCWSTR DeviceId);
 
 BOOL
+QueueDeviceInstall(
+    _In_ PCWSTR DeviceId);
+
+BOOL
 SetupIsActive(VOID);
 
 DWORD
@@ -142,6 +149,10 @@ BOOL
 IsRootDeviceInstanceID(
     _In_ PWSTR pszDeviceInstanceID);
 
+BOOL
+IsPresentDeviceInstanceID(
+    _In_ LPWSTR pszDeviceInstanceID);
+
 
 /* umpnpmgr.c */
 
@@ -149,5 +160,12 @@ extern HKEY hEnumKey;
 extern HKEY hClassKey;
 extern BOOL g_ShuttingDown;
 extern BOOL g_IsMiniNT;
+
+CONFIGRET
+CheckDeviceEjectable(
+    _In_ PCWSTR DeviceId,
+    _Out_opt_ PPNP_VETO_TYPE VetoType,
+    _Out_writes_opt_(NameLength) PWSTR VetoName,
+    _In_ ULONG NameLength);
 
 #endif /* _UMPNPMGR_PCH_ */

@@ -15,6 +15,43 @@
 
 #define FSRTL_NOTIFY_INLINE_WATCHERS 16
 
+#define WATCH_TREE         0x01
+#define NOTIFY_IMMEDIATELY 0x02
+#define CLEANUP_IN_PROCESS 0x04
+#define WATCH_ROOT         0x10
+#define DELETE_IN_PROCESS  0x20
+
+typedef struct _REAL_NOTIFY_SYNC
+{
+    FAST_MUTEX FastMutex;
+    ULONG_PTR OwningThread;
+    ULONG OwnerCount;
+} REAL_NOTIFY_SYNC, *PREAL_NOTIFY_SYNC;
+
+typedef struct _NOTIFY_CHANGE
+{
+    PREAL_NOTIFY_SYNC NotifySync;
+    PVOID FsContext;
+    PVOID StreamID;
+    PCHECK_FOR_TRAVERSE_ACCESS TraverseCallback;
+    PSECURITY_SUBJECT_CONTEXT SubjectContext;
+    PSTRING FullDirectoryName;
+    LIST_ENTRY NotifyList;
+    LIST_ENTRY NotifyIrps;
+    PFILTER_REPORT_CHANGE FilterCallback;
+    USHORT Flags;
+    UCHAR CharacterSize;
+    ULONG CompletionFilter;
+    PVOID AllocatedBuffer;
+    PVOID Buffer;
+    ULONG BufferLength;
+    ULONG ThisBufferLength;
+    ULONG DataLength;
+    ULONG LastEntry;
+    ULONG ReferenceCount;
+    PEPROCESS OwningProcess;
+} NOTIFY_CHANGE, *PNOTIFY_CHANGE;
+
 /* PRIVATE FUNCTIONS **********************************************************/
 
 static
@@ -1201,6 +1238,46 @@ FsRtlNotifyCleanup(
     FsRtlNotifyCompleteIrpList(&Collected, STATUS_NOTIFY_CLEANUP);
 
     if (Notify != NULL) FsRtlpFreeNotify(Notify);
+}
+
+VOID
+NTAPI
+FsRtlNotifyCleanupAll(
+    _In_ PNOTIFY_SYNC NotifySync,
+    _In_ PLIST_ENTRY NotifyList)
+{
+    PREAL_NOTIFY_SYNC Sync = FsRtlpSyncOf(NotifySync);
+    LIST_ENTRY Collected, Freed;
+    PLIST_ENTRY Entry;
+
+    PAGED_CODE();
+
+    InitializeListHead(&Collected);
+    InitializeListHead(&Freed);
+
+    FsRtlNotifyAcquireFastMutex(Sync);
+
+    while (!IsListEmpty(NotifyList))
+    {
+        PNOTIFY_CHANGE Notify = CONTAINING_RECORD(NotifyList->Flink, NOTIFY_CHANGE, NotifyList);
+
+        FsRtlNotifyCleanupOneEntry(Notify, &Collected);
+        RemoveEntryList(&Notify->NotifyList);
+        SetFlag(Notify->Flags, CLEANUP_IN_PROCESS);
+
+        if (FsRtlpDereferenceNotify(Notify))
+            InsertTailList(&Freed, &Notify->NotifyList);
+    }
+
+    FsRtlNotifyReleaseFastMutex(Sync);
+
+    FsRtlNotifyCompleteIrpList(&Collected, STATUS_NOTIFY_CLEANUP);
+
+    while (!IsListEmpty(&Freed))
+    {
+        Entry = RemoveHeadList(&Freed);
+        FsRtlpFreeNotify(CONTAINING_RECORD(Entry, NOTIFY_CHANGE, NotifyList));
+    }
 }
 
 /* EOF */

@@ -122,6 +122,35 @@ IsDeviceDoNotInstall(
     return Result;
 }
 
+BOOL
+QueueDeviceInstall(
+    _In_ PCWSTR DeviceId)
+{
+    DeviceInstallParams *Params;
+    SIZE_T Length;
+
+    ASSERT(DeviceId != NULL);
+    ASSERT(DeviceId[0] != UNICODE_NULL);
+
+    Length = wcslen(DeviceId);
+    ASSERT(Length < MAX_DEVICE_ID_LEN);
+
+    Params = HeapAlloc(GetProcessHeap(), 0, FIELD_OFFSET(DeviceInstallParams, DeviceIds[Length + 1]));
+    if (Params == NULL)
+        return FALSE;
+
+    Params->Arrival = FALSE;
+    wcscpy(Params->DeviceIds, DeviceId);
+
+    WaitForSingleObject(hDeviceInstallListMutex, INFINITE);
+    ResetEvent(hNoPendingInstalls);
+    InsertTailList(&DeviceInstallListHead, &Params->ListEntry);
+    ReleaseMutex(hDeviceInstallListMutex);
+
+    SetEvent(hDeviceInstallListNotEmpty);
+    return TRUE;
+}
+
 typedef enum _DEVICE_INSTALL_STATE
 {
     DeviceInstallRequired,
@@ -147,6 +176,7 @@ GetDeviceInstallState(PCWSTR DeviceInstance)
     DWORD DeviceStatus;
     DWORD DeviceProblem;
     CONFIGRET StatusResult;
+    BOOL Reinstall;
     DEVICE_INSTALL_STATE State = DeviceInstallRequired;
 
     if (IsRootDeviceInstanceID((PWSTR)DeviceInstance))
@@ -173,12 +203,27 @@ GetDeviceInstallState(PCWSTR DeviceInstance)
         return DeviceInstallRequired;
     }
 
+    BytesWritten = sizeof(DWORD);
     if (RegQueryValueExW(DeviceKey,
-                         L"Class",
+                         L"ConfigFlags",
+                         NULL,
+                         NULL,
+                         (PBYTE)&Value,
+                         &BytesWritten) != ERROR_SUCCESS)
+    {
+        Value = 0;
+    }
+    Reinstall = (Value & CONFIGFLAG_REINSTALL) != 0;
+
+    if (!Reinstall &&
+        RegQueryValueExW(DeviceKey,
+                         L"ClassGUID",
                          NULL,
                          NULL,
                          NULL,
-                         NULL) == ERROR_SUCCESS)
+                         NULL) == ERROR_SUCCESS &&
+        (RegQueryValueExW(DeviceKey, L"Driver", NULL, NULL, NULL, NULL) == ERROR_SUCCESS ||
+         RegQueryValueExW(DeviceKey, L"Service", NULL, NULL, NULL, NULL) == ERROR_SUCCESS))
     {
         State = DeviceStartRequired;
 
@@ -196,7 +241,8 @@ GetDeviceInstallState(PCWSTR DeviceInstance)
     }
 
     BytesWritten = sizeof(DWORD);
-    if (RegQueryValueExW(DeviceKey,
+    if (!Reinstall &&
+        RegQueryValueExW(DeviceKey,
                          L"ConfigFlags",
                          NULL,
                          NULL,
@@ -1344,6 +1390,10 @@ DeviceInstallThread(LPVOID lpParameter)
     UNREFERENCED_PARAMETER(lpParameter);
 
     // Step 1: install all drivers which were configured during the boot
+
+    /* Setup installs the in-box classes and components first, then lets devices install */
+    if (SetupIsActive())
+        WaitForSingleObject(hInstallEvent, INFINITE);
 
     DPRINT("Step 1: Installing devices configured during the boot\n");
 

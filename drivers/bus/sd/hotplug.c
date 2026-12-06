@@ -286,8 +286,12 @@ SdBusEnumerateInsertedCard(
 
     if (!NT_SUCCESS(Status))
     {
-        DPRINT1("SdBusEnumerateInsertedCard: card enumeration failed "
-                "(0x%08lx)\n", Status);
+        /* A slot without card detect reports an empty slot as no card answering */
+        if (Status != STATUS_SD_CARD_NOT_DETECTED)
+        {
+            DPRINT1("SdBusEnumerateInsertedCard: card enumeration failed "
+                    "(0x%08lx)\n", Status);
+        }
         IoDeleteDevice(NewPdo->Common.Self);
         return Status;
     }
@@ -489,6 +493,8 @@ SdBusCommandCompletionDpc(
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
 
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+
     KeSetEvent(&FdoExtension->CommandEvent, IO_DISK_INCREMENT, FALSE);
 }
 
@@ -521,6 +527,8 @@ SdBusCardDetectDpc(
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
 
     if (FdoExtension == NULL)
     {

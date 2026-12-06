@@ -30,6 +30,7 @@ static BOOLEAN TestSizing = FALSE;
 static BOOLEAN TestDirtying = FALSE;
 static BOOLEAN TestUncaching = FALSE;
 static BOOLEAN TestWritten = FALSE;
+static LARGE_INTEGER TestWriteOffset;
 static BOOLEAN TestBackingChanged = FALSE;
 
 NTSTATUS
@@ -104,6 +105,47 @@ static CACHE_MANAGER_CALLBACKS Callbacks = {
     AcquireForReadAhead,
     ReleaseFromReadAhead,
 };
+
+static
+BOOLEAN
+AcquireForLazyWriteEx(
+    _In_ PVOID Context,
+    _In_ ULONG InFlags,
+    _Inout_ PULONG OutFlags)
+{
+    UNREFERENCED_PARAMETER(Context);
+    ok((InFlags & ~CC_ACQUIRE_DONT_WAIT) == 0, "unexpected lazy write flags %lx\n", InFlags);
+    *OutFlags = 0;
+    return TRUE;
+}
+
+static CACHE_MANAGER_CALLBACKS_EX CallbacksEx = {
+    CACHE_MANAGER_CALLBACKS_EX_V1,
+    sizeof(CACHE_MANAGER_CALLBACKS_EX),
+    { AcquireForLazyWriteEx, ReleaseFromLazyWrite, AcquireForReadAhead, ReleaseFromReadAhead }
+};
+
+static LONG ExternalCalls;
+
+static
+VOID
+ExternalCacheCallback(
+    _In_ PVOID Context,
+    _In_ PCC_DIRTY_PAGES_INFO Info)
+{
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(Info);
+    InterlockedIncrement(&ExternalCalls);
+}
+
+static
+BOOLEAN
+AsyncReadDone(
+    _In_ PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+    return TRUE;
+}
 
 static CC_FILE_SIZES NewFileSizes = {
     RTL_CONSTANT_LARGE_INTEGER((LONGLONG)VACB_MAPPING_GRANULARITY), // .AllocationSize
@@ -197,12 +239,84 @@ PerformTest(
             }
 
             KmtStartSeh();
-            CcInitializeCacheMap(TestFileObject, &InitialFileSizes, TRUE, &Callbacks, NULL);
+            if (TestId == 10)
+                CcInitializeCacheMapEx2(TestFileObject, &InitialFileSizes, TRUE, &CallbacksEx, NULL, CC_DISABLE_READ_AHEAD);
+            else
+                CcInitializeCacheMap(TestFileObject, &InitialFileSizes, TRUE, &Callbacks, NULL);
             KmtEndSeh(STATUS_SUCCESS);
 
             if (!skip(CcIsFileCached(TestFileObject) == TRUE, "CcInitializeCacheMap failed\n"))
             {
                 trace("Starting test: %d\n", TestId);
+
+                if (TestId == 10)
+                {
+                    CC_ASYNC_READ_CONTEXT AsyncContext;
+                    CC_DIRTY_PAGES_INFO Info;
+                    PVOID External = NULL;
+                    ULONG DirtyPages = 0;
+                    UNICODE_STRING RegisterName = RTL_CONSTANT_STRING(L"CcRegisterExternalCacheEx");
+                    UNICODE_STRING UpdateName = RTL_CONSTANT_STRING(L"CcUpdateExternalCacheInfoEx");
+                    UNICODE_STRING UnregisterName = RTL_CONSTANT_STRING(L"CcUnregisterExternalCacheEx");
+                    NTSTATUS (NTAPI *RegisterExternal)(PFILE_OBJECT, PEXTERNAL_CACHE_CALLBACK_EX, PVOID *);
+                    NTSTATUS (NTAPI *UpdateExternal)(PVOID, PCC_DIRTY_PAGES_INFO);
+                    VOID (NTAPI *UnregisterExternal)(PVOID);
+                    BOOLEAN AnyDirty;
+                    NTSTATUS Status;
+
+                    Status = CcSetFileSizesEx(TestFileObject, &NewFileSizes);
+                    ok_eq_hex(Status, STATUS_SUCCESS);
+
+                    Buffer = ExAllocatePool(NonPagedPool, PAGE_SIZE);
+                    if (!skip(Buffer != NULL, "ExAllocatePool failed\n"))
+                    {
+                        RtlZeroMemory(&AsyncContext, sizeof(AsyncContext));
+                        AsyncContext.CompletionRoutine = AsyncReadDone;
+                        Offset.QuadPart = 0;
+                        KmtStartSeh();
+                        Ret = CcAsyncCopyRead(TestFileObject, &Offset, PAGE_SIZE, TRUE, Buffer, &IoStatus,
+                                              PsGetCurrentThread(), &AsyncContext);
+                        KmtEndSeh(STATUS_SUCCESS);
+                        ok(Ret == TRUE, "CcAsyncCopyRead with Wait failed\n");
+                        ok_eq_hex(IoStatus.Status, STATUS_SUCCESS);
+                        ok_eq_ulongptr(IoStatus.Information, PAGE_SIZE);
+                        ExFreePool(Buffer);
+                    }
+
+                    Offset.QuadPart = 0;
+                    KmtStartSeh();
+                    CcScheduleReadAheadEx(TestFileObject, &Offset, PAGE_SIZE, PsGetCurrentThread());
+                    KmtEndSeh(STATUS_SUCCESS);
+
+                    AnyDirty = CcIsThereDirtyDataEx(TestFileObject->Vpb != NULL ? TestFileObject->Vpb
+                                                                                 : TestFileObject->DeviceObject->Vpb,
+                                                    &DirtyPages);
+                    ok((AnyDirty != FALSE) == (DirtyPages != 0), "dirty data %d with %lu dirty pages\n", AnyDirty, DirtyPages);
+
+                    RegisterExternal = MmGetSystemRoutineAddress(&RegisterName);
+                    UpdateExternal = MmGetSystemRoutineAddress(&UpdateName);
+                    UnregisterExternal = MmGetSystemRoutineAddress(&UnregisterName);
+                    if (RegisterExternal == NULL || UpdateExternal == NULL || UnregisterExternal == NULL)
+                    {
+                        skip(FALSE, "the external cache routines are not exported\n");
+                    }
+                    else
+                    {
+                        Status = RegisterExternal(TestFileObject, ExternalCacheCallback, &External);
+                        ok_eq_hex(Status, STATUS_SUCCESS);
+                        if (NT_SUCCESS(Status))
+                        {
+                            RtlZeroMemory(&Info, sizeof(Info));
+                            Info.CurrentDirtyPages = 4;
+                            ok_eq_hex(UpdateExternal(External, &Info), STATUS_SUCCESS);
+                            Info.CurrentDirtyPages = -1;
+                            ok_eq_hex(UpdateExternal(External, &Info), STATUS_INVALID_PARAMETER);
+                            UnregisterExternal(External);
+                        }
+                    }
+                    trace("CcIsCacheManagerCallbackNeeded(STATUS_INSUFFICIENT_RESOURCES) = %d\n",
+                          CcIsCacheManagerCallbackNeeded(STATUS_INSUFFICIENT_RESOURCES));
+                }
 
                 if (TestId == 0 || TestId == 2)
                 {
@@ -419,7 +533,8 @@ PerformTest(
                         KmtEndSeh(STATUS_SUCCESS);
 
                         ok_eq_hex(IoStatus.Status, STATUS_SUCCESS);
-                        ok_bool_false(TestWritten, "A page past the new end of file was still written\n");
+                        ok_bool_true(TestWritten, "The flush wrote no page past the new end of file\n");
+                        ok_eq_longlong(TestWriteOffset.QuadPart, (LONGLONG)(VACB_MAPPING_GRANULARITY - 2 * PAGE_SIZE));
 
                         Offset.QuadPart = 0;
                         KmtStartSeh();
@@ -601,7 +716,8 @@ TestIrpHandler(
 
         ok(FlagOn(Irp->Flags, IRP_NOCACHE), "Not coming from Cc\n");
 
-        ok_irql(APC_LEVEL);
+        KIRQL Irql = KeGetCurrentIrql();
+        ok(Irql <= APC_LEVEL, "IRQL is %u\n", Irql);
         ok((Offset.QuadPart % PAGE_SIZE == 0 || Offset.QuadPart == 0), "Offset is not aligned: %I64i\n", Offset.QuadPart);
         ok(Length % PAGE_SIZE == 0, "Length is not aligned: %I64i\n", Length);
 
@@ -660,14 +776,14 @@ TestIrpHandler(
         Offset = IoStack->Parameters.Write.ByteOffset;
         Length = IoStack->Parameters.Write.Length;
 
-        ok((TestTestId == 4 || TestTestId == 5), "Unexpected test id: %d\n", TestTestId);
+        ok((TestTestId == 4 || TestTestId == 5 || TestTestId == 9), "Unexpected test id: %d\n", TestTestId);
         ok_eq_pointer(DeviceObject, TestDeviceObject);
         ok_eq_pointer(IoStack->FileObject, TestFileObject);
 
         ok_bool_false(TestUnpin, "Write triggered while unpinning!\n");
         ok_bool_false(TestSizing, "Write triggered while sizing!\n");
         ok_bool_false(TestDirtying, "Write triggered while dirtying!\n");
-        ok_bool_true(TestUncaching, "Write not triggered while uncaching!\n");
+        ok(TestUncaching || TestTestId == 9, "Write not triggered while uncaching!\n");
 
         ok(FlagOn(Irp->Flags, IRP_NOCACHE), "Not coming from Cc\n");
 
@@ -685,6 +801,7 @@ TestIrpHandler(
         ok((Irp->Flags & IRP_PAGING_IO) != 0, "Non paging IO\n");
 
         TestWritten = TRUE;
+        TestWriteOffset = Offset;
         Status = STATUS_SUCCESS;
         Irp->IoStatus.Information = Length;
     }

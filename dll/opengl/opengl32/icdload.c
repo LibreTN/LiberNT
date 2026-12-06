@@ -8,7 +8,7 @@
 #include "opengl32.h"
 
 #include <d3dkmthk.h>
-#include <reactos/dwmframe.h>
+#include <libernt/dwmframe.h>
 #include <winreg.h>
 #include <wchar.h>
 
@@ -50,6 +50,52 @@ RosOpenGLIsDriverInitializing(VOID)
 {
     return IcdLoadingThreadId == GetCurrentThreadId() ||
            IntIsPixelFormatInitializing();
+}
+
+/* A WARP adapter renders with the registered software ICD whatever display driver owns its windows */
+static const WCHAR SoftwareWindowProp[] = L"LiberNT.OpenGL.SoftwareIcd";
+
+BOOL WINAPI
+RosOpenGLUseSoftwareIcd(HWND hwnd)
+{
+    if (hwnd == NULL)
+    {
+        SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    return SetPropW(hwnd, SoftwareWindowProp, (HANDLE)1);
+}
+
+BOOL
+IntIsSoftwareIcdDc(HDC hdc)
+{
+    HWND hwnd = WindowFromDC(hdc);
+
+    return hwnd != NULL && GetPropW(hwnd, SoftwareWindowProp) != NULL;
+}
+
+/* The software ICD picks its rasterizer when it first describes a DC's formats; ask it for the CPU one */
+static CRITICAL_SECTION SoftwareIcdEnvCs = {NULL, -1, 0, 0, 0, 0};
+static WCHAR SoftwareIcdEnvSaved[16];
+static BOOL SoftwareIcdEnvWasSet;
+
+/* FIXME: the software ICD keeps one rasterizer per process; one it already created for a display DC is reused */
+VOID
+IntBeginSoftwareIcdDc(VOID)
+{
+    DWORD Size;
+
+    EnterCriticalSection(&SoftwareIcdEnvCs);
+    Size = GetEnvironmentVariableW(L"LIBGL_ALWAYS_SOFTWARE", SoftwareIcdEnvSaved, ARRAYSIZE(SoftwareIcdEnvSaved));
+    SoftwareIcdEnvWasSet = Size > 0 && Size < ARRAYSIZE(SoftwareIcdEnvSaved);
+    SetEnvironmentVariableW(L"LIBGL_ALWAYS_SOFTWARE", L"1");
+}
+
+VOID
+IntEndSoftwareIcdDc(VOID)
+{
+    SetEnvironmentVariableW(L"LIBGL_ALWAYS_SOFTWARE", SoftwareIcdEnvWasSet ? SoftwareIcdEnvSaved : NULL);
+    LeaveCriticalSection(&SoftwareIcdEnvCs);
 }
 
 /* WineD3D must identify the ICD bound to its probe DC, which can differ from
@@ -703,14 +749,22 @@ static BOOL
 IntPresentGpuSurface(HDC hdc,
                      HWND Window,
                      struct ICD_Data *IcdData,
-                     const WGL_PRESENTBUFFERS_CB *CallbackData)
+                     const WGL_PRESENTBUFFERS_CB *CallbackData,
+                     BOOL *Unavailable)
 {
     WGL_PRESENTBUFFERS PresentData;
     HANDLE SharedSurface = NULL;
     HRESULT Result;
 
+    if (Unavailable != NULL)
+        *Unavailable = FALSE;
     if (DwmDxGetWindowGpuSurface == NULL || DwmDxPublishWindowGpuSurface == NULL)
     {
+        if (Unavailable != NULL)
+        {
+            *Unavailable = TRUE;
+            return FALSE;
+        }
         IntReportDwmDxPresentFailure("gpu_callbacks", E_NOINTERFACE);
         return FALSE;
     }
@@ -720,6 +774,11 @@ IntPresentGpuSurface(HDC hdc,
         return TRUE;
     if (FAILED(Result) || SharedSurface == NULL)
     {
+        if (Unavailable != NULL)
+        {
+            *Unavailable = TRUE;
+            return FALSE;
+        }
         IntReportDwmDxPresentFailure("gpu_surface", Result);
         return FALSE;
     }
@@ -820,6 +879,16 @@ wglPresentBuffers(HDC hdc, WGL_PRESENTBUFFERS_CB *CallbackData)
         return wglPresentBuffersDirect(hdc, IcdData, CallbackData);
     }
 
+    /* The compositor takes a redirected window's frames from a texture the adapter's D3D driver shares with it;
+     * an OS-created surface only serves an adapter without one. */
+    {
+        BOOL GpuSurfaceUnavailable;
+        BOOL Presented = IntPresentGpuSurface(hdc, Window, IcdData, CallbackData, &GpuSurfaceUnavailable);
+
+        if (!GpuSurfaceUnavailable)
+            return Presented;
+    }
+
     SurfaceFlags = CallbackData->SyncType;
     if (ClientOrigin.x != WindowRect.left || ClientOrigin.y != WindowRect.top ||
         ClientRect.right != WindowRect.right - WindowRect.left ||
@@ -852,7 +921,7 @@ wglPresentBuffers(HDC hdc, WGL_PRESENTBUFFERS_CB *CallbackData)
     if (FAILED(Result))
     {
         if (Result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))
-            return IntPresentGpuSurface(hdc, Window, IcdData, CallbackData);
+            return IntPresentGpuSurface(hdc, Window, IcdData, CallbackData, NULL);
         IntReportDwmDxPresentFailure("get_surface", Result);
         if (Result == HRESULT_FROM_WIN32(ERROR_NOT_READY) ||
             Result == DWM_E_COMPOSITIONDISABLED)
@@ -1130,6 +1199,7 @@ struct ICD_Data* IntGetIcdData(
     WCHAR WddmDllName[MAX_PATH];
     DWORD WddmFlags = 0;
     BOOL WddmIcd = FALSE;
+    BOOL SoftwareIcd;
     LUID WddmLuid = {0, 0};
     BOOL (WINAPI *DrvValidateVersion)(DWORD);
     void (WINAPI *DrvSetCallbackProcs)(int nProcs, PROC* pProcs);
@@ -1208,7 +1278,9 @@ custom_end:
     {
         memset(&DrvInfo, 0, sizeof(DrvInfo));
         memset(WddmDllName, 0, sizeof(WddmDllName));
-        WddmIcd = IntGetWddmIcdInfo(hdc, &DrvInfo, WddmDllName, &WddmFlags,
+        SoftwareIcd = IntIsSoftwareIcdDc(hdc);
+        WddmIcd = !SoftwareIcd &&
+                  IntGetWddmIcdInfo(hdc, &DrvInfo, WddmDllName, &WddmFlags,
                                     &WddmLuid);
         if (WddmIcd)
         {
@@ -1221,7 +1293,7 @@ custom_end:
         {
             /* XPDM ICD discovery through the display driver's escape. */
             dwInput = OPENGL_GETINFO;
-            ret = ExtEscape(hdc, QUERYESCSUPPORT, sizeof(DWORD), (LPCSTR)&dwInput, 0, NULL);
+            ret = SoftwareIcd ? 0 : ExtEscape(hdc, QUERYESCSUPPORT, sizeof(DWORD), (LPCSTR)&dwInput, 0, NULL);
 
             if (ret > 0)
             {
@@ -1408,7 +1480,8 @@ custom_end:
     DrvSetCallbackProcs = (void*)GetProcAddress(data->hModule, "DrvSetCallbackProcs");
     if(DrvSetCallbackProcs)
     {
-        PROC callbacks[] = {
+        /* Drivers keep this pointer and call through it later, from their own threads */
+        static PROC callbacks[] = {
             (PROC)wglSetCurrentValue,
             (PROC)wglGetCurrentValue,
             (PROC)wglGetDHGLRC,

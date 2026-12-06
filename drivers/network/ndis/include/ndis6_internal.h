@@ -271,6 +271,8 @@ typedef struct _NDIS6_ADAPTER_EXT
     /* DMA adapter for AllocateCommonBuffer / scatter-gather. */
     struct _DMA_ADAPTER*            DmaAdapter;
     ULONG                           NumberOfMapRegisters;
+    BOOLEAN                         DmaAdapter64Bit;
+    LONG                            SharedMemoryBuffers;
 
     /* A3: SG DMA description the driver passed via
      * NdisMRegisterScatterGatherDma. We need ProcessSGListHandler +
@@ -281,6 +283,10 @@ typedef struct _NDIS6_ADAPTER_EXT
 
     BUS_INTERFACE_STANDARD          BusInterface;
     BOOLEAN                         BusInterfaceValid;
+
+    PCI_MSIX_TABLE_CONFIG_INTERFACE MsixInterface;
+    BOOLEAN                         MsixInterfaceValid;
+    EX_RUNDOWN_REF                  SharedMemoryRundown;
 
     /* NDIS-owned, zero-normalized offload descriptors. */
     PVOID                           OffloadHwPtr;
@@ -499,6 +505,14 @@ Ndis6DereferenceAdapterLifecycle(
 /* 60driver.c */
 VOID Ndis6DriverInit(VOID);
 
+/* 60nbl.c */
+VOID Ndis6InitializeNblLookasides(VOID);
+VOID Ndis6DeleteNblLookasides(VOID);
+
+/* 60thunk_rx.c */
+VOID Ndis6RxInitializeLookasides(VOID);
+VOID Ndis6RxDeleteLookasides(VOID);
+
 NDIS_STATUS
 Ndis6RegisterMiniportDriverInternal(
     _In_ PDRIVER_OBJECT DriverObject,
@@ -567,6 +581,11 @@ Ndis6ResetMiniportComplete(
     _In_ PLOGICAL_ADAPTER Adapter,
     _In_ NDIS_STATUS Status,
     _In_ BOOLEAN AddressingReset);
+
+VOID
+Ndis6IndicateResetStatus(
+    _In_ PLOGICAL_ADAPTER Adapter,
+    _In_ NDIS_STATUS StatusCode);
 
 VOID
 Ndis6FreePorts(
@@ -1063,6 +1082,9 @@ typedef struct _NDIS6_PROTOCOL_DRIVER_BLOCK
  *  and uses it for all subsequent operations on that binding (NdisOidRequest,
  *  NdisSendNetBufferLists, etc.).
  * ============================================================================ */
+/* TODO: INFO_NEEDED: NDIS_MAX_FRAME_TYPES_PER_OPEN; a longer list is not used as a receive hint */
+#define NDIS6_BINDING_FRAME_TYPES 8
+
 typedef struct _NDIS6_PROTOCOL_BINDING
 {
     ULONG                                   Signature;
@@ -1071,8 +1093,9 @@ typedef struct _NDIS6_PROTOCOL_BINDING
     PNDIS6_PROTOCOL_DRIVER_BLOCK            DriverBlock;
     PLOGICAL_ADAPTER                        Adapter;
     NDIS_HANDLE                             ProtocolBindingContext;
+    BOOLEAN                                 IsLegacyMiniport;
     /* Links this binding into the owning adapter's Ext->ProtocolBindingList
-     * (inserted by NdisOpenAdapterEx, removed by NdisCloseAdapterEx). */
+     * (or the legacy adapter's separate binding list). */
     LIST_ENTRY                              AdapterLink;
     /* D4: list of in-flight async OID requests issued by this protocol
      * binding. Each pending NdisOidRequest adds an entry; the matching
@@ -1082,9 +1105,18 @@ typedef struct _NDIS6_PROTOCOL_BINDING
     EX_RUNDOWN_REF                          RundownRef;
     volatile LONG                           Closing;
     volatile LONG                           State;
+    /* Frame types the protocol named at open, kept as a receive hint; none receives every frame */
+    ULONG                                   FrameTypeCount;
+    NET_FRAME_TYPE                          FrameTypes[NDIS6_BINDING_FRAME_TYPES];
 } NDIS6_PROTOCOL_BINDING, *PNDIS6_PROTOCOL_BINDING;
 
 #define NDIS6_PROTOCOL_BINDING_SIGNATURE 'bPNn'
+
+VOID Ndis6LegacySendNetBufferLists(PNDIS6_PROTOCOL_BINDING Binding,
+                                   PNET_BUFFER_LIST NetBufferLists,
+                                   NDIS_PORT_NUMBER PortNumber,
+                                   ULONG SendFlags,
+                                   ULONG SendCompleteFlags);
 
 #define NDIS6_PROTOCOL_STATE_PAUSED     0
 #define NDIS6_PROTOCOL_STATE_RESTARTING 1

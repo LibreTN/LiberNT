@@ -9,6 +9,21 @@
 
 #include "ccnt.h"
 
+
+static
+BOOLEAN
+CcNtAcquireForLazyWriteEx(
+    _In_ PCC_NT_MAP NtMap,
+    _In_ BOOLEAN Wait)
+{
+    ULONG OutFlags = 0;
+
+    if (NtMap->ExCallbacks.AcquireForLazyWriteEx == NULL)
+        return TRUE;
+    return NtMap->ExCallbacks.AcquireForLazyWriteEx(NtMap->LazyWriteContext, Wait ? 0 : CC_ACQUIRE_DONT_WAIT, &OutFlags);
+}
+
+
 typedef struct _CC_NT_DEFERRED_WRITE
 {
     LIST_ENTRY Link;
@@ -51,6 +66,7 @@ static KSPIN_LOCK CcNtDeferredLock;
 static LIST_ENTRY CcNtLazyWaiters;
 static KSPIN_LOCK CcNtLazyWaitLock;
 static BOOLEAN CcNtReady;
+static volatile LONG CcNtLazyScans;
 
 NTSTATUS
 CcNtFlushMap(
@@ -83,11 +99,13 @@ CcNtFlushMap(
 
     if (NT_SUCCESS(Status) && MaximumPages == ~0u)
         CcBcbCompleteFlush(&NtMap->Map, Offset, End, Generation);
+    else if (Flushed != 0)
+        CcBcbRetireWritten(&NtMap->Map, Generation);
 
     if (Flushed != 0)
     {
-        CcDataFlushes++;
-        CcDataPages += Flushed;
+        InterlockedIncrement((volatile LONG *)&CcDataFlushes);
+        InterlockedExchangeAdd((volatile LONG *)&CcDataPages, (LONG)Flushed);
     }
 
     if (PagesFlushed != NULL)
@@ -232,8 +250,8 @@ CcRosFlushDirtyPages(
 {
     ULONG Total = 0;
     ULONG Visited = 0;
-
-    UNREFERENCED_PARAMETER(Wait);
+    ULONG Scan = (ULONG)InterlockedIncrement(&CcNtLazyScans);
+    NTSTATUS FirstError = STATUS_SUCCESS;
 
     while (Total < Target && Visited++ < 256)
     {
@@ -243,12 +261,21 @@ CcRosFlushDirtyPages(
         if (NtMap == NULL)
             break;
 
+        if (ReadULongNoFence(&NtMap->LazyScan) == Scan)
+        {
+            CcNtDereferenceMap(NtMap);
+            break;
+        }
+
         KeEnterCriticalRegion();
         KeWaitForSingleObject(&NtMap->LazyWriteGate, Executive, KernelMode, FALSE, NULL);
-        if (NtMap->Callbacks.AcquireForLazyWrite == NULL ||
-            NtMap->Callbacks.AcquireForLazyWrite(NtMap->LazyWriteContext, Wait))
+        if (NtMap->ExCallbacksValid ? CcNtAcquireForLazyWriteEx(NtMap, Wait) :
+            (NtMap->Callbacks.AcquireForLazyWrite == NULL ||
+             NtMap->Callbacks.AcquireForLazyWrite(NtMap->LazyWriteContext, Wait)))
         {
-            CcNtFlushMap(NtMap, 0, (ULONG64)-1, Target - Total, &Flushed);
+            NTSTATUS Status = CcNtFlushMap(NtMap, 0, (ULONG64)-1, Target - Total, &Flushed);
+            if (!NT_SUCCESS(Status) && NT_SUCCESS(FirstError))
+                FirstError = Status;
 
             if (NtMap->Callbacks.ReleaseFromLazyWrite != NULL)
                 NtMap->Callbacks.ReleaseFromLazyWrite(NtMap->LazyWriteContext);
@@ -258,18 +285,20 @@ CcRosFlushDirtyPages(
 
         if (CalledFromLazy && Flushed != 0)
         {
-            CcLazyWriteIos++;
-            CcLazyWritePages += Flushed;
+            InterlockedIncrement((volatile LONG *)&CcLazyWriteIos);
+            InterlockedExchangeAdd((volatile LONG *)&CcLazyWritePages, (LONG)Flushed);
         }
 
         Total += Flushed;
+        if (Flushed == 0)
+            WriteULongNoFence(&NtMap->LazyScan, Scan);
         CcNtDereferenceMap(NtMap);
     }
 
     if (Count != NULL)
         *Count = Total;
 
-    return STATUS_SUCCESS;
+    return FirstError;
 }
 
 static
@@ -399,8 +428,9 @@ CcShutdownSystem(VOID)
     for (Round = 0; Round < 64; Round++)
     {
         ULONG Flushed = 0;
-
-        CcRosFlushDirtyPages(~0u, &Flushed, TRUE, FALSE);
+        NTSTATUS Status = CcRosFlushDirtyPages(~0u, &Flushed, TRUE, FALSE);
+        if (!NT_SUCCESS(Status))
+            DbgPrint("CC: shutdown writeback returned 0x%08lx after flushing %lu pages\n", Status, Flushed);
         if (Flushed == 0)
             break;
     }
@@ -426,6 +456,22 @@ CcNtQueryDirtyPages(
 
 VOID
 NTAPI
+CcNtQueryCachePages(
+    _Out_ PULONG MappedPages,
+    _Out_ PULONG MaximumPages)
+{
+    LONG64 Attached = CC_ATOMIC_READ64(&CcNtCache.AttachedViews);
+
+    if (Attached < 0)
+        Attached = 0;
+    /* FIXME: the pages an attached view covers, not the resident ones the cache
+     * has no per-view count of */
+    *MappedPages = (ULONG)((ULONG64)Attached * CC_VIEW_PAGES);
+    *MaximumPages = CcNtCache.ViewCount * CC_VIEW_PAGES;
+}
+
+VOID
+NTAPI
 CcNtSetDirtyPageThreshold(
     _In_ ULONG DirtyPageThreshold)
 {
@@ -434,6 +480,7 @@ CcNtSetDirtyPageThreshold(
 
 #ifdef KDBG
 #include <kdbg/kdb.h>
+
 
 BOOLEAN
 ExpKdbgExtFileCache(

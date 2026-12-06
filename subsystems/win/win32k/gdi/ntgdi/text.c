@@ -13,47 +13,6 @@
 #define NDEBUG
 #include <debug.h>
 
-/*
-   This is a hack. See CORE-1091.
-
-   It is needed because ReactOS does not support raster fonts now.
-   After Raster Font support is added, then it can be removed.
-   Find the current font's logfont for testing its lf.lfFaceName.
-
-   The ftGdiGetTextMetricsW function currently in ReactOS will always return a Truetype font
-   because we cannot yet handle raster fonts. So it will return flags
-   TMPF_VECTOR and TMPF_TRUETYPE, which can cause problems in edit boxes.
- */
-
-VOID FASTCALL
-IntTMWFixUp(
-   _In_ HDC hDC,
-   _Inout_ PTMW_INTERNAL ptm)
-{
-    LOGFONTW lf;
-    HFONT hCurrentFont;
-
-    hCurrentFont = NtGdiGetDCObject(hDC, GDI_OBJECT_TYPE_FONT);
-    GreGetObject(hCurrentFont, sizeof(LOGFONTW), &lf);
-
-    /* To compensate for the GetTextMetricsW call changing the PitchAndFamily
-     * to a TrueType one when we have a 'Raster' font as our input we filter
-     * out the problematic TrueType and Vector bits.
-     * Our list below checks for Raster Font Facenames. */
-    DPRINT("Font Facename is '%S'.\n", lf.lfFaceName);
-    if ((_wcsicmp(lf.lfFaceName, L"Courier") == 0) ||
-        (_wcsicmp(lf.lfFaceName, L"FixedSys") == 0) ||
-        (_wcsicmp(lf.lfFaceName, L"Helv") == 0) ||
-        (_wcsicmp(lf.lfFaceName, L"MS Sans Serif") == 0) ||
-        (_wcsicmp(lf.lfFaceName, L"MS Serif") == 0) ||
-        (_wcsicmp(lf.lfFaceName, L"System") == 0) ||
-        (_wcsicmp(lf.lfFaceName, L"Terminal") == 0) ||
-        (_wcsicmp(lf.lfFaceName, L"Tms Rmn") == 0))
-    {
-        ptm->TextMetric.tmPitchAndFamily &= ~(TMPF_TRUETYPE | TMPF_VECTOR);
-    }
-}
-
 /** Functions *****************************************************************/
 
 BOOL FASTCALL
@@ -194,7 +153,6 @@ GreGetTextMetricsW(
 {
    TMW_INTERNAL tmwi;
    if (!ftGdiGetTextMetricsW(hdc, &tmwi)) return FALSE;
-   IntTMWFixUp(hdc, &tmwi);
    *lptm = tmwi.TextMetric;
    return TRUE;
 }
@@ -558,23 +516,31 @@ NtGdiGetTextFaceW(
     DC_UnlockDc(Dc);
 
     TextObj = RealizeFontInit(hFont);
-    ASSERT(TextObj != NULL);
-    fLen = wcslen(TextObj->TextFace) + 1;
+    if (TextObj == NULL)
+    {
+        EngSetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    fLen = wcsnlen(TextObj->TextFace, LF_FACESIZE - 1) + 1;
 
     if (FaceName != NULL)
     {
+        WCHAR Face[LF_FACESIZE];
+
         Count = min(Count, fLen);
-        Status = MmCopyToCaller(FaceName, TextObj->TextFace, Count * sizeof(WCHAR));
+        RtlCopyMemory(Face, TextObj->TextFace, fLen * sizeof(WCHAR));
+        Face[fLen - 1] = UNICODE_NULL;
+        /* Terminate if we copied only part of the font name */
+        if (Count > 0 && Count < fLen)
+        {
+            Face[Count - 1] = UNICODE_NULL;
+        }
+        Status = MmCopyToCaller(FaceName, Face, Count * sizeof(WCHAR));
         if (!NT_SUCCESS(Status))
         {
             TEXTOBJ_UnlockText(TextObj);
             SetLastNtError(Status);
             return 0;
-        }
-        /* Terminate if we copied only part of the font name */
-        if (Count > 0 && Count < fLen)
-        {
-            FaceName[Count - 1] = '\0';
         }
         ret = Count;
     }
@@ -601,7 +567,6 @@ NtGdiGetTextMetricsW(
     {
         if (ftGdiGetTextMetricsW(hDC, &Tmwi))
         {
-            IntTMWFixUp(hDC, &Tmwi);
             _SEH2_TRY
             {
                 ProbeForWrite(pUnsafeTmwi, cj, 1);

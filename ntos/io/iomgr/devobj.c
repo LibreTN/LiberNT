@@ -108,7 +108,8 @@ IopGetDeviceAttachmentBase(
 NTSTATUS
 NTAPI
 IopReferenceDeviceObject(
-    IN PDEVICE_OBJECT DeviceObject)
+    IN PDEVICE_OBJECT DeviceObject,
+    IN POPEN_PACKET OpenPacket OPTIONAL)
 {
     PEXTENDED_DEVOBJ_EXTENSION Extension;
     KIRQL OldIrql;
@@ -126,7 +127,18 @@ IopReferenceDeviceObject(
         return STATUS_DELETE_PENDING;
     }
 
+    /* The check before the open ran unlocked; this one, under the lock of the increment, decides */
+    if (OpenPacket != NULL &&
+        (DeviceObject->Flags & DO_EXCLUSIVE) &&
+        DeviceObject->ReferenceCount != 0 &&
+        !OpenPacket->Override)
+    {
+        KeReleaseSpinLock(&IopDeviceTreeLock, OldIrql);
+        return STATUS_ACCESS_DENIED;
+    }
+
     DeviceObject->ReferenceCount++;
+    ASSERT(DeviceObject->ReferenceCount != 0);
 
     KeReleaseSpinLock(&IopDeviceTreeLock, OldIrql);
 
@@ -237,7 +249,7 @@ IopUnloadDevice(
     KeReleaseSpinLock(&IopDeviceTreeLock, OldIrql);
 
     /* Only the storage device owns its VPB; a volume device merely points at the one it was mounted on */
-    if (Vpb != NULL && DeviceObject->Vpb != NULL) IopReleaseStorageVpb(DeviceObject, Vpb);
+    if (Vpb != NULL && DeviceObject->Vpb != NULL) IopReleaseStorageVpb(DeviceObject);
 
     if (DeviceObject->Timer != NULL)
     {
@@ -285,7 +297,7 @@ IopDeleteDevice(
     }
 }
 
-BOOLEAN
+NTSTATUS
 IopCheckDeviceAndDriver(
     _In_ POPEN_PACKET OpenPacket,
     _In_ PDEVICE_OBJECT DeviceObject)
@@ -297,20 +309,20 @@ IopCheckDeviceAndDriver(
                                      DOE_REMOVE_PENDING |
                                      DOE_REMOVE_PROCESSED))
     {
-        return FALSE;
+        return STATUS_DELETE_PENDING;
     }
 
-    if (DeviceObject->DriverObject->Flags & DRVO_UNLOAD_INVOKED) return FALSE;
+    if (DeviceObject->DriverObject->Flags & DRVO_UNLOAD_INVOKED) return STATUS_DELETE_PENDING;
 
     if (OpenPacket != NULL &&
         (DeviceObject->Flags & DO_EXCLUSIVE) &&
         DeviceObject->ReferenceCount != 0 &&
         !OpenPacket->Override)
     {
-        return FALSE;
+        return STATUS_ACCESS_DENIED;
     }
 
-    return TRUE;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -781,7 +793,7 @@ IoDeleteDevice(
     KeReleaseSpinLock(&IopDeviceTreeLock, OldIrql);
 
     /* Only the storage device owns its VPB; a volume device merely points at the one it was mounted on */
-    if (Vpb != NULL && DeviceObject->Vpb != NULL) IopReleaseStorageVpb(DeviceObject, Vpb);
+    if (Vpb != NULL && DeviceObject->Vpb != NULL) IopReleaseStorageVpb(DeviceObject);
 
     if (DeviceObject->Timer != NULL)
     {
@@ -809,6 +821,45 @@ IoGetAttachedDevice(
     while (Top->AttachedDevice != NULL) Top = Top->AttachedDevice;
 
     return Top;
+}
+
+NTSTATUS
+NTAPI
+IoAdjustStackSizeForRedirection(
+    _In_ PDEVICE_OBJECT SourceDevice,
+    _In_ PDEVICE_OBJECT TargetDevice,
+    _Out_opt_ PCHAR SourceDeviceStackSizeIncrement)
+{
+    PDEVICE_OBJECT Device;
+    NTSTATUS Status = STATUS_SUCCESS;
+    CHAR Increment = 0;
+    KIRQL OldIrql;
+
+    KeAcquireSpinLock(&IopDeviceTreeLock, &OldIrql);
+    if (SourceDevice->StackSize < TargetDevice->StackSize)
+    {
+        Increment = (CHAR)(TargetDevice->StackSize - SourceDevice->StackSize);
+        if (IoGetAttachedDevice(SourceDevice)->StackSize + Increment >= 125)
+        {
+            Status = STATUS_INVALID_PARAMETER;
+        }
+        else
+        {
+            for (Device = IoGetAttachedDevice(SourceDevice);
+                 Device != SourceDevice;
+                 Device = IoGetDevObjExtension(Device)->AttachedTo)
+            {
+                ASSERT(Device != NULL);
+                Device->StackSize = (CCHAR)(Device->StackSize + Increment);
+            }
+            SourceDevice->StackSize = (CCHAR)(SourceDevice->StackSize + Increment);
+        }
+    }
+    KeReleaseSpinLock(&IopDeviceTreeLock, OldIrql);
+
+    if (NT_SUCCESS(Status) && SourceDeviceStackSizeIncrement != NULL)
+        *SourceDeviceStackSizeIncrement = Increment;
+    return Status;
 }
 
 PDEVICE_OBJECT
@@ -1185,8 +1236,8 @@ IoIsWdmVersionAvailable(
     _In_ UCHAR MajorVersion,
     _In_ UCHAR MinorVersion)
 {
-    if (MajorVersion < 1) return TRUE;
-    if (MajorVersion > 1) return FALSE;
+    if (MajorVersion < WDM_MAJORVERSION) return TRUE;
+    if (MajorVersion > WDM_MAJORVERSION) return FALSE;
 
-    return MinorVersion <= 0x30;
+    return MinorVersion <= WDM_MINORVERSION;
 }

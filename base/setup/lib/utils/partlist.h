@@ -289,6 +289,17 @@ BOOLEAN
 IsPartitionActive(
     IN PPARTENTRY PartEntry);
 
+typedef enum _BOOT_MANAGER_OWNER
+{
+    BootManagerNone,
+    BootManagerLiberNT,
+    BootManagerForeign
+} BOOT_MANAGER_OWNER;
+
+BOOT_MANAGER_OWNER
+GetPcatBootManagerOwner(
+    _In_ PCWSTR RootPath);
+
 PPARTLIST
 NTAPI
 CreatePartitionList(VOID);
@@ -367,6 +378,18 @@ GptDiskNeedsSystemPartitions(
 
 BOOLEAN
 NTAPI
+MbrDiskNeedsEfiPartition(
+    _In_ PDISKENTRY DiskEntry);
+
+BOOLEAN
+NTAPI
+CreateMbrEfiPartition(
+    _In_ PPARTLIST List,
+    _Inout_ PPARTENTRY* Region,
+    _Out_ PPARTENTRY* EfiPartition);
+
+BOOLEAN
+NTAPI
 CreateGptSystemPartitions(
     _In_ PPARTLIST List,
     _Inout_ PPARTENTRY* Region,
@@ -425,5 +448,10 @@ VOID
 SetMBRPartitionType(
     IN PPARTENTRY PartEntry,
     IN UCHAR PartitionType);
+
+VOID
+SetGptPartitionType(
+    _In_ PPARTENTRY PartEntry,
+    _In_ const GUID* PartitionType);
 
 /* EOF */

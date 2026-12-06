@@ -268,6 +268,15 @@ PsIsProtectedProcess(
     return (Process->Protection.Type != PsProtectedTypeNone);
 }
 
+PS_PROTECTION
+NTAPI
+PsGetProcessProtection(
+    _In_ PEPROCESS Process)
+{
+    ASSERT(Process != NULL);
+    return Process->Protection;
+}
+
 LOGICAL
 NTAPI
 PsIsProtectedProcessLight(
@@ -511,6 +520,29 @@ PsGetThreadTeb(
     _In_ PETHREAD Thread)
 {
     return Thread->Tcb.Teb;
+}
+
+BOOLEAN
+NTAPI
+PsSetCurrentThreadPrefetching(
+    _In_ BOOLEAN Prefetching)
+{
+    PETHREAD Thread = PsGetCurrentThread();
+    BOOLEAN Previous;
+
+    ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
+    Previous = (BOOLEAN)Thread->Prefetching;
+    Thread->Prefetching = (Prefetching != FALSE);
+    ASSERT(Thread->Prefetching == (Prefetching != FALSE));
+    return Previous;
+}
+
+BOOLEAN
+NTAPI
+PsIsCurrentThreadPrefetching(VOID)
+{
+    ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
+    return (BOOLEAN)PsGetCurrentThread()->Prefetching;
 }
 
 PVOID
@@ -1069,6 +1101,7 @@ PspSetExtendedMitigationPolicy(
     PAGED_CODE();
 
     if (Policy >= PSP_EXTENDED_POLICY_COUNT) return STATUS_INVALID_PARAMETER;
+    if (Policy == PSP_DEP_POLICY) return STATUS_NOT_SUPPORTED;
 
     Layout = &PspMitigationLayouts[Policy];
     if (Layout->RuntimeFlags == 0 || (Flags & ~((1UL << Layout->FlagCount) - 1)) != 0)
@@ -1289,6 +1322,7 @@ typedef struct _PSP_WS_WATCH
     KSPIN_LOCK SpinLock;
     ULONG Count;
     ULONG Lost;
+    BOOLEAN QueryInProgress;
     PSP_WS_WATCH_RECORD Records[PSP_WS_WATCH_RECORDS];
 } PSP_WS_WATCH, *PPSP_WS_WATCH;
 
@@ -1312,6 +1346,12 @@ PsWatchWorkingSet(
     if (Watch == NULL) return;
 
     KeAcquireSpinLock(&Watch->SpinLock, &OldIrql);
+
+    if (Watch->QueryInProgress)
+    {
+        KeReleaseSpinLock(&Watch->SpinLock, OldIrql);
+        return;
+    }
 
     if (Watch->Count < PSP_WS_WATCH_RECORDS)
     {
@@ -1384,7 +1424,6 @@ PspQueryWorkingSetWatch(
     _In_ BOOLEAN Extended)
 {
     PPSP_WS_WATCH Watch = (PPSP_WS_WATCH)Process->WorkingSetWatch;
-    PPSP_WS_WATCH_RECORD Records;
     ULONG RecordSize;
     ULONG Count;
     ULONG Lost;
@@ -1399,35 +1438,37 @@ PspQueryWorkingSetWatch(
 
     RecordSize = Extended ? sizeof(PSP_WS_WATCH_INFORMATION_EX) : sizeof(PROCESS_WS_WATCH_INFORMATION);
 
-    Records = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(Watch->Records), TAG_PS_WS_WATCH);
-    if (Records == NULL) return STATUS_INSUFFICIENT_RESOURCES;
-
     KeAcquireSpinLock(&Watch->SpinLock, &OldIrql);
+    if (Watch->QueryInProgress)
+    {
+        KeReleaseSpinLock(&Watch->SpinLock, OldIrql);
+        return STATUS_NO_MORE_ENTRIES;
+    }
+
     Count = Watch->Count;
     Lost = Watch->Lost;
-    RtlCopyMemory(Records, Watch->Records, Count * sizeof(PSP_WS_WATCH_RECORD));
-    KeReleaseSpinLock(&Watch->SpinLock, OldIrql);
-
+    ASSERT(Count <= PSP_WS_WATCH_RECORDS);
     *ReturnLength = (Count + 1) * RecordSize;
     if (Length < *ReturnLength)
     {
-        ExFreePoolWithTag(Records, TAG_PS_WS_WATCH);
+        KeReleaseSpinLock(&Watch->SpinLock, OldIrql);
         return STATUS_BUFFER_TOO_SMALL;
     }
 
-    Status = PspCopyWorkingSetWatch(Buffer, Length, Records, Count, Lost, Extended);
-    ExFreePoolWithTag(Records, TAG_PS_WS_WATCH);
-    if (!NT_SUCCESS(Status)) return Status;
-
-    KeAcquireSpinLock(&Watch->SpinLock, &OldIrql);
-    RtlMoveMemory(Watch->Records,
-                  &Watch->Records[Count],
-                  (Watch->Count - Count) * sizeof(PSP_WS_WATCH_RECORD));
-    Watch->Count -= Count;
-    Watch->Lost -= Lost;
+    Watch->QueryInProgress = TRUE;
     KeReleaseSpinLock(&Watch->SpinLock, OldIrql);
 
-    return STATUS_SUCCESS;
+    Status = PspCopyWorkingSetWatch(Buffer, Length, Watch->Records, Count, Lost, Extended);
+
+    KeAcquireSpinLock(&Watch->SpinLock, &OldIrql);
+    if (NT_SUCCESS(Status))
+    {
+        Watch->Count = 0;
+        Watch->Lost = 0;
+    }
+    Watch->QueryInProgress = FALSE;
+    KeReleaseSpinLock(&Watch->SpinLock, OldIrql);
+    return Status;
 }
 
 /*
@@ -1472,4 +1513,33 @@ PspSetWorkingSetWatch(
 
     Process->WriteWatch = TRUE;
     return STATUS_SUCCESS;
+}
+
+LONGLONG
+NTAPI
+PsGetThreadCreateTime(
+    _In_ PETHREAD Thread)
+{
+    ASSERT(Thread != NULL);
+    return Thread->CreateTime.QuadPart;
+}
+
+NTSTATUS
+NTAPI
+PsGetThreadExitStatus(
+    _In_ PETHREAD Thread)
+{
+    ASSERT(Thread != NULL);
+    return Thread->ExitStatus;
+}
+
+ULONG64
+NTAPI
+PsQueryTotalCycleTimeProcess(
+    _Inout_ PEPROCESS Process,
+    _Out_ PULONG64 CycleTimeStamp)
+{
+    ASSERT(Process != NULL);
+    ASSERT(CycleTimeStamp != NULL);
+    return KeQueryTotalCycleTimeProcess(&Process->Pcb, CycleTimeStamp);
 }

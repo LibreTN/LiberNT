@@ -45,65 +45,15 @@ GetFileModifyTime(LPCWSTR pFullPath, WCHAR * szTime, int szTimeSize)
 
 
 
-static UINT WINAPI
-DriverFilesCallback(IN PVOID Context,
-                              IN UINT Notification,
-                              IN UINT_PTR Param1,
-                              IN UINT_PTR Param2)
-{
-    LPCWSTR pFile;
-    LPWSTR pBuffer;
-    LPCWSTR pFullPath = (LPCWSTR)Param1;
-    WCHAR szVer[60];
-    LRESULT Length, fLength;
-    HWND * hDlgCtrls = (HWND *)Context;
-
-    if (wcsstr(pFullPath, L"\\DRIVERS\\"))
-    {
-        /* exclude files from drivers dir to have failsafe file version/date information */
-        return NO_ERROR;
-    }
-
-    pFile = wcsrchr(pFullPath, L'\\');
-    if (!pFile)
-       return NO_ERROR;
-
-    pFile++;
-    fLength = wcslen(pFile) + 1;
-
-    Length = SendMessageW(hDlgCtrls[0], WM_GETTEXTLENGTH, 0, 0) + 1;
-    pBuffer = HeapAlloc(GetProcessHeap(), 0, (Length + fLength) * sizeof(WCHAR));
-    if (!pBuffer)
-        return ERROR_OUTOFMEMORY;
-
-    Length = SendMessageW(hDlgCtrls[0], WM_GETTEXT, Length, (LPARAM)pBuffer);
-    if (Length)
-    {
-        pBuffer[Length++] = L',';
-    }
-    else
-    {
-        /* set file version */
-        if (GetFileVersion(pFullPath, szVer, sizeof(szVer)/sizeof(WCHAR)))
-            SendMessageW(hDlgCtrls[1], WM_SETTEXT, 0, (LPARAM)szVer);
-        /* set file time */
-        if (GetFileModifyTime(pFullPath, szVer, sizeof(szVer)/sizeof(WCHAR)))
-            SendMessageW(hDlgCtrls[2], WM_SETTEXT, 0, (LPARAM)szVer);
-    }
-
-    wcscpy(&pBuffer[Length], pFile);
-    SendMessageW(hDlgCtrls[0], WM_SETTEXT, 0, (LPARAM)pBuffer);
-    HeapFree(GetProcessHeap(), 0, pBuffer);
-    return NO_ERROR;
-}
-
 VOID
 EnumerateDrivers(PVOID Context, HDEVINFO hList, PSP_DEVINFO_DATA pInfoData)
 {
     HSPFILEQ hQueue;
     SP_DEVINSTALL_PARAMS DeviceInstallParams = {0};
     SP_DRVINFO_DATA DriverInfoData;
-    DWORD Result;
+    DRIVER_FILES Files;
+    HWND *hDlgCtrls = Context;
+    WCHAR szText[60];
 
     DeviceInstallParams.cbSize = sizeof(DeviceInstallParams);
     if (!SetupDiGetDeviceInstallParamsW(hList, pInfoData, &DeviceInstallParams))
@@ -152,7 +102,15 @@ EnumerateDrivers(PVOID Context, HDEVINFO hList, PSP_DEVINFO_DATA pInfoData)
 
 
     /* enumerate the driver files */
-    SetupScanFileQueueW(hQueue, SPQ_SCAN_USE_CALLBACK, NULL, DriverFilesCallback, Context, &Result);
+    if (CollectDriverFiles(hQueue, &Files))
+    {
+        if (GetFileVersion(Files.FirstPath, szText, ARRAYSIZE(szText)))
+            SendMessageW(hDlgCtrls[1], WM_SETTEXT, 0, (LPARAM)szText);
+        if (GetFileModifyTime(Files.FirstPath, szText, ARRAYSIZE(szText)))
+            SendMessageW(hDlgCtrls[2], WM_SETTEXT, 0, (LPARAM)szText);
+        SendMessageW(hDlgCtrls[0], WM_SETTEXT, 0, (LPARAM)Files.Text);
+        FreeDriverFiles(&Files);
+    }
     SetupCloseFileQueue(hQueue);
 }
 
@@ -388,14 +346,24 @@ DisplayPageWndProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
             switch(LOWORD(wParam))
             {
                 case IDC_BUTTON_TESTDD:
-                case IDC_BUTTON_TEST3D:
+                case IDC_BUTTON_TEST_D3D7:
+                case IDC_BUTTON_TEST_D3D8:
+                case IDC_BUTTON_TEST_D3D9:
+                case IDC_BUTTON_TEST_D3D10:
+                case IDC_BUTTON_TEST_D3D11:
+                case IDC_BUTTON_TEST_D3D12:
+                case IDC_BUTTON_TEST_GL1:
+                case IDC_BUTTON_TEST_GL3:
                     hMainDialog = GetAncestor(hDlg, GA_ROOT);
                     GetWindowRect(hMainDialog, &rect);
                     /* FIXME log result errors */
                     if (IDC_BUTTON_TESTDD == LOWORD(wParam))
-                        DDTests(&pDisplay->guid);
-                    else if (IDC_BUTTON_TEST3D == LOWORD(wParam))
-                        D3DTests(&pDisplay->guid);
+                    {
+                        D3DTestButton(hDlg, &pDisplay->guid, D3DTEST_API_DDRAW, LOWORD(wParam));
+                        D3DTestButton(hDlg, &pDisplay->guid, D3DTEST_API_DDRAW_FULLSCREEN, LOWORD(wParam));
+                    }
+                    else
+                        D3DTestButton(hDlg, &pDisplay->guid, LOWORD(wParam) - IDC_BUTTON_TEST_D3D7, LOWORD(wParam));
                     SetWindowPos(hMainDialog, NULL, rect.left, rect.top, rect.right, rect.bottom, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSIZE | SWP_NOZORDER);
                     break;
             }

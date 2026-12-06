@@ -136,6 +136,57 @@ TestBoundaryDescriptors(void)
 }
 
 static void
+TestEmptyLabelBoundary(void)
+{
+    static SID_IDENTIFIER_AUTHORITY MandatoryAuthority = {SECURITY_MANDATORY_LABEL_AUTHORITY};
+    struct
+    {
+        OBJECT_BOUNDARY_DESCRIPTOR Header;
+        OBJECT_BOUNDARY_ENTRY Entry;
+        ULONG Sid[FIELD_OFFSET(SID, SubAuthority) / sizeof(ULONG)];
+    } Boundary;
+    OBJECT_ATTRIBUTES Attributes;
+    HANDLE Namespace = NULL;
+    NTSTATUS Status;
+
+    RtlZeroMemory(&Boundary, sizeof(Boundary));
+    Boundary.Header.Version = OBJECT_BOUNDARY_DESCRIPTOR_VERSION;
+    Boundary.Header.Items = 1;
+    Boundary.Header.TotalSize = sizeof(Boundary);
+    Boundary.Entry.EntryType = OBNS_IL;
+    Boundary.Entry.EntrySize = sizeof(Boundary.Entry) + sizeof(Boundary.Sid);
+    RtlInitializeSid((PSID)Boundary.Sid, &MandatoryAuthority, 0);
+
+    InitializeObjectAttributes(&Attributes, NULL, 0, NULL, NULL);
+    Status = NtCreatePrivateNamespace(&Namespace, MAXIMUM_ALLOWED, &Attributes, &Boundary);
+    ok(Status == STATUS_SUCCESS, "integrity label without a sub-authority: 0x%lx\n", Status);
+    if (NT_SUCCESS(Status)) NtClose(Namespace);
+}
+
+static void
+TestAppContainerFlagBoundary(void)
+{
+    SID_IDENTIFIER_AUTHORITY WorldAuthority = {SECURITY_WORLD_SID_AUTHORITY};
+    HANDLE Boundary, Namespace;
+    PSID World = NULL;
+
+    Boundary = CreateBoundaryDescriptorW(BOUNDARY_NAME, CREATE_BOUNDARY_DESCRIPTOR_ADD_APPCONTAINER_SID);
+    ok(Boundary != NULL, "CreateBoundaryDescriptor with the AppContainer flag failed %lu\n", GetLastError());
+    if (!Boundary) return;
+    ok(AllocateAndInitializeSid(&WorldAuthority, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &World),
+       "world SID allocation failed %lu\n", GetLastError());
+    ok(AddSIDToBoundaryDescriptor(&Boundary, World), "AddSIDToBoundaryDescriptor failed %lu\n", GetLastError());
+
+    SetLastError(0xdeadbeef);
+    Namespace = CreatePrivateNamespaceW(NULL, Boundary, ALIAS_NAME);
+    ok(Namespace != NULL, "AppContainer flag outside an AppContainer: CreatePrivateNamespace failed %lu\n", GetLastError());
+    if (Namespace) ClosePrivateNamespace(Namespace, PRIVATE_NAMESPACE_FLAG_DESTROY);
+
+    DeleteBoundaryDescriptor(Boundary);
+    if (World) FreeSid(World);
+}
+
+static void
 TestNamespaceLifetime(void)
 {
     HANDLE Boundary, LookupBoundary, Namespace, Second, Opened, Event, Raw;
@@ -451,6 +502,8 @@ START_TEST(PrivateNamespace)
     if (SbxIsChild(Arguments, Count, "isolated")) ExitProcess(RunIsolatedChild());
 
     TestBoundaryDescriptors();
+    TestEmptyLabelBoundary();
+    TestAppContainerFlagBoundary();
     TestNamespaceLifetime();
     TestBoundaryEnforcement(TRUE);
     TestBoundaryEnforcement(FALSE);

@@ -597,6 +597,12 @@ HalpQueryAcpiResourceRequirements(
 
 BOOLEAN
 NTAPI
+HalpIsCmosRtcPresent(VOID);
+
+extern PHYSICAL_ADDRESS HalpHpetPhysicalAddress;
+
+BOOLEAN
+NTAPI
 HalpGetPmTimer(
     OUT PULONG Port,
     OUT PULONG Mask
@@ -712,29 +718,6 @@ HalpInitProcessor(
     IN PLOADER_PARAMETER_BLOCK LoaderBlock
 );
 
-#if defined(SARCH_PC98)
-BOOLEAN
-NTAPI
-HalpDismissIrq08(
-    _In_ KIRQL Irql,
-    _In_ ULONG Irq,
-    _Out_ PKIRQL OldIrql
-);
-
-BOOLEAN
-NTAPI
-HalpDismissIrq08Level(
-    _In_ KIRQL Irql,
-    _In_ ULONG Irq,
-    _Out_ PKIRQL OldIrql
-);
-
-VOID
-NTAPI
-HalpInitializeClockPc98(VOID);
-
-extern ULONG PIT_FREQUENCY;
-#endif /* SARCH_PC98 */
 
 VOID
 NTAPI
@@ -764,7 +747,7 @@ extern BOOLEAN HalBootViaEfi;
 #endif
 #endif
 
-extern BOOLEAN HalpNMIInProgress;
+extern volatile LONG HalpNMIInProgress;
 
 extern ADDRESS_USAGE HalpDefaultIoSpace;
 
@@ -774,7 +757,10 @@ extern PADDRESS_USAGE HalpAddressUsageList;
 
 extern LARGE_INTEGER HalpPerfCounter;
 
-extern KAFFINITY HalpActiveProcessors;
+#define HALP_SET_WORD_BITS ((ULONG)(sizeof(KAFFINITY) * 8))
+
+extern KAFFINITY HalpActiveProcessors[KE_MAXIMUM_GROUPS];
+extern BOOLEAN HalpProcessorsPastFirstWord;
 
 extern BOOLEAN HalDisableFirmwareMapper;
 extern PWCHAR HalHardwareIdString;
@@ -786,6 +772,12 @@ NTSTATUS
 HalpSecondaryQueryInformation(
     _In_ ULONG BufferSize,
     _Out_ PVOID Buffer,
+    _Out_opt_ PULONG ReturnedLength);
+
+NTSTATUS
+HalpQueryProfileSourceInformation(
+    _In_ ULONG BufferSize,
+    _Inout_ PVOID Buffer,
     _Out_opt_ PULONG ReturnedLength);
 
 NTSTATUS

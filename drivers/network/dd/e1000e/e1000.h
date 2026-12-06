@@ -26,7 +26,7 @@
  * debug.h (legacy NDIS_DbgPrint helper) that would otherwise win
  * the include search. */
 #define NDEBUG
-#include <reactos/debug.h>
+#include <libernt/debug.h>
 
 /* Include compatibility layer for missing NDIS 6.x APIs */
 #include "ndis6_compat.h"
@@ -34,7 +34,7 @@
 /* Include hardware definitions */
 #include "e1000hw.h"
 
-/* DPRINT/DPRINT1 already provided by <reactos/debug.h> above. The
+/* DPRINT/DPRINT1 already provided by <libernt/debug.h> above. The
  * legacy local debug.h (NDIS_DbgPrint helper) is intentionally not
  * included — it lives in drivers/network/dd/e1000/ for the NDIS 5.0
  * variant only. */
@@ -74,6 +74,7 @@
 #define E1000_LINK_SPEED_10MBPS    10000000ULL       /* 10 Mbps = 10,000,000 bps */
 #define E1000_LINK_SPEED_100MBPS   100000000ULL      /* 100 Mbps = 100,000,000 bps */
 #define E1000_LINK_SPEED_1GBPS     1000000000ULL     /* 1 Gbps = 1,000,000,000 bps */
+#define E1000_LINK_SPEED_2500MBPS  2500000000ULL
 
 /* ============================================================================
  * NDIS 6.x Object IDs for Registration
@@ -471,6 +472,8 @@ typedef struct _E1000_ADAPTER
     BOOLEAN                 IsPCIe;             /* PCIe vs PCI device */
     BOOLEAN                 HasFlash;           /* Has flash NVM */
     BOOLEAN                 IsPchLan;
+    BOOLEAN                 IsIgc;
+    BOOLEAN                 IgcMsix;
     BOOLEAN                 PchHalting;
     ULONG                   PchGeneration;
     ULONG                   PchPhyId;
@@ -623,9 +626,9 @@ typedef struct _E1000_ADAPTER
      * ITR values are in 256ns units for the hardware register.
      *
      * ItrSetting modes:
-     *   0=lowest_latency: ITR 5000 (~780 int/sec) - responsive for small packets
-     *   1=low_latency:    ITR 10000 (~390 int/sec) - balanced
-     *   2=bulk_latency:   ITR 20000 (~195 int/sec) - throughput optimized
+     *   0=lowest_latency: 70000 int/sec - responsive for small packets
+     *   1=low_latency:    20000 int/sec - balanced
+     *   2=bulk_latency:   4000 int/sec - throughput optimized
      *   3=dynamic:        Auto-adjust based on traffic patterns
      */
     ULONG                   CurrentItr;         /* Current ITR register value (256ns units) */
@@ -676,11 +679,30 @@ typedef struct _E1000_ADAPTER
  * Hardware Register Access Macros
  * ============================================================================ */
 
+FORCEINLINE
+ULONG
+E1000RegisterOffset(
+    _In_ BOOLEAN IsIgc,
+    _In_ ULONG Reg)
+{
+    if (!IsIgc)
+        return Reg;
+    switch (Reg)
+    {
+        case E1000_REG_ICR: return E1000_REG_IGC_ICR;
+        case E1000_REG_ICS: return E1000_REG_IGC_ICS;
+        case E1000_REG_IMS: return E1000_REG_IGC_IMS;
+        case E1000_REG_IMC: return E1000_REG_IGC_IMC;
+        case E1000_REG_IAM: return E1000_REG_IGC_IAM;
+        default: return Reg;
+    }
+}
+
 #define E1000_READ_REG(Adapter, Reg) \
-    READ_REGISTER_ULONG((PULONG)((Adapter)->IoBase + (Reg)))
+    READ_REGISTER_ULONG((PULONG)((Adapter)->IoBase + E1000RegisterOffset((Adapter)->IsIgc, (Reg))))
 
 #define E1000_WRITE_REG(Adapter, Reg, Value) \
-    WRITE_REGISTER_ULONG((PULONG)((Adapter)->IoBase + (Reg)), (Value))
+    WRITE_REGISTER_ULONG((PULONG)((Adapter)->IoBase + E1000RegisterOffset((Adapter)->IsIgc, (Reg))), (Value))
 
 #define E1000_READ_REG_ARRAY(Adapter, Reg, Index) \
     READ_REGISTER_ULONG((PULONG)((Adapter)->IoBase + (Reg) + ((Index) << 2)))
@@ -1010,5 +1032,6 @@ E1000IsAdapterStarted(
 }
 
 #include "pchlan.h"
+#include "igc.h"
 
 /* End of e1000.h */

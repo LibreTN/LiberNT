@@ -10,7 +10,8 @@
 #define NTFS_MUTABLE_BASIC_ATTRIBUTES \
     (FILE_PERM_READONLY | FILE_PERM_HIDDEN | FILE_PERM_SYSTEM | \
      FILE_PERM_ARCHIVE | FILE_PERM_NORMAL | FILE_PERM_TEMP | \
-     FILE_PERM_OFFLINE | FILE_PERM_NOT_INDXED)
+     FILE_PERM_OFFLINE | FILE_PERM_NOT_INDXED | FILE_PERM_PINNED | \
+     FILE_PERM_UNPINNED)
 
 NTSTATUS
 FileRecord::GetStandardInformationForUpdate(
@@ -92,6 +93,8 @@ FileRecord::GetBasicInformation(
         Standard->FilePermissions & ~(ULONG)FILE_PERM_NORMAL;
     if ((Information->FileAttributes & FILE_PERM_REPARSE_PT) && IsWofBacked())
         Information->FileAttributes &= ~NTFS_WOF_HIDDEN_ATTRIBUTES;
+    if (!(Information->FileAttributes & FILE_PERM_REPARSE_PT))
+        Information->FileAttributes &= ~(ULONG)FILE_PERM_EA;
     if (Header->Flags & FR_IS_DIRECTORY)
     {
         Information->FileAttributes |=
@@ -120,6 +123,12 @@ UINT32
 FileRecord::GetAutomaticTimestampMask() const
 {
     return AutomaticTimestampMask;
+}
+
+void
+FileRecord::DeferDirectoryTimes(_In_ BOOLEAN Defer)
+{
+    DirectoryTimesDeferred = Defer;
 }
 
 BOOLEAN
@@ -250,6 +259,8 @@ FileRecord::TouchDirectory()
     }
     if (DiskVolume->IsReadOnly)
         return STATUS_ACCESS_DENIED;
+    if (DirectoryTimesDeferred)
+        return STATUS_SUCCESS;
 
     Status = GetStandardInformationForUpdate(
         &Attribute,

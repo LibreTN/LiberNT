@@ -197,7 +197,6 @@ list(APPEND ACPI_SOURCE
     busmgr/button.c
     busmgr/ec.c
     busmgr/fan.c
-    busmgr/thermal.c
     busmgr/power.c
     busmgr/acpi_pci_routing.c
     busmgr/pci_root.c
@@ -216,6 +215,7 @@ list(APPEND ACPI_SOURCE
     thermal.c
     wake.c
     buspdo.c
+    procids.c
     main.c)
 
 # Note: acpi.sys no longer exports functions.

@@ -9,6 +9,7 @@
 #include <arc/loaderblk.h>
 #include <drivers/bootvid/framebuf.h>
 #include <EdidActive.h>
+#include <PciIo.h>
 #include <SystemResourceTable.h>
 #include <loader_firmware.h>
 #include <loader_framebuffer.h>
@@ -22,6 +23,8 @@
 #define FW_GOP_TRANSFORM_VERSION        1
 #define FW_GOP_TRANSFORM_FIXED_SCANOUT  0x00000001
 
+#define FW_SCAN_LINE_CANDIDATES 8
+
 typedef struct _FW_GOP_TRANSFORM
 {
     UINT32 Size;
@@ -34,6 +37,10 @@ typedef struct _FW_GOP_TRANSFORM
 } FW_GOP_TRANSFORM, *PFW_GOP_TRANSFORM;
 
 const USHORT FwApplicationSubsystem = IMAGE_SUBSYSTEM_EFI_APPLICATION;
+/* UEFI 2.10 section 2.1.1: 32-bit ARM applications carry the Thumb mixed machine type. */
+const BOOLEAN FwUefiFirmware = TRUE;
+const USHORT FwApplicationMachine = (IMAGE_FILE_MACHINE_NATIVE == IMAGE_FILE_MACHINE_ARMNT) ?
+                                    IMAGE_FILE_MACHINE_THUMB : IMAGE_FILE_MACHINE_NATIVE;
 
 static EFI_GUID FwAcpi20Guid = EFI_ACPI_20_TABLE_GUID;
 static EFI_GUID FwAcpi10Guid = ACPI_10_TABLE_GUID;
@@ -42,6 +49,7 @@ static EFI_GUID FwSmbiosGuid = SMBIOS_TABLE_GUID;
 static EFI_GUID FwGraphicsOutputGuid = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
 static EFI_GUID FwLoadedImageProtocolGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
 static EFI_GUID FwDevicePathGuid = EFI_DEVICE_PATH_PROTOCOL_GUID;
+static EFI_GUID FwPciIoGuid = EFI_PCI_IO_PROTOCOL_GUID;
 static EFI_GUID FwEdidActiveGuid = EFI_EDID_ACTIVE_PROTOCOL_GUID;
 static EFI_GUID FwSystemResourceTableGuid = EFI_SYSTEM_RESOURCE_TABLE_GUID;
 static EFI_GUID FwGraphicsOutputTransformGuid =
@@ -158,12 +166,145 @@ FwGetGopTransform(
     return Transform;
 }
 
+static
+VOID
+FwGetGopPciLocation(
+    _In_ EFI_GRAPHICS_OUTPUT_PROTOCOL* ConsoleGop,
+    _Inout_ PCM_FRAMEBUF_DEVICE_DATA Data)
+{
+    EFI_BOOT_SERVICES* BootServices = GlobalSystemTable->BootServices;
+    EFI_GRAPHICS_OUTPUT_PROTOCOL* HandleGop;
+    EFI_DEVICE_PATH_PROTOCOL* Path;
+    EFI_PCI_IO_PROTOCOL* PciIo;
+    EFI_HANDLE PciHandle;
+    EFI_HANDLE* Handles = NULL;
+    UINTN HandleCount = 0;
+    UINTN Segment, Bus, Device, Function;
+    UINTN i;
+
+    ASSERT(Data->PciLocationValid == 0);
+
+    if (EFI_ERROR(BootServices->LocateHandleBuffer(ByProtocol,
+                                                   &FwGraphicsOutputGuid,
+                                                   NULL,
+                                                   &HandleCount,
+                                                   &Handles)) ||
+        !Handles)
+    {
+        return;
+    }
+
+    for (i = 0; i < HandleCount; i++)
+    {
+        HandleGop = NULL;
+        if (EFI_ERROR(BootServices->HandleProtocol(Handles[i], &FwGraphicsOutputGuid, (VOID**)&HandleGop)) ||
+            HandleGop != ConsoleGop)
+        {
+            continue;
+        }
+
+        Path = NULL;
+        PciIo = NULL;
+        if (EFI_ERROR(BootServices->HandleProtocol(Handles[i], &FwDevicePathGuid, (VOID**)&Path)) ||
+            !Path ||
+            EFI_ERROR(BootServices->LocateDevicePath(&FwPciIoGuid, &Path, &PciHandle)) ||
+            EFI_ERROR(BootServices->HandleProtocol(PciHandle, &FwPciIoGuid, (VOID**)&PciIo)) ||
+            !PciIo ||
+            EFI_ERROR(PciIo->GetLocation(PciIo, &Segment, &Bus, &Device, &Function)) ||
+            Segment > 0xFFFF ||
+            Bus > 0xFF ||
+            Device > 31 ||
+            Function > 7)
+        {
+            break;
+        }
+
+        Data->PciSegment = (ULONG)Segment;
+        Data->PciBus = (ULONG)Bus;
+        Data->PciDevice = (ULONG)Device;
+        Data->PciFunction = (ULONG)Function;
+        Data->PciLocationValid = TRUE;
+        break;
+    }
+
+    BootServices->FreePool(Handles);
+}
+
+static
+UINT32
+FwMeasureScanLine(
+    _In_ EFI_GRAPHICS_OUTPUT_PROTOCOL* Gop,
+    _In_ PCM_FRAMEBUF_DEVICE_DATA Data)
+{
+    EFI_GRAPHICS_OUTPUT_MODE_INFORMATION* Info = Gop->Mode->Info;
+    volatile ULONG* FrameBuffer = (volatile ULONG*)(ULONG_PTR)Gop->Mode->FrameBufferBase;
+    EFI_GRAPHICS_OUTPUT_BLT_PIXEL Saved, Magenta = {0xFF, 0x00, 0xFF, 0x00}, Green = {0x00, 0xFF, 0x00, 0x00};
+    ULONG MagentaBits = Data->PixelMasks.RedMask | Data->PixelMasks.BlueMask;
+    ULONG GreenBits = Data->PixelMasks.GreenMask;
+    ULONG ColorBits = MagentaBits | GreenBits;
+    ULONGLONG Last;
+    UINT32 Candidates[FW_SCAN_LINE_CANDIDATES];
+    UINT32 Count = 0, Kept = 0, ScanLine = 0, Candidate, i;
+
+    if ((ULONGLONG)Info->PixelsPerScanLine * Info->VerticalResolution * sizeof(ULONG) == Gop->Mode->FrameBufferSize ||
+        Info->VerticalResolution < 2 ||
+        (ULONGLONG)Info->HorizontalResolution * Info->VerticalResolution * sizeof(ULONG) > Gop->Mode->FrameBufferSize ||
+        (MagentaBits & GreenBits) != 0 ||
+        MagentaBits == 0 ||
+        GreenBits == 0)
+    {
+        return Info->PixelsPerScanLine;
+    }
+
+    Last = (Gop->Mode->FrameBufferSize - (ULONGLONG)Info->HorizontalResolution * sizeof(ULONG)) /
+           ((ULONGLONG)(Info->VerticalResolution - 1) * sizeof(ULONG));
+    ASSERT(Last >= Info->HorizontalResolution && Last <= MAXULONG / sizeof(ULONG));
+
+    if (EFI_ERROR(Gop->Blt(Gop, &Saved, EfiBltVideoToBltBuffer, 0, 1, 0, 0, 1, 1, 0)))
+        return Info->PixelsPerScanLine;
+
+    if (!EFI_ERROR(Gop->Blt(Gop, &Magenta, EfiBltBufferToVideo, 0, 0, 0, 1, 1, 1, 0)))
+    {
+        MemoryBarrier();
+        for (Candidate = Info->HorizontalResolution; Candidate <= Last; Candidate++)
+        {
+            if ((FrameBuffer[Candidate] & ColorBits) != MagentaBits)
+                continue;
+
+            if (Count == FW_SCAN_LINE_CANDIDATES)
+            {
+                Count = 0;
+                break;
+            }
+            Candidates[Count++] = Candidate;
+        }
+    }
+
+    if (Count != 0 && !EFI_ERROR(Gop->Blt(Gop, &Green, EfiBltBufferToVideo, 0, 0, 0, 1, 1, 1, 0)))
+    {
+        MemoryBarrier();
+        for (i = 0; i < Count; i++)
+        {
+            if ((FrameBuffer[Candidates[i]] & ColorBits) == GreenBits)
+            {
+                ScanLine = Candidates[i];
+                Kept++;
+            }
+        }
+    }
+
+    Gop->Blt(Gop, &Saved, EfiBltBufferToVideo, 0, 0, 0, 1, 1, 1, 0);
+
+    return (Kept == 1) ? ScanLine : Info->PixelsPerScanLine;
+}
+
 BOOLEAN
 FwGetFrameBuffer(
     _Out_ PCM_FRAMEBUF_DEVICE_DATA Data,
     _Out_ PULONGLONG Base,
     _Out_ PULONG Size)
 {
+    EFI_GRAPHICS_OUTPUT_PROTOCOL* ConsoleGop;
     EFI_GRAPHICS_OUTPUT_PROTOCOL* Gop;
     EFI_GRAPHICS_OUTPUT_MODE_INFORMATION* Info;
     PFW_GOP_TRANSFORM Transform;
@@ -177,6 +318,7 @@ FwGetFrameBuffer(
         return FALSE;
     }
 
+    ConsoleGop = Gop;
     Transform = FwGetGopTransform(Gop);
     if (Transform)
         Gop = Transform->LinearGop;
@@ -222,7 +364,7 @@ FwGetFrameBuffer(
 
     Data->ScreenWidth = Info->HorizontalResolution;
     Data->ScreenHeight = Info->VerticalResolution;
-    Data->PixelsPerScanLine = Info->PixelsPerScanLine;
+    Data->PixelsPerScanLine = FwMeasureScanLine(Gop, Data);
     Data->BitsPerPixel = FW_COLOR_BITS;
     Data->LogicalWidth = Info->HorizontalResolution;
     Data->LogicalHeight = Info->VerticalResolution;
@@ -239,7 +381,7 @@ FwGetFrameBuffer(
             return FALSE;
         }
 
-        if ((ULONGLONG)Info->VerticalResolution * Info->PixelsPerScanLine * (FW_COLOR_BITS / 8) > Gop->Mode->FrameBufferSize)
+        if ((ULONGLONG)Info->VerticalResolution * Data->PixelsPerScanLine * (FW_COLOR_BITS / 8) > Gop->Mode->FrameBufferSize)
             return FALSE;
 
         Data->TransformFlags = (Transform->Flags & FW_GOP_TRANSFORM_FIXED_SCANOUT) ? LOADER_PARAMETER_FRAMEBUFFER_FLAG_FIXED_SCANOUT : 0;
@@ -247,6 +389,8 @@ FwGetFrameBuffer(
         Data->LogicalWidth = Transform->LogicalWidth;
         Data->LogicalHeight = Transform->LogicalHeight;
     }
+
+    FwGetGopPciLocation(ConsoleGop, Data);
 
     *Base = Gop->Mode->FrameBufferBase;
     *Size = (ULONG)Gop->Mode->FrameBufferSize;
@@ -333,21 +477,102 @@ FwGetBootPartition(
     return FALSE;
 }
 
+EFI_DEVICE_PATH_PROTOCOL*
+UefiFileDevicePath(
+    _In_ EFI_HANDLE Device,
+    _In_z_ PCWSTR Path)
+{
+    EFI_DEVICE_PATH_PROTOCOL *DevicePath, *Node, *FilePath;
+    UINTN DeviceSize, NodeSize, Length;
+    UINT8 *Buffer;
+
+    if (EFI_ERROR(GlobalSystemTable->BootServices->HandleProtocol(
+            Device, &FwDevicePathGuid, (VOID **)&DevicePath)))
+    {
+        return NULL;
+    }
+
+    for (Node = DevicePath; !IsDevicePathEnd(Node); Node = NextDevicePathNode(Node))
+        ;
+    DeviceSize = (UINT8 *)Node - (UINT8 *)DevicePath;
+    for (Length = 0; Path[Length] != 0; Length++)
+        ;
+    NodeSize = sizeof(EFI_DEVICE_PATH_PROTOCOL) + (Length + 1) * sizeof(CHAR16);
+    if (NodeSize > 0xFFFF ||
+        EFI_ERROR(GlobalSystemTable->BootServices->AllocatePool(
+            EfiLoaderData, DeviceSize + NodeSize + sizeof(EFI_DEVICE_PATH_PROTOCOL), (VOID **)&Buffer)))
+    {
+        return NULL;
+    }
+
+    RtlCopyMemory(Buffer, DevicePath, DeviceSize);
+    FilePath = (EFI_DEVICE_PATH_PROTOCOL *)(Buffer + DeviceSize);
+    FilePath->Type = MEDIA_DEVICE_PATH;
+    FilePath->SubType = MEDIA_FILEPATH_DP;
+    FilePath->Length[0] = (UINT8)NodeSize;
+    FilePath->Length[1] = (UINT8)(NodeSize >> 8);
+    RtlCopyMemory(FilePath + 1, Path, (Length + 1) * sizeof(CHAR16));
+    Node = (EFI_DEVICE_PATH_PROTOCOL *)(Buffer + DeviceSize + NodeSize);
+    Node->Type = END_DEVICE_PATH_TYPE;
+    Node->SubType = END_ENTIRE_DEVICE_PATH_SUBTYPE;
+    Node->Length[0] = sizeof(EFI_DEVICE_PATH_PROTOCOL);
+    Node->Length[1] = 0;
+    return (EFI_DEVICE_PATH_PROTOCOL *)Buffer;
+}
+
+EFI_STATUS
+UefiLoadImage(
+    _In_opt_ EFI_DEVICE_PATH_PROTOCOL* DevicePath,
+    _In_reads_bytes_opt_(Size) PVOID Image,
+    _In_ UINTN Size,
+    _Out_ EFI_HANDLE* Handle)
+{
+    EFI_BOOT_SERVICES* BootServices = GlobalSystemTable->BootServices;
+    EFI_HANDLE Loaded = NULL;
+    EFI_STATUS Status;
+
+    *Handle = NULL;
+    Status = BootServices->LoadImage(FALSE, GlobalImageHandle, DevicePath, Image, Size, &Loaded);
+    if (Status == EFI_SECURITY_VIOLATION && Loaded)
+        BootServices->UnloadImage(Loaded);
+    if (Status == EFI_SECURITY_VIOLATION || Status == EFI_ACCESS_DENIED)
+    {
+        FwPrint(L"Secure Boot does not allow this image to run.\r\n");
+        return Status;
+    }
+
+    if (!EFI_ERROR(Status))
+    {
+        ASSERT(Loaded != NULL);
+        *Handle = Loaded;
+    }
+    return Status;
+}
+
 BOOLEAN
 FwStartImage(
+    _In_z_ PCWSTR Path,
     _In_reads_bytes_(Size) PVOID Image,
     _In_ ULONG Size,
     _In_ PCWSTR LoadOptions,
     _Out_ PBOOLEAN Cancelled)
 {
     EFI_BOOT_SERVICES* BootServices = GlobalSystemTable->BootServices;
+    EFI_DEVICE_PATH_PROTOCOL* FilePath = NULL;
     EFI_LOADED_IMAGE_PROTOCOL* LoadedImage;
-    EFI_HANDLE Handle;
+    EFI_HANDLE BootDevice, Handle;
     EFI_STATUS Status;
 
     *Cancelled = FALSE;
 
-    if (EFI_ERROR(BootServices->LoadImage(FALSE, GlobalImageHandle, NULL, Image, Size, &Handle)))
+    /* Secure Boot refuses a buffer image without a device path; naming it on the boot device keeps that the image's device */
+    BootDevice = FwGetBootDeviceHandle();
+    if (BootDevice)
+        FilePath = UefiFileDevicePath(BootDevice, Path);
+    Status = UefiLoadImage(FilePath, Image, Size, &Handle);
+    if (FilePath)
+        BootServices->FreePool(FilePath);
+    if (EFI_ERROR(Status))
         return FALSE;
 
     if (EFI_ERROR(BootServices->HandleProtocol(Handle,
@@ -418,12 +643,7 @@ FwStartFirmwareApplication(
     Node->Length[0] = sizeof(EFI_DEVICE_PATH_PROTOCOL);
     Node->Length[1] = 0;
 
-    if (EFI_ERROR(BootServices->LoadImage(FALSE,
-                                          GlobalImageHandle,
-                                          (EFI_DEVICE_PATH_PROTOCOL*)Buffer,
-                                          NULL,
-                                          0,
-                                          &Handle)))
+    if (EFI_ERROR(UefiLoadImage((EFI_DEVICE_PATH_PROTOCOL*)Buffer, NULL, 0, &Handle)))
     {
         FwFree(Buffer);
         return FALSE;

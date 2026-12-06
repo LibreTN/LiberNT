@@ -23,8 +23,8 @@
 #include <usbdlib.h>
 #include <usbuser.h>
 #include <drivers/usbport/usbmport.h>
-#include <reactos/drivers/dumpstor.h>
-#include <reactos/drivers/usbcapability.h>
+#include <libernt/drivers/dumpstor.h>
+#include <libernt/drivers/usbcapability.h>
 
 #if DBG
 #define USBPORT_LOG_IRQL(Tag)                                                      \
@@ -86,7 +86,14 @@ USBPORT_FreePoolWithTagDbg(
 #define USBPORT_DMA_DIRECTION_FROM_DEVICE 1
 #define USBPORT_DMA_DIRECTION_TO_DEVICE   2
 
+/* USB 2.0 9.2.6.4: a control request with a data stage completes within
+ * 5 s, so a device silent past that is out of specification. */
+#define USBPORT_CONTROL_TRANSFER_TIMEOUT 5000
+
 #define USB_PORT_TAG 'pbsu'
+
+#define USBPORT_INTEGRATED_TT_HUB_ADDRESS 0
+
 /* Highest URB function code we recognize (Win8+ stream/chained MDL included). */
 #define URB_FUNCTION_MAX 0x38
 #define USBPORT_DEFAULT_ISOCH_PATH_DELAY_MS 1
@@ -621,6 +628,7 @@ typedef struct _USBPORT_DUMP_CONTEXT {
   USBD_STATUS TransferStatus;
   ULONG CompletedLength;
   BOOLEAN TransferPending;
+  BOOLEAN TransferHeld;
   ULONG StashLength;
   UCHAR Stash[ROS_USB_KEYBOARD_BOOT_REPORT_SIZE];
 } USBPORT_DUMP_CONTEXT, *PUSBPORT_DUMP_CONTEXT;
@@ -1259,6 +1267,13 @@ USBPORT_Initialize20Hub(
   IN PUSBPORT_DEVICE_HANDLE HubDeviceHandle,
   IN ULONG TtCount);
 
+NTSTATUS
+NTAPI
+USBPORT_InitializeRootHubTts(
+  IN PDEVICE_OBJECT FdoDevice,
+  IN PUSBPORT_DEVICE_HANDLE RootHubDeviceHandle,
+  IN ULONG NumberOfPorts);
+
 /* endpoint.c */
 NTSTATUS
 NTAPI
@@ -1412,6 +1427,8 @@ USBPORT_PdoInternalDeviceControl(
   IN PIRP Irp);
 
 VOID USBPORT_FreeDumpContext(_In_opt_ PUSBPORT_DUMP_CONTEXT DumpContext);
+VOID USBPORT_DetachDumpEndpoint(_Inout_opt_ PUSBPORT_DUMP_CONTEXT DumpContext, _In_ PUSBPORT_ENDPOINT Endpoint);
+VOID USBPORT_RetargetDumpContext(_Inout_opt_ PUSBPORT_DUMP_CONTEXT DumpContext, _In_ PUSBPORT_DEVICE_HANDLE OldDeviceHandle, _In_opt_ PUSBPORT_DEVICE_HANDLE NewDeviceHandle);
 
 NTSTATUS
 NTAPI
@@ -1513,11 +1530,6 @@ USBPORT_ArmHcWake(
 VOID
 NTAPI
 USBPORT_DisarmHcWake(
-  IN PDEVICE_OBJECT FdoDevice);
-
-VOID
-NTAPI
-USBPORT_DoSetPowerD0(
   IN PDEVICE_OBJECT FdoDevice);
 
 VOID

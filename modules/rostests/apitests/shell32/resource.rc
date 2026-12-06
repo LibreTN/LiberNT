@@ -4,9 +4,17 @@
 
 LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
 
+#include <libernt/manifest_dll.rc>
+
 1 ICON "1.ico"
 2 RCDATA "ROS.ico"
 3 RCDATA "sysicon.ico"
+
+STRINGTABLE
+{
+    100, "LiberNT test type"
+    101, "LiberNT test type with a name that is longer than forty characters"
+}
 
 SHLIMIT DIALOG 0, 0, 122, 84
 CAPTION "SHLIMIT"

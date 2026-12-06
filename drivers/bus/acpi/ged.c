@@ -6,7 +6,7 @@
  */
 
 #include "precomp.h"
-#include <reactos/hal/msi.h>
+#include <libernt/hal/msi.h>
 
 #define NDEBUG
 #include <debug.h>
@@ -85,6 +85,8 @@ GedDpc(
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
 
     ExQueueWorkItem(&Event->WorkItem, CriticalWorkQueue);
 }

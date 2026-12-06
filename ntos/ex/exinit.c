@@ -5,12 +5,16 @@
  * COPYRIGHT:   Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
  */
 
+#ifdef KERNEL_KCSAN
+#include <ksan/ksan.h>
+#endif
 #include <ntoskrnl.h>
+#include <internal/kdlink.h>
 #include <ntos/inbv/logo.h>
-#include <reactos/smpdbg.h>
+#include <libernt/smpdbg.h>
 #define NDEBUG
 #include <debug.h>
-#include <reactos/buildno.h>
+#include <libernt/buildno.h>
 
 /* GLOBALS ********************************************************************/
 
@@ -70,21 +74,6 @@ ULONG NtInitialUserProcessBufferType = REG_SZ;
 #define EXP_SAFEBOOT_MINIMAL  1
 #define EXP_SAFEBOOT_NETWORK  2
 #define EXP_SAFEBOOT_DSREPAIR 3
-
-/*
- * The first thing of its own the executive does on each processor, and the
- * last: an architecture may have work to do once the HAL has had its turn, and
- * every architecture is asked whether it has, so no caller has to know.
- */
-CODE_SEG("INIT")
-VOID
-NTAPI
-ExArchPostHalInitSystemPhase0(VOID);
-
-CODE_SEG("INIT")
-VOID
-NTAPI
-ExArchPostHalInitSystemPhase1(VOID);
 
 CODE_SEG("INIT")
 VOID
@@ -217,6 +206,12 @@ ExpReadLoadOptions(
     if (ExpFindLoadOption(Options, "NOGUIBOOT") != NULL)
     {
         DPRINT("Boot without a graphical screen requested\n");
+    }
+
+    Value = ExpFindLoadOption(Options, "GROUPSIZE=");
+    if (Value != NULL)
+    {
+        KeSetMaximumGroupSize((ULONG)atol(Value));
     }
 
     Value = ExpFindLoadOption(Options, "BURNMEMORY=");
@@ -410,11 +405,11 @@ VOID
 ExpInitializeImageNumbers(
     _In_ PLOADER_PARAMETER_BLOCK LoaderBlock)
 {
-    PLDR_DATA_TABLE_ENTRY Kernel;
+    PKLDR_DATA_TABLE_ENTRY Kernel;
     PIMAGE_NT_HEADERS Headers;
 
     Kernel = CONTAINING_RECORD(LoaderBlock->LoadOrderListHead.Flink,
-                               LDR_DATA_TABLE_ENTRY,
+                               KLDR_DATA_TABLE_ENTRY,
                                InLoadOrderLinks);
 
     Headers = RtlImageNtHeader(Kernel->DllBase);
@@ -963,6 +958,7 @@ ExpInitializeExecutive(
     {
         KeBugCheck(PHASE0_INITIALIZATION_FAILED);
     }
+    KiArchBootMark(BootMarkNls);
     ExpInitializeSystemRoot(LoaderBlock);
     ExpInitializeImageNumbers(LoaderBlock);
 
@@ -985,7 +981,9 @@ ExpInitializeExecutive(
     ExpTickCountMultiplier = ExComputeTickCountMultiplier(KeMaximumIncrement);
     SharedUserData->TickCountMultiplier = ExpTickCountMultiplier;
 
+    KiArchBootMark(BootMarkHal);
     ExArchPostHalInitSystemPhase0();
+    KiArchBootMark(BootMarkPostHal);
 
     /*
      * The locks, handle tables and resources everything else reaches for come
@@ -1001,10 +999,12 @@ ExpInitializeExecutive(
         KeBugCheck(PHASE0_INITIALIZATION_FAILED);
     }
 
+    KiArchBootMark(BootMarkEarlyMemory);
     ExpInitLookasideLists();
     ExInitPoolLookasidePointers();
 
     KdInitSystem(0, LoaderBlock);
+    KiArchBootMark(BootMarkPoolLists);
 
     if (!MmInitSystem(0, LoaderBlock))
     {
@@ -1012,6 +1012,7 @@ ExpInitializeExecutive(
     }
 
     /* TODO: the images the loader brought are not announced to the debugger, nor checked for multiprocessor use */
+    KiArchBootMark(BootMarkMemory);
     KiInitializeBugCheck();
 
     /* What the registry holds for the kernel is read from the hive the loader left in memory */
@@ -1025,26 +1026,31 @@ ExpInitializeExecutive(
         KeBugCheck(OBJECT_INITIALIZATION_FAILED);
     }
 
+    KiArchBootMark(BootMarkObjects);
     if (!ExInitSystem())
     {
         KeBugCheck(PHASE0_INITIALIZATION_FAILED);
     }
 
+    KiArchBootMark(BootMarkExecutive);
     if (!SeInitSystem())
     {
         KeBugCheck(SECURITY_INITIALIZATION_FAILED);
     }
 
+    KiArchBootMark(BootMarkSecurity);
     if (!PsInitSystem(LoaderBlock))
     {
         KeBugCheck(PROCESS_INITIALIZATION_FAILED);
     }
 
+    KiArchBootMark(BootMarkProcesses);
     if (!PoInitSystem(0))
     {
         KeBugCheck(PHASE0_INITIALIZATION_FAILED);
     }
 
+    KiArchBootMark(BootMarkPower);
     HeadlessInit(LoaderBlock);
     XIPInit(LoaderBlock);
 
@@ -1090,10 +1096,10 @@ ExpStartBootDisplay(
 
     DisplayBootBitmap();
 
-    /* TODO: SOS only enables the status text; nothing names the drivers as they load */
     if (ExpFindLoadOption(Options, "SOS") != NULL)
     {
         InbvEnableDisplayString(TRUE);
+        IopEnableBootDriverDisplay();
     }
 }
 
@@ -1133,6 +1139,10 @@ Phase1InitializationDiscard(
     }
 
     KeStartAllProcessors();
+    KiCompleteProcessorNumbering();
+#ifdef KERNEL_KCSAN
+    KcsanStart();
+#endif
 
     if (!HalAllProcessorsStarted())
     {
@@ -1209,6 +1219,13 @@ Phase1InitializationDiscard(
         KeBugCheck(CONFIG_INITIALIZATION_FAILED);
     }
 
+    ExRefreshTimeZoneInformation(&BootTime);
+
+    if (!ExpRealTimeIsUniversal)
+    {
+        ExUpdateSystemTimeFromCmos(FALSE, 0);
+    }
+
     if (!FsRtlInitSystem())
     {
         KeBugCheck(FILE_INITIALIZATION_FAILED);
@@ -1226,9 +1243,9 @@ Phase1InitializationDiscard(
     }
 
     /* What the HAL holds for itself is on record before any driver asks for resources */
-    RtlInitializeRangeListPackage();
     HalReportResourceUsage();
-    KdDebuggerInitialize1(LoaderBlock);
+    if (!KdPitchDebugger || !KdpExternalDebugger())
+        KdpDebugLink->Initialize1(LoaderBlock);
     KdStartPrintWriter();
 
     if (ExpFindLoadOption(LoaderBlock->LoadOptions, "SMPDIAG") != NULL)
@@ -1242,13 +1259,6 @@ Phase1InitializationDiscard(
     if (!IoInitSystem(LoaderBlock))
     {
         KeBugCheck(IO1_INITIALIZATION_FAILED);
-    }
-
-    ExRefreshTimeZoneInformation(&BootTime);
-
-    if (!ExpRealTimeIsUniversal)
-    {
-        ExUpdateSystemTimeFromCmos(FALSE, 0);
     }
 
     if (!PoInitSystem(2))

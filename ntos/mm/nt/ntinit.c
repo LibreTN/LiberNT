@@ -11,6 +11,9 @@
 #include <mm/pool/include/poolenv.h>
 #include <mm/pool/include/poolva.h>
 #include <mm/pool/include/poolback.h>
+#ifdef KERNEL_ASAN
+#include <ksan/ksanmm.h>
+#endif
 
 #define MI_BOOT_RESIDENT_POOL_BYTES  (4 * _1MB)
 #define MI_MINIMUM_PHYSICAL_PAGES    ((24 * _1MB) >> PAGE_SHIFT)
@@ -110,6 +113,39 @@ MiScanMemoryDescriptors(
 
 static
 VOID
+MiClipMemoryDescriptors(
+    _Inout_ PLOADER_PARAMETER_BLOCK LoaderBlock)
+{
+    ULONG64 Limit = 1ULL << (MiArchDescribe()->PhysicalAddressBits - PAGE_SHIFT);
+    ULONG64 Clipped = 0;
+    PLIST_ENTRY Entry;
+
+    for (Entry = LoaderBlock->MemoryDescriptorListHead.Flink;
+         Entry != &LoaderBlock->MemoryDescriptorListHead;
+         Entry = Entry->Flink)
+    {
+        PMEMORY_ALLOCATION_DESCRIPTOR Descriptor = CONTAINING_RECORD(Entry, MEMORY_ALLOCATION_DESCRIPTOR,
+                                                                     ListEntry);
+        ULONG64 Kept;
+
+        if ((ULONG64)Descriptor->BasePage >= Limit)
+            Kept = 0;
+        else if ((ULONG64)Descriptor->PageCount > Limit - Descriptor->BasePage)
+            Kept = Limit - Descriptor->BasePage;
+        else
+            continue;
+
+        if (!MiMemoryTypeIsInvisible(Descriptor->MemoryType))
+            Clipped += Descriptor->PageCount - Kept;
+        Descriptor->PageCount = (PFN_NUMBER)Kept;
+    }
+
+    if (Clipped != 0)
+        DbgPrint("Physical memory: %I64u MB above the addressable limit ignored\n", Clipped >> (20 - PAGE_SHIFT));
+}
+
+static
+VOID
 MiBuildPhysicalMemoryBlock(
     _In_ PLOADER_PARAMETER_BLOCK LoaderBlock)
 {
@@ -138,22 +174,42 @@ MiBuildPhysicalMemoryBlock(
     {
         PMEMORY_ALLOCATION_DESCRIPTOR Descriptor = CONTAINING_RECORD(Entry, MEMORY_ALLOCATION_DESCRIPTOR,
                                                                      ListEntry);
-        PPHYSICAL_MEMORY_RUN Last = (Block->NumberOfRuns != 0) ? &Block->Run[Block->NumberOfRuns - 1] : NULL;
+        PPHYSICAL_MEMORY_RUN Run;
+        ULONG Index;
 
         if (Descriptor->PageCount == 0 || MiMemoryTypeIsInvisible(Descriptor->MemoryType))
             continue;
 
         Block->NumberOfPages += Descriptor->PageCount;
 
-        if (Last != NULL && Last->BasePage + Last->PageCount == Descriptor->BasePage)
+        for (Index = 0; Index < Block->NumberOfRuns && Block->Run[Index].BasePage < Descriptor->BasePage; Index++)
+            ;
+        ASSERT(Index == 0 ||
+               Block->Run[Index - 1].BasePage + Block->Run[Index - 1].PageCount <= Descriptor->BasePage);
+        ASSERT(Index == Block->NumberOfRuns ||
+               Descriptor->BasePage + Descriptor->PageCount <= Block->Run[Index].BasePage);
+
+        if (Index != 0 && Block->Run[Index - 1].BasePage + Block->Run[Index - 1].PageCount == Descriptor->BasePage)
         {
-            Last->PageCount += Descriptor->PageCount;
-            continue;
+            Index--;
+            Block->Run[Index].PageCount += Descriptor->PageCount;
+        }
+        else
+        {
+            RtlMoveMemory(&Block->Run[Index + 1], &Block->Run[Index],
+                          (Block->NumberOfRuns - Index) * sizeof(PHYSICAL_MEMORY_RUN));
+            Block->Run[Index].BasePage = Descriptor->BasePage;
+            Block->Run[Index].PageCount = Descriptor->PageCount;
+            Block->NumberOfRuns++;
         }
 
-        Block->Run[Block->NumberOfRuns].BasePage = Descriptor->BasePage;
-        Block->Run[Block->NumberOfRuns].PageCount = Descriptor->PageCount;
-        Block->NumberOfRuns++;
+        Run = &Block->Run[Index];
+        if (Index + 1 < Block->NumberOfRuns && Run->BasePage + Run->PageCount == Run[1].BasePage)
+        {
+            Run->PageCount += Run[1].PageCount;
+            RtlMoveMemory(&Run[1], &Run[2], (Block->NumberOfRuns - Index - 2) * sizeof(PHYSICAL_MEMORY_RUN));
+            Block->NumberOfRuns--;
+        }
     }
 
     MmPhysicalMemoryBlock = Block;
@@ -187,7 +243,7 @@ MiReportBootImages(
     _In_ PLOADER_PARAMETER_BLOCK LoaderBlock)
 {
     PLIST_ENTRY Head = &LoaderBlock->LoadOrderListHead;
-    PLDR_DATA_TABLE_ENTRY First, Second;
+    PKLDR_DATA_TABLE_ENTRY First, Second;
     PLIST_ENTRY Entry;
     ULONG Count = 0;
 
@@ -197,8 +253,8 @@ MiReportBootImages(
     if (Count < 2)
         return;
 
-    First = CONTAINING_RECORD(Head->Flink, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
-    Second = CONTAINING_RECORD(Head->Flink->Flink, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+    First = CONTAINING_RECORD(Head->Flink, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+    Second = CONTAINING_RECORD(Head->Flink->Flink, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
     DbgPrint("Boot images: %wZ at %p-%p, %wZ at %p-%p, %lu loaded\n", &First->BaseDllName, First->DllBase,
              (PUCHAR)First->DllBase + First->SizeOfImage - 1, &Second->BaseDllName, Second->DllBase,
              (PUCHAR)Second->DllBase + Second->SizeOfImage - 1, Count);
@@ -233,13 +289,16 @@ MiClampBytes(
 #define MI_DIRECT_CACHE_RUN MI_FRAME_CACHE_BATCH
 
 static NTSTATUS
-MiSetDirectRunCache(ULONG Frame, ULONG Count, ULONG Flags)
+MiSetDirectRunCache(ULONG Frame, ULONG Count, ULONG Flags, ULONG64 Pending[2][2])
 {
     ULONG64 Bases[2];
     PMI_PTE Slots[2][MI_DIRECT_CACHE_RUN];
     MI_PTE Updated[2][MI_DIRECT_CACHE_RUN];
     BOOLEAN Changed[2] = { FALSE, FALSE };
+    BOOLEAN Break = FALSE;
     ULONG Index, Page;
+
+    ASSERT(Count != 0 && Count <= MI_DIRECT_CACHE_RUN);
 
     Bases[0] = (ULONG64)(ULONG_PTR)MiArchMapFrame(Frame);
     Bases[1] = MiArchBootFrameAlias(Frame);
@@ -289,28 +348,36 @@ MiSetDirectRunCache(ULONG Frame, ULONG Count, ULONG Flags)
                 Slots[Index][Page] = NULL;
             else
                 Changed[Index] = TRUE;
+            if (Slots[Index][Page] != NULL && MiArchPteNeedsBreak(Entry, Updated[Index][Page]))
+                Break = TRUE;
         }
     }
-    for (Index = 0; Index < RTL_NUMBER_OF(Bases); Index++)
-    {
-        if (Changed[Index])
-            KeInvalidateRangeAllCaches((PVOID)(ULONG_PTR)Bases[Index], Count << PAGE_SHIFT);
-    }
+    if (Changed[0] || Changed[1])
+        KeInvalidateRangeAllCaches((PVOID)(ULONG_PTR)Bases[0], Count << PAGE_SHIFT);
     for (Index = 0; Index < RTL_NUMBER_OF(Bases); Index++)
     {
         if (!Changed[Index])
             continue;
-        for (Page = 0; Page < Count; Page++)
+        if (Break)
         {
-            if (Slots[Index][Page] != NULL)
-                MiArchPteWrite(Slots[Index][Page], 0);
+            for (Page = 0; Page < Count; Page++)
+            {
+                if (Slots[Index][Page] != NULL)
+                    MiArchPteWrite(Slots[Index][Page], 0);
+            }
+            MiArchTlbInvalidate(Bases[Index], Count, TRUE);
         }
-        MiArchTlbInvalidate(Bases[Index], Count, TRUE);
         for (Page = 0; Page < Count; Page++)
         {
             if (Slots[Index][Page] != NULL)
                 MiArchPteWrite(Slots[Index][Page], Updated[Index][Page]);
         }
+        if (Break)
+            continue;
+        ASSERT(Pending[Index][1] == 0 || Pending[Index][1] <= Bases[Index]);
+        if (Pending[Index][1] == 0)
+            Pending[Index][0] = Bases[Index];
+        Pending[Index][1] = Bases[Index] + ((ULONG64)Count << PAGE_SHIFT);
     }
     return STATUS_SUCCESS;
 }
@@ -318,9 +385,10 @@ MiSetDirectRunCache(ULONG Frame, ULONG Count, ULONG Flags)
 NTSTATUS
 MiSetDirectFrameCache(ULONG Frame, ULONG Count, ULONG Flags)
 {
+    ULONG64 Pending[2][2] = { { 0, 0 }, { 0, 0 } };
     NTSTATUS Status = STATUS_SUCCESS;
+    ULONG Index;
 
-    ASSERT(Count <= MI_FRAME_CACHE_BATCH);
     if (Frame >= MiSystem.Pfn.DirectFrames)
         return STATUS_SUCCESS;
     if (Count > MiSystem.Pfn.DirectFrames - Frame)
@@ -329,9 +397,16 @@ MiSetDirectFrameCache(ULONG Frame, ULONG Count, ULONG Flags)
     {
         ULONG Run = (Count < MI_DIRECT_CACHE_RUN) ? Count : MI_DIRECT_CACHE_RUN;
 
-        Status = MiSetDirectRunCache(Frame, Run, Flags);
+        Status = MiSetDirectRunCache(Frame, Run, Flags, Pending);
         Frame += Run;
         Count -= Run;
+    }
+    for (Index = 0; Index < RTL_NUMBER_OF(Pending); Index++)
+    {
+        if (Pending[Index][1] == 0)
+            continue;
+        ASSERT(Pending[Index][1] > Pending[Index][0]);
+        MiArchTlbInvalidate(Pending[Index][0], (Pending[Index][1] - Pending[Index][0]) >> PAGE_SHIFT, TRUE);
     }
     return Status;
 }
@@ -380,7 +455,7 @@ MiProcessTlbProcessors(
     PEPROCESS Process = Owner;
 
     KeMemoryBarrier();
-    return (ULONG64)*(volatile KAFFINITY *)&Process->Pcb.ActiveProcessors;
+    return (ULONG64)KiProcessActiveProcessors(&Process->Pcb)[0];
 }
 
 static
@@ -391,7 +466,7 @@ MiInitializePhase0(
     PMEMORY_ALLOCATION_DESCRIPTOR Largest;
     ULONG64 LargestEnd;
     ULONG64 PhysicalBytes;
-    ULONG64 NonPagedBytes, PagedBytes, SystemPteBytes;
+    ULONG64 NonPagedBytes, PagedBytes, SystemPteBytes, InitialPteBytes;
     ULONG64 SharedPhysical;
     PEPROCESS Process = PsGetCurrentProcess();
     ULONG FirstFrame, FrameCount, PfnPages, PfnFirst, ExecPages;
@@ -407,6 +482,7 @@ MiInitializePhase0(
     MiPageFileCreationInitialize();
 
     DbgPrint("Memory manager: starting\n");
+    MiClipMemoryDescriptors(LoaderBlock);
     Largest = MiScanMemoryDescriptors(LoaderBlock, &LargestEnd);
     if (Largest == NULL || MmNumberOfPhysicalPages < MI_MINIMUM_PHYSICAL_PAGES)
         KeBugCheckEx(INSTALL_MORE_MEMORY, MmNumberOfPhysicalPages, MmLowestPhysicalPage, MmHighestPhysicalPage, 0);
@@ -482,7 +558,9 @@ MiInitializePhase0(
         SystemPteBytes = MI_SYSPTE_64BIT_PAGES << PAGE_SHIFT;
         if (SystemPteBytes > SystemBytes / 8)
             SystemPteBytes = SystemBytes / 8;
-        NonPagedBytes = MiClampBytes(PhysicalBytes / 2, 64 * _1MB, 4ULL * _1GB);
+        InitialPteBytes = SystemPteBytes;
+        /* TODO: INFO_NEEDED: cap allocations like the MaximumNonPagedPoolThreshold derived from physical memory; this window only reserves address space */
+        NonPagedBytes = MiClampBytes(PhysicalBytes * 2, 64 * _1MB, 128ULL * _1GB);
         PagedBytes = MiClampBytes(PhysicalBytes, 128 * _1MB, 4ULL * _1GB);
     }
     else
@@ -490,13 +568,19 @@ MiInitializePhase0(
         /* System PTE demand (kernel stacks, device and display mappings,
          * driver images) does not shrink with physical memory. */
         SystemPteBytes = 512 * _1MB;
+        InitialPteBytes = MI_SYSPTE_32BIT_INITIAL_BYTES;
         NonPagedBytes = MiClampBytes(PhysicalBytes / 8, 64 * _1MB, 128 * _1MB);
         PagedBytes = MiClampBytes(PhysicalBytes / 8, 64 * _1MB, 128 * _1MB);
     }
 
-    Status = MiSystemPtesInitialize(&MiSystem, SystemPteBytes >> PAGE_SHIFT, MI_SYSPTE_CPU_CACHES);
+    if (MiSystem.Arch->SystemPteBytes != 0)
+        SystemPteBytes = InitialPteBytes = MiSystem.Arch->SystemPteBytes;
+
+    Status = MiSystemPtesInitialize(&MiSystem, InitialPteBytes >> PAGE_SHIFT, MI_SYSPTE_CPU_CACHES);
     if (!NT_SUCCESS(Status))
         KeBugCheckEx(MEMORY_MANAGEMENT, 0x53505445, (ULONG_PTR)Status, 0, 0);
+    if (SystemPteBytes > InitialPteBytes)
+        MiSystemPtesAllowGrowth(&MiSystem, SystemPteBytes >> PAGE_SHIFT, MI_SYSPTE_32BIT_GROW_BYTES >> PAGE_SHIFT);
 
     Status = MiPrepareDirectMap();
     if (!NT_SUCCESS(Status))
@@ -510,6 +594,7 @@ MiInitializePhase0(
             MiReleaseSystemPtes(&MiSystem, Window, PAGE_SIZE / sizeof(PMI_PTE));
     }
 
+    MiDbgInitializeMapping();
     MiSystem.SystemPtes->DefaultStackPages = KERNEL_STACK_SIZE >> PAGE_SHIFT;
     MmNumberOfSystemPtes = (ULONG)(SystemPteBytes >> PAGE_SHIFT);
 
@@ -542,8 +627,16 @@ MiInitializePhase0(
     MiPoolLayout.PagedBytes = (SIZE_T)PagedBytes;
 
     DbgPrint("Kernel address space: system mappings at %p, nonpaged pool at %p (%I64u MB), "
-             "paged pool at %p (%I64u MB)\n", (PVOID)(ULONG_PTR)MiSystem.SystemPtes->Base, MmNonPagedPoolStart,
+             "paged pool at %p (%I64u MB)\n", (PVOID)(ULONG_PTR)MiSystem.SystemPtes->Chunk[0].Base, MmNonPagedPoolStart,
              NonPagedBytes / _1MB, MmPagedPoolStart, PagedBytes / _1MB);
+#ifdef KERNEL_ASAN
+    Status = KasanInitializePool(0, MmNonPagedPoolStart, (SIZE_T)NonPagedBytes);
+    if (NT_SUCCESS(Status))
+        Status = KasanInitializePool(1, MmPagedPoolStart, (SIZE_T)PagedBytes);
+    if (!NT_SUCCESS(Status))
+        KeBugCheckEx(PHASE0_INITIALIZATION_FAILED, Status, 0, 0, 0);
+    DbgPrint("KASAN: pool shadow initialized\n");
+#endif
     ASSERT(!MiPoolReady);
     InitializePool(NonPagedPool, 0);
     InitializePool(PagedPool, 0);

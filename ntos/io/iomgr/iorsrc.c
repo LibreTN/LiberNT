@@ -20,59 +20,6 @@ CONFIGURATION_INFORMATION IopConfigurationInformation =
 
 INTERFACE_TYPE PnpDefaultInterfaceType = InterfaceTypeUndefined;
 
-PWSTR ArcTypes[] =
-{
-    L"System",
-    L"CentralProcessor",
-    L"FloatingPointProcessor",
-    L"PrimaryIcache",
-    L"PrimaryDcache",
-    L"SecondaryIcache",
-    L"SecondaryDcache",
-    L"SecondaryCache",
-    L"EisaAdapter",
-    L"TcAdapter",
-    L"ScsiAdapter",
-    L"DtiAdapter",
-    L"MultifunctionAdapter",
-    L"DiskController",
-    L"TapeController",
-    L"CdRomController",
-    L"WormController",
-    L"SerialController",
-    L"NetworkController",
-    L"DisplayController",
-    L"ParallelController",
-    L"PointerController",
-    L"KeyboardController",
-    L"AudioController",
-    L"OtherController",
-    L"DiskPeripheral",
-    L"FloppyDiskPeripheral",
-    L"TapePeripheral",
-    L"ModemPeripheral",
-    L"MonitorPeripheral",
-    L"PrinterPeripheral",
-    L"PointerPeripheral",
-    L"KeyboardPeripheral",
-    L"TerminalPeripheral",
-    L"OtherPeripheral",
-    L"LinePeripheral",
-    L"NetworkPeripheral",
-    L"SystemMemory",
-    L"DockingInformation",
-    L"RealModeIrqRoutingTable",
-    L"RealModePCIEnumeration",
-    L"Undefined"
-};
-
-PWSTR IoDeviceInfoNames[] =
-{
-    L"Identifier",
-    L"Configuration Data",
-    L"Component Information"
-};
-
 /* PRIVATE DATA ***************************************************************/
 
 static const UNICODE_STRING IopResourceMapKeyName = RTL_CONSTANT_STRING(
@@ -337,18 +284,97 @@ IopUpdateResourceMap(
     return Status;
 }
 
+static
+NTSTATUS
+IopSetResourceMapValue(
+    _In_ HANDLE KeyHandle,
+    _In_ PCUNICODE_STRING DeviceName,
+    _In_ PCWSTR Suffix,
+    _In_ PCM_RESOURCE_LIST ResourceList)
+{
+    UNICODE_STRING ValueName;
+    NTSTATUS Status;
+    USHORT Length;
+
+    PAGED_CODE();
+    ASSERT(DeviceName->Length != 0);
+    ASSERT(DeviceName->Length % sizeof(WCHAR) == 0);
+
+    Length = (USHORT)(DeviceName->Length + wcslen(Suffix) * sizeof(WCHAR));
+    if (Length < DeviceName->Length) return STATUS_NAME_TOO_LONG;
+
+    ValueName.Buffer = ExAllocatePoolWithTag(PagedPool, Length, TAG_IO_NAME);
+    if (ValueName.Buffer == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+    ValueName.Length = 0;
+    ValueName.MaximumLength = Length;
+    RtlCopyUnicodeString(&ValueName, DeviceName);
+    Status = RtlAppendUnicodeToString(&ValueName, Suffix);
+    ASSERT(NT_SUCCESS(Status));
+    ASSERT(ValueName.Length == Length);
+
+    Status = ZwSetValueKey(KeyHandle,
+                           &ValueName,
+                           0,
+                           REG_RESOURCE_LIST,
+                           ResourceList,
+                           PnpDetermineResourceListSize(ResourceList));
+
+    ExFreePoolWithTag(ValueName.Buffer, TAG_IO_NAME);
+    return Status;
+}
+
+/* A started PnP device is recorded under its PDO name, with a raw and a translated list that stay after it stops */
 NTSTATUS
 IopUpdateResourceMapForPnPDevice(
     _In_ PDEVICE_NODE DeviceNode)
 {
+    POBJECT_NAME_INFORMATION NameInfo;
+    ULONG NameLength = 0;
+    HANDLE KeyHandle;
+    NTSTATUS Status;
+
     PAGED_CODE();
 
     if (DeviceNode == NULL) return STATUS_INVALID_PARAMETER;
+    ASSERT(DeviceNode->PhysicalDeviceObject != NULL);
+    ASSERT((DeviceNode->ResourceList == NULL) == (DeviceNode->ResourceListTranslated == NULL));
+    if (DeviceNode->ResourceList == NULL) return STATUS_SUCCESS;
 
-    return IopUpdateResourceMap(DeviceNode,
-                                L"PnP Manager",
-                                L"PnpManager",
-                                DeviceNode->ResourceList);
+    Status = ObQueryNameString(DeviceNode->PhysicalDeviceObject, NULL, 0, &NameLength);
+    if (Status != STATUS_INFO_LENGTH_MISMATCH &&
+        Status != STATUS_BUFFER_OVERFLOW &&
+        Status != STATUS_BUFFER_TOO_SMALL)
+    {
+        return NT_SUCCESS(Status) ? STATUS_OBJECT_NAME_INVALID : Status;
+    }
+
+    NameInfo = ExAllocatePoolZero(PagedPool, NameLength, TAG_IO_NAME);
+    if (NameInfo == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+
+    Status = ObQueryNameString(DeviceNode->PhysicalDeviceObject, NameInfo, NameLength, &NameLength);
+    if (NT_SUCCESS(Status) && NameInfo->Name.Length == 0) Status = STATUS_OBJECT_NAME_INVALID;
+    if (!NT_SUCCESS(Status))
+    {
+        ExFreePoolWithTag(NameInfo, TAG_IO_NAME);
+        return Status;
+    }
+
+    Status = IopOpenResourceMapKey(L"PnP Manager", L"PnpManager", &KeyHandle);
+    if (NT_SUCCESS(Status))
+    {
+        Status = IopSetResourceMapValue(KeyHandle, &NameInfo->Name, L".Raw", DeviceNode->ResourceList);
+        if (NT_SUCCESS(Status))
+        {
+            Status = IopSetResourceMapValue(KeyHandle,
+                                            &NameInfo->Name,
+                                            L".Translated",
+                                            DeviceNode->ResourceListTranslated);
+        }
+        ZwClose(KeyHandle);
+    }
+
+    ExFreePoolWithTag(NameInfo, TAG_IO_NAME);
+    return Status;
 }
 
 CODE_SEG("INIT")

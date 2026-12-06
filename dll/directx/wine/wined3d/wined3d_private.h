@@ -2086,6 +2086,9 @@ enum wined3d_pci_vendor
     HW_VENDOR_SOFTWARE              = 0x0000,
     HW_VENDOR_AMD                   = 0x1002,
     HW_VENDOR_NVIDIA                = 0x10de,
+#ifdef __REACTOS__
+    HW_VENDOR_MICROSOFT             = 0x1414,
+#endif
     HW_VENDOR_BROADCOM              = 0x14e4,
     HW_VENDOR_VMWARE                = 0x15ad,
     HW_VENDOR_REDHAT                = 0x1af4,
@@ -2098,6 +2101,10 @@ enum wined3d_pci_device
 
     /* VideoCore is an SoC GPU; zero denotes an unspecified device, not a PCI model. */
     CARD_BROADCOM_VIDEOCORE         = 0x0000,
+
+#ifdef __REACTOS__
+    CARD_MICROSOFT_BASIC_RENDER     = 0x008c,
+#endif
 
     CARD_AMD_RAGE_128PRO            = 0x5246,
     CARD_AMD_RADEON_7200            = 0x5144,
@@ -2608,6 +2615,13 @@ struct wined3d_adapter
     struct wined3d_output *outputs;
     SIZE_T output_count, outputs_size;
     D3DKMT_HANDLE kmt_adapter;
+#if defined(__REACTOS__) && defined(REACTOS_WINE_WDDM)
+    struct wined3d_adapter_identifier wddm_identifier;
+    char wddm_driver[512];
+    char wddm_description[512];
+    BOOL wddm_identifier_queried;
+    BOOL software_rasterizer;
+#endif
     UINT64 vram_bytes_used;
     GUID driver_uuid;
     GUID device_uuid;
@@ -3163,8 +3177,8 @@ static inline struct wined3d_device_no3d *wined3d_device_no3d(struct wined3d_dev
     return CONTAINING_RECORD(device, struct wined3d_device_no3d, d);
 }
 
-#define WINED3D_ALLOCATOR_CHUNK_SIZE        (64 * 1024 * 1024)
-#define WINED3D_ALLOCATOR_CHUNK_ORDER_COUNT 15
+#define WINED3D_ALLOCATOR_CHUNK_SIZE        (4 * 1024 * 1024)
+#define WINED3D_ALLOCATOR_CHUNK_ORDER_COUNT 11
 #define WINED3D_ALLOCATOR_MIN_BLOCK_SIZE    (WINED3D_ALLOCATOR_CHUNK_SIZE >> (WINED3D_ALLOCATOR_CHUNK_ORDER_COUNT - 1))
 #define WINED3D_SLAB_BO_MIN_OBJECT_ALIGN    16
 #define WINED3D_RETIRED_BO_SIZE_THRESHOLD   (64 * 1024 * 1024)
@@ -3666,11 +3680,7 @@ enum wined3d_cs_queue_id
 };
 
 #define WINED3D_CS_QUERY_POLL_INTERVAL  100u
-#if defined(_WIN64)
-#define WINED3D_CS_QUEUE_SIZE           0x1000000u
-#else
 #define WINED3D_CS_QUEUE_SIZE           0x400000u
-#endif
 #define WINED3D_CS_SPIN_COUNT           2000u
 /* How long to wait for commands when there are active queries, in µs. */
 #define WINED3D_CS_COMMAND_WAIT_WITH_QUERIES_TIMEOUT 100
@@ -3679,6 +3689,7 @@ enum wined3d_cs_queue_id
 #define WINED3D_CS_QUEUE_MASK           (WINED3D_CS_QUEUE_SIZE - 1)
 
 C_ASSERT(!(WINED3D_CS_QUEUE_SIZE & (WINED3D_CS_QUEUE_SIZE - 1)));
+C_ASSERT(WINED3D_ALLOCATOR_MIN_BLOCK_SIZE == 4096);
 
 struct wined3d_cs_queue
 {
@@ -3759,8 +3770,9 @@ void wined3d_cs_emit_decode(struct wined3d_decoder *decoder, struct wined3d_deco
 void wined3d_device_context_emit_clear_uav(struct wined3d_device_context *context,
         struct wined3d_unordered_access_view *view, const struct wined3d_uvec4 *clear_value, bool fp);
 void wined3d_cs_emit_preload_resource(struct wined3d_cs *cs, struct wined3d_resource *resource);
-void wined3d_cs_emit_present(struct wined3d_cs *cs, struct wined3d_swapchain *swapchain, const RECT *src_rect,
-        const RECT *dst_rect, HWND dst_window_override, unsigned int swap_interval, uint32_t flags);
+HRESULT wined3d_cs_emit_present(struct wined3d_cs *cs, struct wined3d_swapchain *swapchain, const RECT *src_rects,
+        const RECT *dst_rects, unsigned int rect_count, const RECT *scroll_rect, const POINT *scroll_offset,
+        HWND dst_window_override, unsigned int swap_interval, uint32_t flags);
 void wined3d_cs_emit_set_color_key(struct wined3d_cs *cs, struct wined3d_texture *texture,
         WORD flags, const struct wined3d_color_key *color_key);
 void wined3d_cs_emit_set_render_state(struct wined3d_cs *cs,
@@ -4128,8 +4140,9 @@ HRESULT wined3d_swapchain_state_setup_fullscreen(struct wined3d_swapchain_state 
 
 struct wined3d_swapchain_ops
 {
-    void (*swapchain_present)(struct wined3d_swapchain *swapchain,
-            const RECT *src_rect, const RECT *dst_rect, unsigned int swap_interval, uint32_t flags);
+    void (*swapchain_present)(struct wined3d_swapchain *swapchain, const RECT *src_rects,
+            const RECT *dst_rects, unsigned int rect_count, const RECT *scroll_rect, const POINT *scroll_offset,
+            unsigned int swap_interval, uint32_t flags);
     void (*swapchain_frontbuffer_updated)(struct wined3d_swapchain *swapchain);
 };
 
@@ -5149,6 +5162,7 @@ static inline bool wined3d_map_persistent(void)
 extern CRITICAL_SECTION wined3d_command_cs;
 
 #if defined(__REACTOS__) && defined(REACTOS_WINE_WDDM)
+BOOL wined3d_get_first_wddm_adapter_luid(LUID *luid);
 void wined3d_get_wddm_adapter_identifier(D3DKMT_HANDLE kmt_adapter,
         struct wined3d_adapter_identifier *identifier);
 #endif

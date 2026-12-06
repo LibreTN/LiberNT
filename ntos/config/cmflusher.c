@@ -13,8 +13,9 @@
 
 /* GLOBALS ********************************************************************/
 
+/* FIXME: a stale CmpEnableLazyFlushDpc from an earlier hold clears a hold asserted since; the flag carries no generation to tell them apart. */
 BOOLEAN CmpHoldLazyFlush = TRUE;
-BOOLEAN CmpLazyFlushPending = FALSE;
+LONG CmpLazyFlushPending = 0;
 ULONG CmpLazyFlushCount = 1;
 ULONG CmpLazyFlushHiveCount = CMP_LAZY_FLUSH_HIVES;
 ULONG CmpLazyFlushIntervalInSeconds = CMP_LAZY_FLUSH_SECONDS;
@@ -29,7 +30,7 @@ KDPC CmpEnableLazyFlushDpc;
 /* PRIVATE DATA ***************************************************************/
 
 static BOOLEAN CmpFlusherStarted = FALSE;
-static BOOLEAN CmpLazyWorkItemActive = FALSE;
+static LONG CmpLazyWorkItemActive = 0;
 
 /* PRIVATE FUNCTIONS **********************************************************/
 
@@ -48,6 +49,8 @@ CmpDoFlushNextHive(
 {
     PLIST_ENTRY Entry;
     PCMHIVE Hive = NULL;
+    PCMHIVE Candidate;
+    PCMHIVE FailedHive = NULL;
     NTSTATUS Status;
 
     if (Error != NULL) *Error = FALSE;
@@ -57,21 +60,28 @@ CmpDoFlushNextHive(
 
     ExAcquirePushLockShared(&CmpHiveListHeadLock);
 
+    /* FIXME: of the hives whose files failed, the lazy flusher retries only the first; the others wait for an explicit flush */
     for (Entry = CmpHiveListHead.Flink;
          Entry != &CmpHiveListHead;
          Entry = Entry->Flink)
     {
-        Hive = CONTAINING_RECORD(Entry, CMHIVE, HiveList);
+        Candidate = CONTAINING_RECORD(Entry, CMHIVE, HiveList);
 
-        if (Hive->Hive.HiveFlags & HIVE_VOLATILE) continue;
-        if (Hive->Hive.HiveFlags & HIVE_NOLAZYFLUSH) continue;
-        if (!ForceFlush && Hive->Hive.DirtyCount == 0) continue;
+        if (Candidate->Hive.HiveFlags & HIVE_VOLATILE) continue;
+        if (Candidate->Hive.HiveFlags & HIVE_NOLAZYFLUSH) continue;
+        if (!ForceFlush && Candidate->Hive.DirtyCount == 0) continue;
+        if (!ForceFlush && Candidate->DiskFileBad)
+        {
+            if (FailedHive == NULL) FailedHive = Candidate;
+            continue;
+        }
 
-        CmpReferenceHive(Hive);
+        Hive = Candidate;
         break;
     }
 
-    if (Entry == &CmpHiveListHead) Hive = NULL;
+    if (Hive == NULL) Hive = FailedHive;
+    if (Hive != NULL) CmpReferenceHive(Hive);
 
     ExReleasePushLockShared(&CmpHiveListHeadLock);
 
@@ -83,7 +93,7 @@ CmpDoFlushNextHive(
 
     if (DirtyCount != NULL) *DirtyCount = Hive->Hive.DirtyCount;
 
-    Status = CmpFlushHiveToDisk(Hive, ForceFlush);
+    Status = ForceFlush ? CmpFlushHiveToDisk(Hive, TRUE) : CmpLazyFlushHive(Hive);
     if (!NT_SUCCESS(Status) && Error != NULL) *Error = TRUE;
 
     CmpDereferenceHive(Hive);
@@ -136,7 +146,7 @@ CmpLazyFlushWorker(
 
     UNREFERENCED_PARAMETER(Parameter);
 
-    CmpLazyFlushPending = FALSE;
+    InterlockedExchange(&CmpLazyFlushPending, 0);
 
     CmpFlushSelfHealQueue();
 
@@ -144,9 +154,10 @@ CmpLazyFlushWorker(
     {
         if (!CmpDoFlushNextHive(FALSE, &Error, NULL)) break;
         Flushed++;
+        if (Error) break;
     }
 
-    CmpLazyWorkItemActive = FALSE;
+    InterlockedExchange(&CmpLazyWorkItemActive, 0);
 
     if (Flushed != 0) CmpLazyFlush();
 }
@@ -164,9 +175,10 @@ CmpLazyFlushDpcRoutine(
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
 
-    if (CmpLazyWorkItemActive) return;
 
-    CmpLazyWorkItemActive = TRUE;
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+    if (InterlockedCompareExchange(&CmpLazyWorkItemActive, 1, 0) != 0) return;
+
     ExQueueWorkItem(&CmpLazyWorkItem, DelayedWorkQueue);
 }
 
@@ -184,6 +196,8 @@ CmpEnableLazyFlushDpcRoutine(
     UNREFERENCED_PARAMETER(SystemArgument2);
 
     CmpHoldLazyFlush = FALSE;
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
 }
 
 /*
@@ -198,9 +212,7 @@ CmpLazyFlush(VOID)
 
     if (!CmpFlusherStarted) return;
     if (CmpNoWrite || CmpHoldLazyFlush) return;
-    if (CmpLazyFlushPending) return;
-
-    CmpLazyFlushPending = TRUE;
+    if (InterlockedCompareExchange(&CmpLazyFlushPending, 1, 0) != 0) return;
 
     Due.QuadPart = Int32x32To64(CmpLazyFlushIntervalInSeconds, -10000000);
     KeSetTimer(&CmpLazyFlushTimer, Due, &CmpLazyFlushDpc);

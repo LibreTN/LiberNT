@@ -131,6 +131,24 @@ NtfsGetSectorSizeInfo(PVolumeContextBlock VolCB,
 
 static
 NTSTATUS
+NtfsGetDeviceInfo(PVolumeContextBlock VolCB,
+                  PFILE_FS_DEVICE_INFORMATION Buffer,
+                  PULONG Length)
+{
+    if (*Length < sizeof(FILE_FS_DEVICE_INFORMATION))
+        return STATUS_BUFFER_OVERFLOW;
+
+    if (!VolCB->StorageDevice)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    Buffer->DeviceType = FILE_DEVICE_DISK;
+    Buffer->Characteristics = VolCB->StorageDevice->Characteristics;
+    *Length -= sizeof(FILE_FS_DEVICE_INFORMATION);
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
 NtfsGetSizeInfo(PDEVICE_OBJECT DeviceObject,
                 PFILE_FS_SIZE_INFORMATION Buffer,
                 PULONG Length)
@@ -302,8 +320,6 @@ NTAPI
 NtfsFsdQueryVolumeInformation(_In_ PDEVICE_OBJECT VolumeDeviceObject,
                               _Inout_ PIRP Irp)
 {
-    if (VolumeDeviceObject != NtfsDiskFileSystemDeviceObject)
-        NtfsBindVolumeDisk((PVolumeContextBlock)VolumeDeviceObject->DeviceExtension);
     /* Overview:
      * Returns file system information.
      * See: https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/irp-mj-query-volume-information
@@ -343,8 +359,12 @@ NtfsFsdQueryVolumeInformation(_In_ PDEVICE_OBJECT VolumeDeviceObject,
                                          (PFILE_FS_FULL_SIZE_INFORMATION)SystemBuffer,
                                          &BufferLength);
             break;
-        case FileFsControlInformation:
         case FileFsDeviceInformation:
+            Status = NtfsGetDeviceInfo(VolCB,
+                                       (PFILE_FS_DEVICE_INFORMATION)SystemBuffer,
+                                       &BufferLength);
+            break;
+        case FileFsControlInformation:
         case FileFsDriverPathInformation:
             Status = STATUS_NOT_IMPLEMENTED;
             break;
@@ -377,8 +397,6 @@ NTAPI
 NtfsFsdSetVolumeInformation(_In_ PDEVICE_OBJECT VolumeDeviceObject,
                             _Inout_ PIRP Irp)
 {
-    if (VolumeDeviceObject != NtfsDiskFileSystemDeviceObject)
-        NtfsBindVolumeDisk((PVolumeContextBlock)VolumeDeviceObject->DeviceExtension);
     /* Overview:
      * Handles requests to change file system information.
      * See: https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/irp-mj-set-volume-information
@@ -427,12 +445,13 @@ NtfsMountVolume(IN PDEVICE_OBJECT TargetDeviceObject,
                 IN PDEVICE_OBJECT FsDeviceObject)
 {
     PDEVICE_OBJECT FSDeviceObject;
-    PNtfsVolume DiskVolume;
+    PNtfsVolume DiskVolume = NULL;
     NTSTATUS Status;
     PVolumeContextBlock VolCB;
     DISK_GEOMETRY DiskGeometry;
     ULONG Index;
     ULONG Size;
+    BOOLEAN Prepared = FALSE;
 
     // Get disk geometry.
     Size = sizeof(DISK_GEOMETRY);
@@ -449,6 +468,13 @@ NtfsMountVolume(IN PDEVICE_OBJECT TargetDeviceObject,
         goto Cleanup;
     }
 
+    if (DiskGeometry.BytesPerSector != 512 &&
+        DiskGeometry.BytesPerSector != 4096)
+    {
+        Status = STATUS_UNRECOGNIZED_VOLUME;
+        goto Cleanup;
+    }
+
     // Set up NTFS library to use disk routines.
     Status = NtfsDiskPrepareMountKm(TargetDeviceObject,
                                     DiskGeometry.BytesPerSector);
@@ -456,8 +482,12 @@ NtfsMountVolume(IN PDEVICE_OBJECT TargetDeviceObject,
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("Failed to prepare the disk for mounting (Status %lx)\n", Status);
+        /* FIXME: the NTFS library handles only 512 and 4096-byte sectors, so 1024 and 2048-byte NTFS volumes stay unrecognized */
+        if (Status == STATUS_INVALID_PARAMETER)
+            Status = STATUS_UNRECOGNIZED_VOLUME;
         goto Cleanup;
     }
+    Prepared = TRUE;
 
     /* Check if we're really NTFS. It's OK if we're not.
      * We're a boot driver, NT will try every possible filesystem.
@@ -499,12 +529,19 @@ NtfsMountVolume(IN PDEVICE_OBJECT TargetDeviceObject,
         IoDeleteDevice(FSDeviceObject);
         goto Cleanup;
     }
+    ExInitializeRundownProtection(&VolCB->FileWrites);
+    ExInitializeRundownProtection(&VolCB->PagingWrites);
     ExInitializeFastMutex(&VolCB->VolumeStateMutex);
-    ExInitializeFastMutex(&VolCB->StreamListMutex);
+    for (Index = 0; Index < NTFS_STREAM_BUCKET_LOCKS; Index++)
+        ExInitializeFastMutex(&VolCB->StreamBucketMutex[Index]);
     ExInitializeFastMutex(&VolCB->MissingNameMutex);
+    ExInitializeFastMutex(&VolCB->OpenLinkMutex);
     InitializeListHead(&VolCB->MissingNameList);
     for (Index = 0; Index < NTFS_MISSING_NAME_BUCKETS; Index++)
+    {
         InitializeListHead(&VolCB->MissingNameHash[Index]);
+        InitializeListHead(&VolCB->MissingNameLeafHash[Index]);
+    }
     VolCB->MissingNameCount = 0;
     ExInitializeFastMutex(&VolCB->RecordCacheMutex);
     InitializeListHead(&VolCB->RecordCacheList);
@@ -520,10 +557,10 @@ NtfsMountVolume(IN PDEVICE_OBJECT TargetDeviceObject,
     VolCB->CachedDirPathLength = 0;
     VolCB->CachedDirGeneration = 0;
     VolCB->DirGeneration = 0;
-    ExInitializeFastMutex(&VolCB->IdleFcbMutex);
-    InitializeListHead(&VolCB->IdleFcbList);
-    VolCB->IdleFcbCount = 0;
-    InitializeListHead(&VolCB->StreamList);
+    ASSERT(((ULONG_PTR)&VolCB->IdleFcbList & (MEMORY_ALLOCATION_ALIGNMENT - 1)) == 0);
+    InitializeSListHead(&VolCB->IdleFcbList);
+    ExInitializeNPagedLookasideList(&VolCB->StreamLookaside, NtfsAllocateStreamContext, NtfsFreeStreamContext,
+                                    POOL_NX_ALLOCATION, sizeof(StreamContextBlock), TAG_NTFS, 0);
     for (Index = 0; Index < NTFS_STREAM_HASH_BUCKETS; Index++)
         InitializeListHead(&VolCB->StreamHash[Index]);
     for (Index = 0; Index < NTFS_LINK_HASH_BUCKETS; Index++)
@@ -531,7 +568,7 @@ NtfsMountVolume(IN PDEVICE_OBJECT TargetDeviceObject,
     InitializeListHead(&VolCB->NotifyList);
     FsRtlNotifyInitializeSync(&VolCB->NotifySync);
     FsRtlInitializeTunnelCache(&VolCB->Tunnel);
-    FSDeviceObject->Vpb = TargetDeviceObject->Vpb;
+    FSDeviceObject->Vpb = Vpb;
 
     // Give VolCB access to Ntfs Partition object
     VolCB->DiskVolume = DiskVolume;
@@ -542,9 +579,9 @@ NtfsMountVolume(IN PDEVICE_OBJECT TargetDeviceObject,
 
     // Set up storage device in VolCB.
     VolCB->StorageDevice = TargetDeviceObject;
-    VolCB->StorageDevice->Vpb->DeviceObject = FSDeviceObject;
-    VolCB->StorageDevice->Vpb->RealDevice = VolCB->StorageDevice;
-    VolCB->StorageDevice->Vpb->Flags |= VPB_MOUNTED;
+    ASSERT(Vpb->RealDevice != NULL);
+    Vpb->DeviceObject = FSDeviceObject;
+    Vpb->Flags |= VPB_MOUNTED;
     FSDeviceObject->StackSize = VolCB->StorageDevice->StackSize + 1;
 
     // Tell IO manager we are done initializing.
@@ -569,7 +606,12 @@ NtfsMountVolume(IN PDEVICE_OBJECT TargetDeviceObject,
 
 Cleanup:
     if (!NT_SUCCESS(Status))
-        NtfsDiskReleaseKm(TargetDeviceObject);
+    {
+        if (DiskVolume)
+            NtfsVolumeDestroy(DiskVolume);
+        if (Prepared)
+            NtfsDiskReleaseKm(TargetDeviceObject);
+    }
     return Status;
 }
 
@@ -634,6 +676,9 @@ NtfsIsNameKnownMissing(_In_ PVolumeContextBlock VolCB,
     BOOLEAN Found = FALSE;
 
     if (!VolCB || !Name || !Length)
+        return FALSE;
+
+    if (ReadULongAcquire(&VolCB->MissingNameCount) == 0)
         return FALSE;
 
     Length = NtfsMissingNameLength(Name, Length);
@@ -710,6 +755,10 @@ NtfsRecordNameMissing(_In_ PVolumeContextBlock VolCB,
         &VolCB->MissingNameHash[
             Hash & (NTFS_MISSING_NAME_BUCKETS - 1)],
         &Missing->HashLink);
+    InsertHeadList(
+        &VolCB->MissingNameLeafHash[
+            Missing->LeafHash & (NTFS_MISSING_NAME_BUCKETS - 1)],
+        &Missing->LeafLink);
     VolCB->MissingNameCount++;
     while (VolCB->MissingNameCount > NTFS_MAX_MISSING_NAMES)
     {
@@ -717,7 +766,9 @@ NtfsRecordNameMissing(_In_ PVolumeContextBlock VolCB,
         PNtfsMissingName Evicted =
             CONTAINING_RECORD(Oldest, NtfsMissingName, Link);
 
+        ASSERT(Oldest != &VolCB->MissingNameList);
         RemoveEntryList(&Evicted->HashLink);
+        RemoveEntryList(&Evicted->LeafLink);
         VolCB->MissingNameCount--;
         ExFreePoolWithTag(Evicted, TAG_NTFS);
     }
@@ -767,21 +818,24 @@ NtfsForgetMissingName(_In_ PVolumeContextBlock VolCB,
     LeafHash = NtfsHashName(Name + LeafStart, Length - LeafStart);
     InitializeListHead(&Stale);
     ExAcquireFastMutex(&VolCB->MissingNameMutex);
-    for (Entry = VolCB->MissingNameList.Flink;
-         Entry != &VolCB->MissingNameList;
+    for (Entry = VolCB->MissingNameLeafHash[LeafHash & (NTFS_MISSING_NAME_BUCKETS - 1)].Flink;
+         Entry != &VolCB->MissingNameLeafHash[LeafHash & (NTFS_MISSING_NAME_BUCKETS - 1)];
          Entry = Next)
     {
         PNtfsMissingName Missing =
-            CONTAINING_RECORD(Entry, NtfsMissingName, Link);
+            CONTAINING_RECORD(Entry, NtfsMissingName, LeafLink);
 
         Next = Entry->Flink;
+        ASSERT((Missing->LeafHash & (NTFS_MISSING_NAME_BUCKETS - 1)) == (LeafHash & (NTFS_MISSING_NAME_BUCKETS - 1)));
         if (NtfsMissingNameLeafMatches(Missing,
                                        LeafHash,
                                        Name + LeafStart,
                                        Length - LeafStart))
         {
+            ASSERT(VolCB->MissingNameCount != 0);
             RemoveEntryList(&Missing->Link);
             RemoveEntryList(&Missing->HashLink);
+            RemoveEntryList(&Missing->LeafLink);
             VolCB->MissingNameCount--;
             InsertTailList(&Stale, &Missing->Link);
         }
@@ -816,7 +870,10 @@ NtfsForgetAllMissingNames(_In_ PVolumeContextBlock VolCB)
         InitializeListHead(&VolCB->MissingNameList);
     }
     for (Index = 0; Index < NTFS_MISSING_NAME_BUCKETS; Index++)
+    {
         InitializeListHead(&VolCB->MissingNameHash[Index]);
+        InitializeListHead(&VolCB->MissingNameLeafHash[Index]);
+    }
     VolCB->MissingNameCount = 0;
     ExReleaseFastMutex(&VolCB->MissingNameMutex);
 
@@ -888,6 +945,8 @@ NtfsLookupCachedRecordLocked(_In_ PVolumeContextBlock VolCB,
     PLIST_ENTRY Bucket = &VolCB->RecordCacheHash[Hash & (NTFS_RECORD_CACHE_BUCKETS - 1)];
     PLIST_ENTRY Entry;
 
+    ASSERT(KeGetCurrentIrql() == APC_LEVEL);
+
     for (Entry = Bucket->Flink; Entry != Bucket; Entry = Entry->Flink)
     {
         PNtfsCachedRecord Candidate = CONTAINING_RECORD(Entry, NtfsCachedRecord, HashLink);
@@ -905,7 +964,7 @@ NtfsTrimRecordCache(_In_ PVolumeContextBlock VolCB)
 {
     PLIST_ENTRY Entry = VolCB->RecordCacheList.Blink;
 
-    while (VolCB->RecordCacheCount > NTFS_MAX_CACHED_RECORDS &&
+    while (VolCB->RecordCacheCount > NtfsMaxCachedRecords &&
            Entry != &VolCB->RecordCacheList)
     {
         PNtfsCachedRecord Candidate = CONTAINING_RECORD(Entry, NtfsCachedRecord, Link);

@@ -517,8 +517,13 @@ struct d3d_query
     BOOL predicate;
     D3D11_QUERY_DESC desc;
     ID3D11Device5 *device;
+#ifdef __REACTOS__
+    BOOL building;
+#endif
 };
 
+UINT d3d_query_data_size(struct d3d_query *query);
+HRESULT d3d_query_get_data(struct d3d_query *query, void *data, UINT data_size, unsigned int wined3d_flags);
 HRESULT d3d_query_create(struct d3d_device *device, const D3D11_QUERY_DESC *desc, BOOL predicate,
         struct d3d_query **query);
 struct d3d_query *unsafe_impl_from_ID3D11Query(ID3D11Query *iface);

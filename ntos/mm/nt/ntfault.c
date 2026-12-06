@@ -253,6 +253,7 @@ MmAccessFaultEx(
     {
         Process->Vm.Instance.PageFaultCount++;
         Process->Vm.Instance.WorkingSetSize = (ULONG)MI_ATOMIC_READ64(&Space->ResidentPages);
+        Process->Vm.Instance.WorkingSetPrivateSize = (SIZE_T)MI_ATOMIC_READ64(&Space->ResidentPrivatePages);
         Process->NumberOfPrivatePages = (SIZE_T)MI_ATOMIC_READ64(&Space->PrivatePages);
 
         if (Process->Vm.Instance.WorkingSetSize > Process->Vm.Instance.PeakWorkingSetSize)
@@ -269,7 +270,7 @@ MmAccessFaultEx(
         Status = STATUS_IN_PAGE_ERROR;
 
     if (!NT_SUCCESS(Status) && Process == NULL)
-        DbgPrint("Kernel page fault at %p, access %u, not resolved: %08lx\n", Address, (ULONG)Access, Status);
+        DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "Kernel page fault at %p, access %u, not resolved: %08lx\n", Address, (ULONG)Access, Status);
 
     return Status;
 }
@@ -303,9 +304,110 @@ MmSetAddressRangeModified(
     return (BOOLEAN)NT_SUCCESS(MiSetRangeModified(MiSpaceForAddress(Address), (ULONG64)(ULONG_PTR)Address, Length));
 }
 
+static ULONG64 MiDbgVa;
+static PMI_PTE MiDbgPte;
+
+VOID
+MiDbgInitializeMapping(VOID)
+{
+    ULONG64 Va = MiReserveSystemPtes(&MiSystem, 1);
+    PMI_PTE Pte;
+
+    ASSERT(MiDbgPte == NULL);
+    if (Va == 0)
+        return;
+    Pte = MiPtLookup(&MiSystem.SystemSpace, Va, NULL);
+    if (Pte == NULL)
+    {
+        MiReleaseSystemPtes(&MiSystem, Va, 1);
+        return;
+    }
+    ASSERT(MiArchPteRead(Pte) == 0);
+    MiDbgVa = Va;
+    MiDbgPte = Pte;
+}
+
+static
+NTSTATUS
+MiDbgCopyVolatile(
+    _In_ PVOID Source,
+    _In_ ULONG64 Address,
+    _Inout_ PVOID Buffer,
+    _In_ ULONG Size,
+    _In_ ULONG Flags)
+{
+    union
+    {
+        UCHAR Byte;
+        USHORT Word;
+        ULONG Long;
+        ULONG64 Quad;
+    } Value;
+
+    if (Address & (Size - 1))
+        return STATUS_INVALID_PARAMETER_3;
+
+    if (Flags & MMDBG_COPY_WRITE)
+        RtlCopyMemory(&Value, Buffer, Size);
+
+    KeMemoryBarrier();
+    if (Flags & MMDBG_COPY_WRITE)
+    {
+        switch (Size)
+        {
+            case 1: *(volatile UCHAR *)Source = Value.Byte; break;
+            case 2: *(volatile USHORT *)Source = Value.Word; break;
+            case 4: *(volatile ULONG *)Source = Value.Long; break;
+            case 8: *(volatile ULONG64 *)Source = Value.Quad; break;
+        }
+    }
+    else
+    {
+        switch (Size)
+        {
+            case 1: Value.Byte = *(volatile UCHAR *)Source; break;
+            case 2: Value.Word = *(volatile USHORT *)Source; break;
+            case 4: Value.Long = *(volatile ULONG *)Source; break;
+            case 8: Value.Quad = *(volatile ULONG64 *)Source; break;
+        }
+    }
+    KeMemoryBarrier();
+
+    if (!(Flags & MMDBG_COPY_WRITE))
+        RtlCopyMemory(Buffer, &Value, Size);
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+MiDbgCopyPhysicalUncached(
+    _In_ ULONG64 Physical,
+    _Inout_ PVOID Buffer,
+    _In_ ULONG Size,
+    _In_ ULONG Flags,
+    _In_ ULONG RequestedCache)
+{
+    ULONG LeafFlags = (RequestedCache == MMDBG_COPY_UNCACHED) ? (MI_LEAF_DEVICE | MI_LEAF_NOCACHE) : MI_LEAF_WRITECOMBINE;
+    ULONG Protection = (Flags & MMDBG_COPY_WRITE) ? MI_PROT_READWRITE : MI_PROT_READONLY;
+    NTSTATUS Status;
+
+    ASSERT(RequestedCache == MMDBG_COPY_UNCACHED || RequestedCache == MMDBG_COPY_WRITE_COMBINED);
+    if (MiDbgPte == NULL)
+        return STATUS_UNSUCCESSFUL;
+
+    MiArchPteWrite(MiDbgPte, MiArchPteMakeLeaf(Physical >> PAGE_SHIFT, Protection, LeafFlags));
+    MiArchTlbInvalidate(MiDbgVa, 1, FALSE);
+    Status = MiDbgCopyVolatile((PUCHAR)(ULONG_PTR)MiDbgVa + (Physical & (PAGE_SIZE - 1)), Physical, Buffer, Size, Flags);
+    MiArchPteWrite(MiDbgPte, 0);
+    MiArchTlbInvalidate(MiDbgVa, 1, FALSE);
+    return Status;
+}
+
+/* A user address of another process is translated through that process's own tables and read through the alias */
 NTSTATUS
 NTAPI
-MmDbgCopyMemory(
+MmDbgCopyProcessMemory(
+    _In_opt_ PEPROCESS Process,
     _In_ ULONG64 Address,
     _In_ PVOID Buffer,
     _In_ ULONG Size,
@@ -313,7 +415,8 @@ MmDbgCopyMemory(
 {
     const MI_ARCH_DESCRIPTOR *Arch = MiArchDescribe();
     PVOID Source = NULL;
-    ULONG64 Physical, AliasPhysical, AliasAddress;
+    ULONG64 Physical, AliasPhysical, AliasAddress, RootFrame;
+    BOOLEAN Foreign = FALSE;
     MI_PTE Leaf;
     ULONG CacheFlags = 0;
     ULONG RequestedCache = Flags & (MMDBG_COPY_CACHED | MMDBG_COPY_UNCACHED |
@@ -331,6 +434,8 @@ MmDbgCopyMemory(
     if (Flags & MMDBG_COPY_PHYSICAL)
     {
         Physical = Address;
+        if (RequestedCache == MMDBG_COPY_UNCACHED || RequestedCache == MMDBG_COPY_WRITE_COMBINED)
+            return MiDbgCopyPhysicalUncached(Physical, Buffer, Size, Flags, RequestedCache);
     }
     else
     {
@@ -338,12 +443,27 @@ MmDbgCopyMemory(
             ((Address + (1ULL << (Arch->VirtualAddressBits - 1))) >> Arch->VirtualAddressBits))
             return STATUS_UNSUCCESSFUL;
 
-        if (!MiPtTranslateRoot(Arch, MiArchDebugRootFrame(Address),
-                               Address, &Physical, &Leaf))
+        RootFrame = MiArchDebugRootFrame(Address);
+        if (Process != NULL && Address <= (ULONG64)(ULONG_PTR)MmHighestUserAddress)
+        {
+            if (MI_PROCESS_OF(Process) == NULL || MiSpaceOfProcess(Process)->RootFrame == 0)
+                return STATUS_UNSUCCESSFUL;
+            RootFrame = MiSpaceOfProcess(Process)->RootFrame;
+            Foreign = TRUE;
+        }
+        else if (Process != NULL && MmIsSessionAddress((PVOID)(ULONG_PTR)Address))
+        {
+            RootFrame = MiDbgSessionRootFrame(Process);
+            if (RootFrame == 0)
+                return STATUS_UNSUCCESSFUL;
+            Foreign = TRUE;
+        }
+
+        if (!MiPtTranslateRoot(Arch, RootFrame, Address, &Physical, &Leaf))
             return STATUS_UNSUCCESSFUL;
 
         CacheFlags = MiArchPteLeafFlags(Leaf) & MI_LEAF_CACHE_MASK;
-        if (CacheFlags != 0)
+        if (CacheFlags != 0 && !Foreign)
         {
             Source = (PVOID)(ULONG_PTR)Address;
         }
@@ -378,48 +498,7 @@ MmDbgCopyMemory(
         return STATUS_UNSUCCESSFUL;
 
     if (CacheFlags != 0)
-    {
-        union
-        {
-            UCHAR Byte;
-            USHORT Word;
-            ULONG Long;
-            ULONG64 Quad;
-        } Value;
-
-        if (Address & (Size - 1))
-            return STATUS_INVALID_PARAMETER_3;
-
-        if (Flags & MMDBG_COPY_WRITE)
-            RtlCopyMemory(&Value, Buffer, Size);
-
-        KeMemoryBarrier();
-        if (Flags & MMDBG_COPY_WRITE)
-        {
-            switch (Size)
-            {
-                case 1: *(volatile UCHAR *)Source = Value.Byte; break;
-                case 2: *(volatile USHORT *)Source = Value.Word; break;
-                case 4: *(volatile ULONG *)Source = Value.Long; break;
-                case 8: *(volatile ULONG64 *)Source = Value.Quad; break;
-            }
-        }
-        else
-        {
-            switch (Size)
-            {
-                case 1: Value.Byte = *(volatile UCHAR *)Source; break;
-                case 2: Value.Word = *(volatile USHORT *)Source; break;
-                case 4: Value.Long = *(volatile ULONG *)Source; break;
-                case 8: Value.Quad = *(volatile ULONG64 *)Source; break;
-            }
-        }
-        KeMemoryBarrier();
-
-        if (!(Flags & MMDBG_COPY_WRITE))
-            RtlCopyMemory(Buffer, &Value, Size);
-        return STATUS_SUCCESS;
-    }
+        return MiDbgCopyVolatile(Source, Address, Buffer, Size, Flags);
 
     if (Flags & MMDBG_COPY_WRITE)
         RtlCopyMemory(Source, Buffer, Size);
@@ -427,6 +506,17 @@ MmDbgCopyMemory(
         RtlCopyMemory(Buffer, Source, Size);
 
     return STATUS_SUCCESS;
+}
+
+NTSTATUS
+NTAPI
+MmDbgCopyMemory(
+    _In_ ULONG64 Address,
+    _In_ PVOID Buffer,
+    _In_ ULONG Size,
+    _In_ ULONG Flags)
+{
+    return MmDbgCopyProcessMemory(NULL, Address, Buffer, Size, Flags);
 }
 
 NTSTATUS
@@ -450,6 +540,7 @@ MmCopyMemory(
         ULONG64 Physical;
         SIZE_T Chunk;
         PVOID Mapping;
+        BOOLEAN Tracked;
 
         if (Flags & MM_COPY_MEMORY_PHYSICAL)
         {
@@ -465,11 +556,17 @@ MmCopyMemory(
         if (Chunk > NumberOfBytes - Done)
             Chunk = NumberOfBytes - Done;
 
-        Mapping = MiArchMapFrame(Physical >> PAGE_SHIFT);
+        Tracked = MiPfnTracked(&MiSystem.Pfn, Physical >> PAGE_SHIFT);
+        Mapping = Tracked ? MiPfnMapFrame(&MiSystem.Pfn, (ULONG)(Physical >> PAGE_SHIFT))
+                          : MiArchMapFrame(Physical >> PAGE_SHIFT);
         if (Mapping == NULL)
             break;
         RtlCopyMemory((PUCHAR)TargetAddress + Done,
                       (PUCHAR)Mapping + (Physical & (PAGE_SIZE - 1)), Chunk);
+        if (Tracked)
+            MiPfnUnmapFrame(&MiSystem.Pfn, Mapping);
+        else
+            MiArchUnmapFrame(Mapping);
         Done += Chunk;
     }
 

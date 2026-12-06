@@ -9,18 +9,25 @@
  */
 
 #include "precomp.h"
+#include <ntifs.h>
 
 #define NDEBUG
 #include <debug.h>
 
 static LPWSTR ClientIdentificationAddress = L"HIDCLASS";
 static ULONG HidClassDeviceNumber = 0;
+static LANGID HidClassStringLanguage = MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
 
 NTSTATUS
 NTAPI
 DllInitialize(
     IN PUNICODE_STRING RegistryPath)
 {
+    LCID LocaleId;
+
+    if (NT_SUCCESS(ZwQueryDefaultLocale(FALSE, &LocaleId)) && LANGIDFROMLCID(LocaleId))
+        HidClassStringLanguage = LANGIDFROMLCID(LocaleId);
+
     return STATUS_SUCCESS;
 }
 
@@ -564,6 +571,8 @@ HidClassFDO_ReadDpc(
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
 
     KeAcquireSpinLock(&FDODeviceExtension->ReadLock, &OldLevel);
     if (!HidClassFDO_WantsRead(FDODeviceExtension))
@@ -1809,6 +1818,9 @@ HidClass_DeviceControl(
                     MiniDriverIoControlCode = IOCTL_HID_GET_INDEXED_STRING;
                     break;
             }
+
+            if ((StringId >> 16) == 0)
+                StringId |= (ULONG)HidClassStringLanguage << 16;
 
             Status = HidClass_DispatchMiniDriverStringRequest(PDODeviceExtension,
                                                               MiniDriverIoControlCode,

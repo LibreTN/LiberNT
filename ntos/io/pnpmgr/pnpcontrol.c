@@ -229,6 +229,37 @@ PiIsDevNodeStarted(
     }
 }
 
+/* A device that must not be disabled keeps its parent and every ancestor from being disabled
+   (PNP_DEVICE_NOT_DISABLEABLE documentation) */
+static
+BOOLEAN
+PiIsSubtreeNotDisableable(
+    _In_ PDEVICE_NODE DeviceNode)
+{
+    PDEVICE_NODE Node = DeviceNode;
+
+    if (DeviceNode->UserFlags & DNUF_NOT_DISABLEABLE) return TRUE;
+
+    while (Node != NULL)
+    {
+        if (Node->Child != NULL)
+        {
+            Node = Node->Child;
+        }
+        else
+        {
+            while (Node != DeviceNode && Node->Sibling == NULL) Node = Node->Parent;
+            if (Node == DeviceNode) return FALSE;
+            Node = Node->Sibling;
+        }
+
+        ASSERT(Node != NULL);
+        if (Node->UserFlags & DNUF_NOT_DISABLEABLE) return TRUE;
+    }
+
+    return FALSE;
+}
+
 /* The DN_ flags of cfg.h a device instance reports */
 VOID
 PiQueryDevNodeStatus(
@@ -239,6 +270,7 @@ PiQueryDevNodeStatus(
     PNP_DEVNODE_STATE State;
     ULONG Flags, UserFlags, Problem;
     BOOLEAN RootEnumerated;
+    BOOLEAN NotDisableable;
     UCHAR RemovalPolicy;
     ULONG Status;
     KIRQL OldIrql;
@@ -250,6 +282,7 @@ PiQueryDevNodeStatus(
     Problem = DeviceNode->Problem;
     RemovalPolicy = DeviceNode->RemovalPolicy;
     RootEnumerated = (DeviceNode->Parent == IopRootDeviceNode);
+    NotDisableable = PiIsSubtreeNotDisableable(DeviceNode);
     KeReleaseSpinLock(&IopDeviceTreeLock, OldIrql);
 
     Status = DN_NT_ENUMERATOR | DN_NT_DRIVER;
@@ -267,7 +300,7 @@ PiQueryDevNodeStatus(
     if (Flags & DNF_DRIVER_BLOCKED) Status |= DN_DRIVER_BLOCKED;
     if (Flags & DNF_CHILD_WITH_INVALID_ID) Status |= DN_CHILD_WITH_INVALID_ID;
 
-    if ((DeviceNode != IopRootDeviceNode) && !(UserFlags & DNUF_NOT_DISABLEABLE))
+    if ((DeviceNode != IopRootDeviceNode) && !NotDisableable)
         Status |= DN_DISABLEABLE;
 
     if ((RemovalPolicy == RemovalPolicyExpectOrderlyRemoval) ||
@@ -419,18 +452,10 @@ PiControlDeregisterDevice(
 
     DeviceNode = IopGetDeviceNode(DeviceObject);
 
-    /* The registration of a device a driver still serves stays */
+    /* A device its driver still serves keeps running until it is removed; only its registration goes */
     KeAcquireSpinLock(&IopDeviceTreeLock, &OldIrql);
-    if ((DeviceNode->State >= DeviceNodeDriversAdded) &&
-        (DeviceNode->State <= DeviceNodeQueryRemoved))
-    {
-        Status = STATUS_DEVICE_BUSY;
-    }
-    else
-    {
-        DeviceNode->Flags |= DNF_UNINSTALLED;
-        Forget = (DeviceNode->State == DeviceNodeRemoved) && (DeviceNode->Child == NULL);
-    }
+    DeviceNode->Flags |= DNF_UNINSTALLED;
+    Forget = (DeviceNode->State == DeviceNodeRemoved) && (DeviceNode->Child == NULL);
     KeReleaseSpinLock(&IopDeviceTreeLock, OldIrql);
 
     /* A removed root device that is uninstalled is no device any more: its node leaves the tree */
@@ -775,6 +800,7 @@ PiControlGetInterfaceDeviceAlias(
     _In_ KPROCESSOR_MODE PreviousMode)
 {
     UNICODE_STRING Link, Alias;
+    BOOLEAN UserForm;
     ULONG Length;
     GUID Guid;
     NTSTATUS Status;
@@ -788,14 +814,20 @@ PiControlGetInterfaceDeviceAlias(
                                     &Link);
     if (!NT_SUCCESS(Status)) return Status;
 
+    UserForm = (Link.Length >= 4 * sizeof(WCHAR)) && (Link.Buffer[1] == OBJ_NAME_PATH_SEPARATOR);
+    if (UserForm) Link.Buffer[1] = L'?';
+
     Status = IoGetDeviceInterfaceAlias(&Link, &Guid, &Alias);
     PiFreeCapturedString(&Link);
     if (!NT_SUCCESS(Status)) return Status;
 
+    ASSERT(Alias.Length >= 4 * sizeof(WCHAR));
+    if (UserForm) Alias.Buffer[1] = OBJ_NAME_PATH_SEPARATOR;
+
     /* The service is told the length of the alias without its terminator */
     Length = Data->AliasSymbolicLinkNameLength;
     Status = PiReturnString(&Alias, Data->AliasSymbolicLinkName, &Length, PreviousMode);
-    if (NT_SUCCESS(Status)) Data->AliasSymbolicLinkNameLength = Length - 1;
+    if (NT_SUCCESS(Status) || (Status == STATUS_BUFFER_TOO_SMALL)) Data->AliasSymbolicLinkNameLength = Length - 1;
 
     RtlFreeUnicodeString(&Alias);
     return Status;

@@ -25,6 +25,8 @@ static BOOLEAN KdpScreenInitialised = FALSE;
 
 static BOOLEAN KdpScreenJoinedForStop = FALSE;
 
+static BOOLEAN KdpScreenJoinedEarly = FALSE;
+
 /* Between KdpScreenEnterStop() and KdpScreenRelease(): what is printed is drawn at once */
 static BOOLEAN KdpScreenStopped = FALSE;
 
@@ -39,9 +41,14 @@ static KSPIN_LOCK KdpScreenQueueLock;
 static CHAR KdpScreenQueue[KDP_SCREEN_TEXT_SIZE];
 static ULONG KdpScreenQueued;
 static KDPC KdpScreenDpc;
-static BOOLEAN KdpScreenDpcReady = FALSE;
+static LONG KdpScreenDpcReady = FALSE;
 static LONG KdpScreenDrawing;
 static CHAR KdpScreenDpcText[KDP_SCREEN_TEXT_SIZE + 1];
+
+static PEX_TIMER KdpScreenTimer;
+static LONG64 KdpScreenFrameStart;
+
+#define KDP_SCREEN_RATE 60
 
 /* What a stopped machine draws, collected while the debugger runs a command */
 static CHAR KdpScreenStopText[KDP_SCREEN_TEXT_SIZE + 1];
@@ -50,6 +57,13 @@ static BOOLEAN KdpScreenHeld = FALSE;
 static LARGE_INTEGER KdpScreenHeldSince;
 
 #define KDP_SCREEN_HOLD_MS 50
+
+#define KDP_SCREEN_ROW_SIZE 1024
+
+/* The row being drawn, after a leading '\r' that sends the boot video driver back to its start */
+static CHAR KdpScreenRow[KDP_SCREEN_ROW_SIZE + 2] = "\r";
+static ULONG KdpScreenRowLength;
+static ULONG KdpScreenColumns;
 
 /* PRIVATE FUNCTIONS **********************************************************/
 
@@ -75,6 +89,10 @@ KdpScreenAddStop(
 
 static CHAR KdpScreenReplay[KDP_SCREEN_REPLAY_SIZE];
 
+#define KDP_SCREEN_BOOT_TEXT_SIZE 16384
+
+static CHAR KdpScreenBootText[KDP_SCREEN_BOOT_TEXT_SIZE + 1];
+
 static
 VOID
 KdpScreenSetConsole(
@@ -84,6 +102,7 @@ KdpScreenSetConsole(
     ULONG Width = SCREEN_WIDTH;
     ULONG Height = SCREEN_HEIGHT;
     ULONG Right = SCREEN_WIDTH - 1;
+    ULONG Columns = 0;
 
     InbvUseCompactFont();
 
@@ -95,18 +114,55 @@ KdpScreenSetConsole(
         Width = DisplayInfo.Width;
         Height = DisplayInfo.Height;
         Right = Width - (Width % DisplayInfo.CharacterWidth) - 1;
+        Columns = (Right + 1) / DisplayInfo.CharacterWidth;
     }
+
+    /* FIXME: rows wider than KDP_SCREEN_ROW_SIZE or of unknown width are not tracked, so a backspace erases nothing there */
+    KdpScreenColumns = (Columns <= KDP_SCREEN_ROW_SIZE) ? Columns : 0;
 
     if (Clear)
     {
         InbvResetDisplay();
         InbvSolidColorFill(0, 0, Width - 1, Height - 1, BV_COLOR_BLACK);
+        InbvSetScrollRegion(0, 0, Right, Height - 1);
     }
+
+    if (Clear || (KdpScreenRowLength >= KdpScreenColumns))
+        KdpScreenRowLength = 0;
 
     InbvSetTextColor(BV_COLOR_WHITE);
     InbvInstallDisplayStringFilter(NULL);
     InbvEnableDisplayString(TRUE);
-    InbvSetScrollRegion(0, 0, Right, Height - 1);
+}
+
+static
+ULONG
+KdpScreenFirstVisible(
+    _In_reads_(Length) PCCH Text,
+    _In_ ULONG Length)
+{
+    VID_DISPLAY_INFO DisplayInfo;
+    ULONG Rows, Lines = 0, Index;
+
+    ASSERT((Text != NULL) || (Length == 0));
+
+    if (!InbvQueryDisplayInfo(&DisplayInfo) || (DisplayInfo.CharacterHeight == 0))
+        return 0;
+
+    Rows = DisplayInfo.Height / DisplayInfo.CharacterHeight;
+    if (Rows == 0)
+        return 0;
+
+    for (Index = Length; Index != 0; Index--)
+    {
+        if ((Text[Index - 1] == '\n') && (++Lines > Rows))
+        {
+            ASSERT(Index <= Length);
+            return Index;
+        }
+    }
+
+    return 0;
 }
 
 static
@@ -119,12 +175,14 @@ KdpScreenJoin(VOID)
         return;
 
     Table->KdpPrintRoutine = KdpScreenPrint;
-    InsertTailList(&KdProviders, &Table->KdProvidersList);
+    if (!KdpScreenJoinedEarly)
+        InsertTailList(&KdProviders, &Table->KdProvidersList);
     KdpScreenInitialised = TRUE;
 }
 
 static
 VOID
+NTAPI
 KdpScreenPrintCallback(
     _In_ PSTRING Output,
     _In_ ULONG ComponentId,
@@ -181,6 +239,38 @@ KdpScreenReplayTail(VOID)
         KdpScreenAddStop(KdpScreenReplay + Start, Length - Start);
 }
 
+/* The console that takes over from the early screen continues the log instead of starting blank */
+static
+VOID
+KdpScreenReplayBoot(VOID)
+{
+    ULONG Length, Start = 0, End;
+
+    Length = KdpCopyPrintBufferTail(KdpScreenBootText, KDP_SCREEN_BOOT_TEXT_SIZE);
+    ASSERT(Length <= KDP_SCREEN_BOOT_TEXT_SIZE);
+
+    while ((Start < Length) && (KdpScreenBootText[Start] == ANSI_NULL))
+        Start++;
+
+    if (Length == KDP_SCREEN_BOOT_TEXT_SIZE)
+    {
+        while ((Start < Length) && (KdpScreenBootText[Start] != '\n'))
+            Start++;
+        if (Start < Length)
+            Start++;
+    }
+
+    KdpScreenBootText[Length] = ANSI_NULL;
+    for (End = Start; (End < Length) && (KdpScreenBootText[End] != ANSI_NULL); End++)
+        NOTHING;
+
+    Start += KdpScreenFirstVisible(KdpScreenBootText + Start, End - Start);
+    ASSERT(Start <= End);
+
+    if (Start < End)
+        InbvDisplayString(KdpScreenBootText + Start);
+}
+
 BOOLEAN
 KdpScreenEnterStop(
     _In_ BOOLEAN Requested)
@@ -218,7 +308,8 @@ KdpScreenRelease(
 
     if (KdpScreenJoinedForStop)
     {
-        RemoveEntryList(&DispatchTable[KdScreen].KdProvidersList);
+        if (!KdpScreenJoinedEarly)
+            RemoveEntryList(&DispatchTable[KdScreen].KdProvidersList);
         KdpScreenInitialised = FALSE;
         KdpScreenJoinedForStop = FALSE;
     }
@@ -226,7 +317,7 @@ KdpScreenRelease(
     if (!DisplayAcquired)
         return;
 
-    InbvNotifyDisplayOwnershipLost(NULL);
+    InbvNotifyDisplayOwnershipChange(FALSE);
 }
 
 VOID
@@ -372,6 +463,140 @@ KdpScreenHasQueued(VOID)
 
 static
 VOID
+KdpScreenTrackChar(
+    _In_ CHAR Char)
+{
+    ASSERT(KdpScreenColumns <= KDP_SCREEN_ROW_SIZE);
+
+    if ((Char == '\n') || (Char == '\r'))
+    {
+        KdpScreenRowLength = 0;
+        return;
+    }
+
+    if (KdpScreenColumns == 0)
+        return;
+
+    ASSERT(KdpScreenRowLength < KdpScreenColumns);
+
+    KdpScreenRow[KdpScreenRowLength + 1] = Char;
+    KdpScreenRowLength++;
+
+    if (KdpScreenRowLength == KdpScreenColumns)
+        KdpScreenRowLength = 0;
+}
+
+static
+VOID
+KdpScreenEraseChar(VOID)
+{
+    ASSERT(KdpScreenColumns <= KDP_SCREEN_ROW_SIZE);
+    ASSERT(KdpScreenRow[0] == '\r');
+
+    if ((KdpScreenColumns == 0) || (KdpScreenRowLength == 0))
+        return;
+
+    ASSERT(KdpScreenRowLength < KdpScreenColumns);
+
+    KdpScreenRowLength--;
+
+    if (KdpScreenRowLength == 0)
+    {
+        InbvDisplayString("\r \r");
+        return;
+    }
+
+    KdpScreenRow[KdpScreenRowLength + 1] = ANSI_NULL;
+    InbvDisplayString(KdpScreenRow);
+}
+
+/*
+ * Draws what the providers printed. The boot video driver draws a backspace as
+ * a glyph, so the row is drawn again without its last character instead.
+ */
+static
+VOID
+KdpScreenDisplay(
+    _Inout_updates_z_(Length + 1) PCHAR Text,
+    _In_ ULONG Length)
+{
+    ULONG Start;
+    ULONG Index;
+    ULONG End;
+
+    ASSERT(Text != NULL);
+    ASSERT(Text[Length] == ANSI_NULL);
+
+    for (End = 0; (End < Length) && (Text[End] != ANSI_NULL); End++)
+        NOTHING;
+
+    Start = KdpScreenFirstVisible(Text, End);
+    ASSERT(Start <= End);
+    ASSERT((Start == 0) || (Text[Start - 1] == '\n'));
+
+    /* What was skipped ends with a new line, which starts a new row */
+    if (Start != 0)
+        KdpScreenRowLength = 0;
+
+    for (Index = Start; Index < End; Index++)
+    {
+        if (Text[Index] != '\b')
+        {
+            KdpScreenTrackChar(Text[Index]);
+            continue;
+        }
+
+        Text[Index] = ANSI_NULL;
+        if (Start < Index)
+            InbvDisplayString(Text + Start);
+
+        Start = Index + 1;
+        KdpScreenEraseChar();
+    }
+
+    ASSERT(Text[Index] == ANSI_NULL);
+
+    if (Start < Index)
+        InbvDisplayString(Text + Start);
+}
+
+static
+VOID
+KdpScreenDrawQueued(VOID)
+{
+    LARGE_INTEGER Start, End, Frequency, DueTime;
+    LONGLONG Remaining;
+    BOOLEAN WasSet;
+    ULONG Length;
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+    ASSERT(ReadNoFence(&KdpScreenDrawing) == 1);
+
+    Start = KeQueryPerformanceCounter(NULL);
+    WriteNoFence64(&KdpScreenFrameStart, Start.QuadPart);
+    Length = KdpScreenTakeQueued(KdpScreenDpcText);
+    ASSERT(Length <= KDP_SCREEN_TEXT_SIZE);
+
+    /* The boot video driver only draws terminated strings */
+    if ((Length != 0) && KdpScreenCanDraw())
+    {
+        KdpScreenDpcText[Length] = ANSI_NULL;
+        KdpScreenDisplay(KdpScreenDpcText, Length);
+    }
+
+    End = KeQueryPerformanceCounter(&Frequency);
+    ASSERT(Frequency.QuadPart >= KDP_SCREEN_RATE);
+    ASSERT(End.QuadPart >= Start.QuadPart);
+
+    Remaining = (Frequency.QuadPart / KDP_SCREEN_RATE) - (End.QuadPart - Start.QuadPart);
+    DueTime.QuadPart = (Remaining > 0) ? -((Remaining * 10000000) / Frequency.QuadPart) - 1 : -1;
+    ASSERT(DueTime.QuadPart < 0);
+    WasSet = ExSetTimer(KdpScreenTimer, DueTime.QuadPart, 0, NULL);
+    ASSERT(!WasSet);
+}
+
+static
+VOID
 NTAPI
 KdpScreenDpcRoutine(
     _In_ PKDPC Dpc,
@@ -379,44 +604,75 @@ KdpScreenDpcRoutine(
     _In_opt_ PVOID SystemArgument1,
     _In_opt_ PVOID SystemArgument2)
 {
-    ULONG Length;
+    LARGE_INTEGER Now, Frequency;
 
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(DeferredContext);
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
 
-    /* One processor draws; one that finds it busy leaves its text to it */
-    while (InterlockedExchange(&KdpScreenDrawing, 1) == 0)
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+
+    if (InterlockedCompareExchange(&KdpScreenDrawing, 1, 0) == 0)
     {
-        Length = KdpScreenTakeQueued(KdpScreenDpcText);
-
-        /* The boot video driver only draws terminated strings */
-        if ((Length != 0) && KdpScreenCanDraw())
-        {
-            KdpScreenDpcText[Length] = ANSI_NULL;
-            InbvDisplayString(KdpScreenDpcText);
-        }
-
-        InterlockedExchange(&KdpScreenDrawing, 0);
-
-        if (!KdpScreenHasQueued())
-            break;
+        KdpScreenDrawQueued();
+        return;
     }
+
+    /* The holder's timer draws this text, unless a frame is already due: cancelling the timer hands the screen over */
+    Now = KeQueryPerformanceCounter(&Frequency);
+    ASSERT(Frequency.QuadPart >= KDP_SCREEN_RATE);
+    if (((Now.QuadPart - ReadNoFence64(&KdpScreenFrameStart)) >= (Frequency.QuadPart / KDP_SCREEN_RATE)) &&
+        ExCancelTimer(KdpScreenTimer, NULL))
+    {
+        KdpScreenDrawQueued();
+    }
+}
+
+static
+VOID
+NTAPI
+KdpScreenTimerRoutine(
+    _In_ PEX_TIMER Timer,
+    _In_opt_ PVOID Context)
+{
+    LONG Previous;
+
+    UNREFERENCED_PARAMETER(Context);
+    ASSERT(Timer == KdpScreenTimer);
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+    ASSERT(ReadNoFence(&KdpScreenDrawing) == 1);
+
+    if (KdpScreenHasQueued())
+    {
+        KdpScreenDrawQueued();
+        return;
+    }
+
+    Previous = InterlockedExchange(&KdpScreenDrawing, 0);
+    ASSERT(Previous == 1);
+
+    /* Text queued after the check above found its DPC still holding the screen */
+    if (KdpScreenHasQueued() && (InterlockedCompareExchange(&KdpScreenDrawing, 1, 0) == 0))
+        KdpScreenDrawQueued();
 }
 
 static
 VOID
 KdpScreenFlushStop(VOID)
 {
+    ULONG Length;
+
     if (KdpScreenStopLength == 0)
         return;
 
-    KdpScreenStopText[KdpScreenStopLength] = ANSI_NULL;
+    Length = KdpScreenStopLength;
+    KdpScreenStopText[Length] = ANSI_NULL;
     KdpScreenStopLength = 0;
 
     if (KdpScreenCanDraw())
-        InbvDisplayString(KdpScreenStopText);
+        KdpScreenDisplay(KdpScreenStopText, Length);
 }
 
 static
@@ -484,16 +740,18 @@ KdpScreenPrint(
     _In_ PCCH String,
     _In_ ULONG Length)
 {
-    if ((Length != 0) && !InbvIsBootDriverInstalled() && (KdpEarlyScreenRoutine != NULL))
+    PKDP_EARLY_SCREEN_ROUTINE EarlyScreen = KdpEarlyScreenRoutine;
+
+    if ((Length != 0) && !KdpScreenInitialised && (EarlyScreen != NULL))
     {
-        KdpEarlyScreenRoutine(String, Length);
+        EarlyScreen(String, Length);
         return;
     }
 
     if (!KdpScreenCanDraw() || (Length == 0))
         return;
 
-    if (KdpScreenMachineStopped() || !KdpScreenDpcReady)
+    if (KdpScreenMachineStopped() || !ReadAcquire(&KdpScreenDpcReady))
     {
         KdpScreenAddStop(String, Length);
         return;
@@ -530,28 +788,37 @@ KdpScreenInit(
 
     if (BootPhase == 0)
     {
-        /*
-         * The boot video driver is not there yet. Saying so keeps this
-         * provider out of the list until it can actually draw.
-         */
+        /* Until the boot video driver is there, only the early screen console can draw */
         DispatchTable->KdpPrintRoutine = KdpScreenPrint;
+        ASSERT(!KdpScreenJoinedEarly && !KdpScreenInitialised);
+        if (KdpEarlyScreenRoutine != NULL)
+        {
+            InsertTailList(&KdProviders, &DispatchTable->KdProvidersList);
+            KdpScreenJoinedEarly = TRUE;
+        }
         return STATUS_SUCCESS;
     }
 
     if (BootPhase == 1)
     {
+        KdpEarlyScreenRoutine = NULL;
+
         if (!InbvIsBootDriverInstalled())
             return STATUS_PORT_DISCONNECTED;
 
         KeInitializeSpinLock(&KdpScreenQueueLock);
         KeInitializeDpc(&KdpScreenDpc, KdpScreenDpcRoutine, NULL);
-        KdpScreenDpcReady = TRUE;
+        KdpScreenTimer = ExAllocateTimer(KdpScreenTimerRoutine, NULL, EX_TIMER_HIGH_RESOLUTION);
+        if (KdpScreenTimer != NULL)
+            WriteRelease(&KdpScreenDpcReady, TRUE);
 
         if (!KdpScreenAcquire())
             KdpScreenSetConsole(TRUE);
+        KdpScreenReplayBoot();
         KdpScreenInitialised = TRUE;
 
-        InsertTailList(&KdProviders, &DispatchTable->KdProvidersList);
+        if (!KdpScreenJoinedEarly)
+            InsertTailList(&KdProviders, &DispatchTable->KdProvidersList);
     }
 
     return STATUS_SUCCESS;

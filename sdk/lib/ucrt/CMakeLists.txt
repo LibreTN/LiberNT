@@ -22,10 +22,7 @@ if(${ARCH} STREQUAL "i386")
     include_directories(inc/i386)
 endif()
 
-remove_definitions(-D_WIN32_WINNT=${REACTOS_TARGET_NT} -DWINVER=${REACTOS_TARGET_NT})
 add_compile_definitions(
-    WINVER=0x600
-    _WIN32_WINNT=0x600
     _UCRT
     _CORECRT_BUILD
     _CRT_DECLARE_GLOBAL_VARIABLES_DIRECTLY
@@ -113,6 +110,10 @@ add_library(ucrt OBJECT
     ${UCRT_TIME_SOURCES}
     ${UCRT_VCRUNTIME_SOURCES}
 )
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT MSVC)
+    target_compile_options(ucrt PRIVATE -fno-auto-import)
+endif()
 
 target_link_libraries(ucrt vcruntime)
 add_dependencies(ucrt psdk asm)

@@ -309,7 +309,19 @@ static BOOL wined3d_caps_gl_ctx_create_attribs(struct wined3d_caps_gl_ctx *caps_
     return TRUE;
 }
 
-static BOOL wined3d_caps_gl_ctx_create(struct wined3d_adapter_gl *adapter_gl, struct wined3d_caps_gl_ctx *ctx)
+#if defined(__REACTOS__) && defined(REACTOS_WINE_WDDM)
+void wined3d_gl_use_software_icd(HWND window)
+{
+    BOOL (WINAPI *use_software_icd)(HWND);
+
+    use_software_icd = (void *)GetProcAddress(GetModuleHandleA("opengl32.dll"), "RosOpenGLUseSoftwareIcd");
+    if (!use_software_icd || !use_software_icd(window))
+        ERR("Failed to bind window %p to the software OpenGL driver.\n", window);
+}
+#endif
+
+static BOOL wined3d_caps_gl_ctx_create(struct wined3d_adapter_gl *adapter_gl, struct wined3d_caps_gl_ctx *ctx,
+        unsigned int wined3d_creation_flags)
 {
     PIXELFORMATDESCRIPTOR pfd;
     int iPixelFormat;
@@ -327,6 +339,10 @@ static BOOL wined3d_caps_gl_ctx_create(struct wined3d_adapter_gl *adapter_gl, st
         ERR("Failed to create a window.\n");
         goto fail;
     }
+#if defined(__REACTOS__) && defined(REACTOS_WINE_WDDM)
+    if (wined3d_creation_flags & WINED3D_SOFTWARE_RASTERIZER)
+        wined3d_gl_use_software_icd(ctx->wnd);
+#endif
 
     ctx->dc = GetDC(ctx->wnd);
     if (!ctx->dc)
@@ -545,6 +561,49 @@ static void test_pbo_functionality(struct wined3d_gl_info *gl_info)
         TRACE("PBO test successful.\n");
     }
 }
+
+#ifdef __REACTOS__
+static void test_buffer_storage_functionality(struct wined3d_gl_info *gl_info)
+{
+    /* VirtualBox's SVGA3D driver advertises the extension but never sends what is written through a persistent mapping to the GPU. */
+    static const unsigned int pattern = 0x11223344;
+    unsigned int *map, check = 0;
+    GLuint buffers[2];
+
+    if (!gl_info->supported[ARB_BUFFER_STORAGE] || !gl_info->supported[ARB_COPY_BUFFER])
+        return;
+
+    while (gl_info->gl_ops.gl.p_glGetError());
+    GL_EXTCALL(glGenBuffers(ARRAY_SIZE(buffers), buffers));
+    GL_EXTCALL(glBindBuffer(GL_COPY_READ_BUFFER, buffers[0]));
+    GL_EXTCALL(glBufferStorage(GL_COPY_READ_BUFFER, sizeof(pattern), NULL,
+            GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT));
+    map = GL_EXTCALL(glMapBufferRange(GL_COPY_READ_BUFFER, 0, sizeof(pattern),
+            GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT));
+    if (map)
+        *map = pattern;
+    GL_EXTCALL(glBindBuffer(GL_COPY_WRITE_BUFFER, buffers[1]));
+    GL_EXTCALL(glBufferData(GL_COPY_WRITE_BUFFER, sizeof(check), &check, GL_STREAM_COPY));
+    GL_EXTCALL(glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, sizeof(pattern)));
+    GL_EXTCALL(glGetBufferSubData(GL_COPY_WRITE_BUFFER, 0, sizeof(check), &check));
+    if (map)
+        GL_EXTCALL(glUnmapBuffer(GL_COPY_READ_BUFFER));
+    GL_EXTCALL(glBindBuffer(GL_COPY_WRITE_BUFFER, 0));
+    GL_EXTCALL(glBindBuffer(GL_COPY_READ_BUFFER, 0));
+    GL_EXTCALL(glDeleteBuffers(ARRAY_SIZE(buffers), buffers));
+    checkGLcall("Buffer storage test");
+
+    if (map && check == pattern)
+    {
+        TRACE("Buffer storage test passed.\n");
+        return;
+    }
+
+    WARN_(d3d_perf)("Data written through a persistent mapping does not reach the GPU (read %#x).\n"
+            "Disabling GL_ARB_buffer_storage.\n", check);
+    gl_info->supported[ARB_BUFFER_STORAGE] = FALSE;
+}
+#endif
 
 static BOOL match_dx10_capable(const struct wined3d_gl_info *gl_info, struct wined3d_caps_gl_ctx *ctx,
         const char *gl_renderer, enum wined3d_gl_vendor gl_vendor,
@@ -1317,6 +1376,9 @@ static void fixup_extensions(struct wined3d_gl_info *gl_info, struct wined3d_cap
 
     /* Find out if PBOs work as they are supposed to. */
     test_pbo_functionality(gl_info);
+#ifdef __REACTOS__
+    test_buffer_storage_functionality(gl_info);
+#endif
 }
 
 static unsigned int wined3d_parse_gl_version(const char *gl_version)
@@ -2178,6 +2240,14 @@ static enum wined3d_pci_device wined3d_guess_card(enum wined3d_feature_level fea
      * Keep its hardware vendor for both adapter identity and quirk matching. */
     if (*card_vendor == HW_VENDOR_BROADCOM)
         return wined3d_gpu_from_feature_level(card_vendor, feature_level);
+
+#ifdef __REACTOS__
+    if (*card_vendor == HW_VENDOR_SOFTWARE)
+    {
+        *card_vendor = HW_VENDOR_MICROSOFT;
+        return CARD_MICROSOFT_BASIC_RENDER;
+    }
+#endif
 
     for (i = 0; i < ARRAY_SIZE(card_vendor_table); ++i)
     {
@@ -5275,7 +5345,7 @@ static BOOL wined3d_adapter_gl_init(struct wined3d_adapter_gl *adapter_gl,
     gl_info->p_glEnableWINE = gl_info->gl_ops.gl.p_glEnable;
     gl_info->p_glDisableWINE = gl_info->gl_ops.gl.p_glDisable;
 
-    if (!wined3d_caps_gl_ctx_create(adapter_gl, &caps_gl_ctx))
+    if (!wined3d_caps_gl_ctx_create(adapter_gl, &caps_gl_ctx, wined3d_creation_flags))
     {
         ERR("Failed to get a GL context for adapter %p.\n", adapter_gl);
         return FALSE;
@@ -5363,6 +5433,10 @@ static BOOL wined3d_adapter_gl_init(struct wined3d_adapter_gl *adapter_gl,
     }
     TRACE("Reporting (fake) driver version 0x%08x-0x%08x.\n",
             driver_info->version_high, driver_info->version_low);
+#if defined(__REACTOS__) && defined(REACTOS_WINE_WDDM)
+    adapter_gl->a.software_rasterizer = (wined3d_creation_flags & WINED3D_SOFTWARE_RASTERIZER)
+            && driver_info->vendor == HW_VENDOR_MICROSOFT && driver_info->device == CARD_MICROSOFT_BASIC_RENDER;
+#endif
 
     wined3d_adapter_init_fb_cfgs(adapter_gl, caps_gl_ctx.dc);
     /* We haven't found any suitable formats. This should only happen in

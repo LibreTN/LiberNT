@@ -14,7 +14,7 @@
 #include <ndk/mmfuncs.h>
 #include <ndk/psfuncs.h>
 #include <ndk/iofuncs.h>
-#include <reactos/pico.h>
+#include <libernt/pico.h>
 #include <pseh/pseh2.h>
 #include <bcrypt.h>
 #include <ntstrsafe.h>
@@ -209,6 +209,10 @@ typedef struct _LX_FILE_OPS
 } LX_FILE_OPS, *PLX_FILE_OPS;
 
 #define LX_TTY_BUFFER 4096
+/* FIXME: Linux bounds the pending queues by tty_buffer memory accounting, so what it accepts depends on write sizes */
+#define LX_TTY_PENDING 16384
+#define LX_TTY_OUTPUT (LX_TTY_BUFFER + LX_TTY_PENDING)
+#define LX_TTY_LINE_EOF 0x8000
 #define LX_TTY_CONSOLE   0x00000001
 #define LX_TTY_LOCKED    0x00000002
 #define LX_TTY_NT_MASTER 0x00000004
@@ -249,16 +253,29 @@ typedef struct _LX_TTY
     BOOLEAN Locked;
     BOOLEAN SlaveOpened;
     BOOLEAN NtMaster;
-    BOOLEAN EofPending;
+    BOOLEAN LiteralNext;
+    BOOLEAN Stopped;
+    BOOLEAN TcoStopped;
+    BOOLEAN MasterStopped;
+    BOOLEAN Packet;
+    UCHAR PacketStatus;
+    ULONG Column;
+    ULONG CanonColumn;
     ULONG LineLength;
     ULONG ReadyLength;
+    ULONG LineCount;
+    ULONG PendingLength;
     ULONG OutputLength;
+    ULONG HeldLength;
     LX_POLL_HEAD Poll;
     LX_POLL_HEAD MasterPoll;
     PLX_INSTANCE Instance;
+    USHORT LineEnds[LX_TTY_BUFFER];
     UCHAR Line[LX_TTY_BUFFER];
     UCHAR Ready[LX_TTY_BUFFER];
-    UCHAR Output[LX_TTY_BUFFER];
+    UCHAR Pending[LX_TTY_PENDING];
+    UCHAR Output[LX_TTY_OUTPUT];
+    UCHAR Held[LX_TTY_BUFFER];
 } LX_TTY, *PLX_TTY;
 
 struct _LX_FILE
@@ -283,6 +300,7 @@ struct _LX_FILE
     BOOLEAN DirRestart;
     BOOLEAN DirEnd;
     LONG64 DirOffset;
+    LONG64 DirSkip;
     ULONG64 Ino;
     BOOLEAN PollOnly;
     KSPIN_LOCK EpollLock;
@@ -304,6 +322,7 @@ struct _LX_FILE
     BOOLEAN MountsRead;
     PSTR SynthRelative;
     BOOLEAN Flocked;
+    BOOLEAN RecordLocked;
 };
 
 typedef enum _LX_FS_KIND
@@ -475,6 +494,7 @@ struct _LX_INSTANCE
     ULONG NextDetachedId;
     ULONG NextPeerGroup;
     LIST_ENTRY Loops;
+    LIST_ENTRY NtWatches;
 };
 
 typedef struct _LX_NODE
@@ -638,6 +658,9 @@ struct _LX_PROCESS
     LIST_ENTRY Threads;
     volatile LONG64 Pending;
     LX_SIGINFO PendingInfo[LX_NSIG];
+    LIST_ENTRY SignalQueue;
+    ULONG SignalQueued;
+    BOOLEAN RecordLocks;
     ULONG64 SigTrampoline;
     LONG WaitStatus;
     BOOLEAN WaitStatusValid;
@@ -685,6 +708,7 @@ struct _LX_PROCESS
     ULONG64 Auxv[LX_AUXV_WORDS];
     LONG64 ExitTime;
     PLX_ITIMER RealTimer;
+    PVOID CpuTimer[2];
     ULONG Trace;
     LIST_ENTRY Timers;
     LONG NextTimerId;
@@ -782,6 +806,7 @@ struct _LX_THREAD
     ULONG64 RobustList;
     LONG64 Restart;
     ULONG64 RestartArgument;
+    LONG64 SleepDeadline;
     PLX_NS NsOverride[LxNsCount];
     PLX_FS_STATE Fs;
     struct _LX_THREAD *Vfork;
@@ -959,6 +984,7 @@ NTSTATUS LxHugeCopyPage(_In_ PVOID From, _In_ PVOID To);
 LONG64 LxHugeStoreRead(_In_ PLX_HUGE_STORE Store, _In_ ULONG64 Offset, _In_ ULONG64 Buffer, _In_ ULONG64 Length);
 PLX_FILE LxHugeFileCreate(_In_ PCSTR Path);
 PVOID LxAlloc(_In_ SIZE_T Size);
+PVOID LxAllocString(_In_ SIZE_T Size);
 VOID LxFree(_In_opt_ PVOID Buffer);
 PVOID LxAllocPaged(_In_ SIZE_T Size);
 VOID LxFreePaged(_In_opt_ PVOID Buffer);
@@ -1027,6 +1053,9 @@ VOID LxVforkAbandon(_Inout_ PLX_THREAD Thread);
 VOID LxPollHeadInit(_Out_ PLX_POLL_HEAD Head);
 VOID LxFlockInitialize(VOID);
 VOID LxFlockRelease(_In_ PLX_FILE File);
+VOID LxInetInitialize(VOID);
+VOID LxRecordLocksClosed(_In_ PLX_PROCESS Process, _In_ PLX_FILE File);
+VOID LxRecordLocksPurge(_In_ PLX_PROCESS Process);
 VOID LxEventSourceInit(_Out_ PLX_EVENT_SOURCE Source);
 VOID LxEventSourceSignal(_In_ PLX_EVENT_SOURCE Source);
 VOID LxPollAdd(_In_ PLX_POLL_HEAD Head, _Inout_ PLX_POLL_ENTRY Entry);
@@ -1159,6 +1188,7 @@ VOID LxUnixDiagFree(_In_opt_ PLX_UNIX_DIAG Entries, _In_ ULONG Count);
 BOOLEAN LxNetlinkIsFile(_In_ PLX_FILE File);
 LONG64 LxNetDeviceIoctl(_In_ PLX_PROCESS Process, _In_ ULONG Request, _In_ ULONG64 Argument);
 ULONG LxNetlinkAddressIndex(_In_ ULONG Address);
+ULONG LxNetlinkSourceAddress(_In_ ULONG Destination);
 BOOLEAN LxInetIsFile(_In_ PLX_FILE File);
 LONG64 LxInetBind(_In_ PLX_CALL Call, _In_ PLX_FILE File);
 LONG64 LxInetListen(_In_ PLX_CALL Call, _In_ PLX_FILE File);
@@ -1207,6 +1237,7 @@ VOID LxNsInstanceShutdown(_In_ PLX_INSTANCE Instance);
 PCSTR LxNsName(_In_ LX_NS_KIND Kind);
 LONG64 LxTimeNsOffset(_In_opt_ PLX_PROCESS Process, _In_ ULONG Clock);
 LONG LxQueryClockIn(_In_opt_ PLX_PROCESS Process, _In_ ULONG Clock, _Out_ PLX_TIMESPEC Timespec);
+LONG LxQueryCpuClock(_In_opt_ PLX_PROCESS Viewer, _In_ LONG Clock, _Out_ PLX_TIMESPEC Timespec);
 LONG LxNsInheritProcess(_Inout_ PLX_PROCESS Child, _In_ PLX_PROCESS Parent, _In_ ULONG64 Flags);
 VOID LxNsAttachRoot(_Inout_ PLX_PROCESS Process, _In_ PLX_INSTANCE Instance);
 VOID LxNsReleaseProcess(_Inout_ PLX_PROCESS Process);
@@ -1269,6 +1300,7 @@ LONG LxVfsTruncate(_In_ PLX_NODE Node, _In_ LONG64 Length);
 LONG LxVfsReadlink(_In_ PLX_PROCESS Process, _In_ PLX_NODE Node, _Out_ PSTR *Target);
 LONG LxNtStatHandleType(_In_ HANDLE Handle, _Out_ PLX_STAT Stat);
 LONG LxFifoOpen(_In_ PLX_PROCESS Process, _In_ PLX_NODE Node, _In_ ULONG Flags, _Out_ PLX_FILE *Result);
+LONG LxFifoLookupNode(_In_ PLX_PROCESS Process, _In_ PLX_FILE File, _Out_ PLX_NODE Node);
 LONG LxPipeCreatePair(_In_opt_ PLX_PROCESS Process, _In_ ULONG Flags, _Out_ PLX_FILE *ReadEnd, _Out_ PLX_FILE *WriteEnd);
 LONG LxPipeSetSize(_In_ PLX_FILE File, _In_ ULONG Size);
 LONG LxPipeGetSize(_In_ PLX_FILE File);
@@ -1367,6 +1399,8 @@ LONG LxTmpfsXattrWrite(_In_ PLX_TMPFS_INODE Inode, _In_reads_bytes_(Length) PUCH
 LONG LxTmpfsOpenFile(_In_ PLX_TMPFS_INODE Inode, _In_ ULONG Flags, _Out_ PLX_FILE *File);
 LONG LxTmpfsCreateAnonymous(_In_ ULONG Mode, _In_ ULONG Uid, _In_ ULONG Gid, _Out_ PLX_FILE *File);
 PLX_TMPFS_INODE LxTmpfsFileInode(_In_opt_ PLX_FILE File);
+VOID LxTmpfsFileAccessed(_In_ PLX_FILE File);
+VOID LxTmpfsFileModified(_In_ PLX_FILE File);
 NTSTATUS LxTmpfsMapSection(_In_ PLX_TMPFS_INODE Inode, _In_ BOOLEAN Shared, _Out_ PHANDLE Section, _Out_opt_ PULONG64 Size);
 LONG64 LxTmpfsReadKernel(_In_ PLX_TMPFS_INODE Inode, _Out_writes_bytes_(Length) PVOID Buffer, _In_ ULONG Length,
                          _In_ ULONG64 Offset);
@@ -1560,6 +1594,7 @@ VOID LxProcessExited(_In_ PLX_PROCESS Process, _In_ NTSTATUS ExitStatus);
 VOID LxProcessThreadExited(_In_ PLX_PROCESS Process, _In_ ULONG Tid);
 VOID LxItimerRelease(_In_ PLX_PROCESS Process);
 VOID LxPosixTimersRelease(_In_ PLX_PROCESS Process, _In_ BOOLEAN Free);
+VOID LxPosixTimerDequeued(_In_ PLX_PROCESS Process, _Inout_ PLX_SIGINFO Info);
 VOID LxProcessRegister(_In_ PLX_PROCESS Process);
 VOID LxProcessUnregister(_In_ PLX_PROCESS Process);
 VOID LxProcessCloseFiles(_In_ PLX_PROCESS Process);
@@ -1633,7 +1668,9 @@ BOOLEAN LxGpuHostIoctl(_In_ PFILE_OBJECT FileObject, _Inout_ PIRP Irp, _In_ PIO_
 NTSTATUS LxIpcCreateSection(_In_ ULONG64 Size, _Out_ PVOID *Section);
 
 LONG LxSignalFromException(_In_ NTSTATUS ExceptionCode, _Out_ PLONG Code);
-VOID LxSignalSend(_In_ PLX_PROCESS Target, _In_opt_ PLX_THREAD TargetThread, _In_ LONG Signal, _In_opt_ PLX_SIGINFO Info);
+LONG LxSignalSend(_In_ PLX_PROCESS Target, _In_opt_ PLX_THREAD TargetThread, _In_ LONG Signal, _In_opt_ PLX_SIGINFO Info);
+VOID LxSignalFlushQueued(_In_ PLX_PROCESS Process, _In_opt_ PLX_THREAD Thread, _In_ LONG Signal);
+VOID LxSignalRestoreWaitMask(_In_ PLX_THREAD Thread);
 VOID LxSignalCheckPending(_In_ PLX_THREAD Thread, _Inout_ PKTRAP_FRAME TrapFrame, _Inout_opt_ PKEXCEPTION_FRAME ExceptionFrame);
 VOID LxSeccompInherit(_Inout_ PLX_THREAD Thread, _In_ PLX_THREAD Parent);
 VOID LxSeccompRelease(_Inout_ PLX_THREAD Thread);
@@ -1645,6 +1682,7 @@ LONG LxSeccompWriteActionsLogged(_In_ PLX_PROCESS Process, _In_reads_bytes_(Leng
 PLX_FILE LxAnonFileCreate(_In_ const LX_FILE_OPS *Ops, _In_ ULONG Flags, _In_ PCSTR Name, _In_ SIZE_T ObjectSize);
 LONG LxAnonStat(_In_ PLX_FILE File, _Out_ PLX_STAT Stat);
 BOOLEAN LxSignalDeliverFault(_In_ PLX_THREAD Thread, _Inout_ PKTRAP_FRAME TrapFrame, _Inout_opt_ PKEXCEPTION_FRAME ExceptionFrame, _In_ LONG Signal, _In_ PLX_SIGINFO Info);
+VOID LxThreadPublish(_In_ PLX_THREAD Thread);
 VOID LxThreadAttach(_In_ PLX_THREAD Thread);
 BOOLEAN LxThreadDetach(_In_ PLX_THREAD Thread);
 BOOLEAN LxSignalIgnoredByDefault(_In_ LONG Signal);

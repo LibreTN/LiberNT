@@ -29,6 +29,9 @@
 
 
 #define NTFS_MAX_ATTRIBUTE_LIST_RECURSION 8
+#define NTFS_SEQUENCE_NUMBER_STRIDE 512
+#define NTFS_MAX_RECORD_SIZE 0x10000
+#define NTFS_INDEX_BLOCK_ENTRIES 0x18
 
 typedef struct _NTFS_VOLUME_INFO
 {
@@ -50,14 +53,90 @@ static ULONGLONG NtfsGetAttributeSize(PNTFS_ATTR_RECORD AttrRecord)
         return AttrRecord->Resident.ValueLength;
 }
 
-static PUCHAR NtfsDecodeRun(PUCHAR DataRun, LONGLONG *DataRunOffset, ULONGLONG *DataRunLength)
+/* The attribute at Attr is the end marker or lies, with its name, before End */
+static BOOLEAN NtfsAttributeFits(PNTFS_ATTR_RECORD Attr, PVOID End)
+{
+    SIZE_T Room = (PUCHAR)End - (PUCHAR)Attr;
+
+    if ((PUCHAR)Attr >= (PUCHAR)End || Room < sizeof(Attr->Type))
+        return FALSE;
+    if (Attr->Type == NTFS_ATTR_TYPE_END)
+        return TRUE;
+
+    return Room >= (SIZE_T)FIELD_OFFSET(NTFS_ATTR_RECORD, Resident) &&
+           Attr->IsNonResident <= 1 &&
+           Attr->Length >= (Attr->IsNonResident ? (ULONG)FIELD_OFFSET(NTFS_ATTR_RECORD, NonResident.CompressedSize)
+                                                : (ULONG)(FIELD_OFFSET(NTFS_ATTR_RECORD, Resident) + sizeof(Attr->Resident))) &&
+           Attr->Length <= Room &&
+           (Attr->NameLength == 0 ||
+            (Attr->NameOffset <= Attr->Length &&
+             Attr->NameLength * sizeof(WCHAR) <= Attr->Length - Attr->NameOffset));
+}
+
+/* The attribute list entry at Entry is the end marker or lies, with its name, before End */
+static BOOLEAN NtfsListEntryFits(PNTFS_ATTR_LIST_ATTR Entry, PVOID End)
+{
+    SIZE_T Room = (PUCHAR)End - (PUCHAR)Entry;
+
+    if ((PUCHAR)Entry >= (PUCHAR)End || Room < sizeof(Entry->Type))
+        return FALSE;
+    if (Entry->Type == NTFS_ATTR_TYPE_END)
+        return TRUE;
+
+    return Room >= (SIZE_T)FIELD_OFFSET(NTFS_ATTR_LIST_ATTR, Name) &&
+           Entry->RecLength >= FIELD_OFFSET(NTFS_ATTR_LIST_ATTR, Name) &&
+           Entry->RecLength <= Room &&
+           (Entry->NameLength == 0 ||
+            (Entry->NameOffset <= Entry->RecLength &&
+             Entry->NameLength * sizeof(WCHAR) <= (ULONG)(Entry->RecLength - Entry->NameOffset)));
+}
+
+/* The index entry at Entry lies before End, and so does the file name of an entry that is not the last */
+static BOOLEAN NtfsIndexEntryFits(PNTFS_INDEX_ENTRY Entry, PVOID End)
+{
+    SIZE_T Room = (PUCHAR)End - (PUCHAR)Entry;
+
+    if ((PUCHAR)Entry >= (PUCHAR)End ||
+        Room < (SIZE_T)FIELD_OFFSET(NTFS_INDEX_ENTRY, FileName) ||
+        Entry->Length < FIELD_OFFSET(NTFS_INDEX_ENTRY, FileName) ||
+        Entry->Length > Room)
+    {
+        return FALSE;
+    }
+
+    return (Entry->Flags & NTFS_INDEX_ENTRY_END) ||
+           (Entry->Length >= FIELD_OFFSET(NTFS_INDEX_ENTRY, FileName.FileName) &&
+            Entry->FileName.FileNameLength * sizeof(WCHAR) <=
+                (ULONG)(Entry->Length - FIELD_OFFSET(NTFS_INDEX_ENTRY, FileName.FileName)));
+}
+
+/* The first attribute of a file record of RecordSize bytes, or NULL when its offset leaves the record */
+static PNTFS_ATTR_RECORD NtfsFirstAttribute(PNTFS_MFT_RECORD MftRecord, ULONG RecordSize)
+{
+    if (MftRecord->AttributesOffset >= RecordSize)
+        return NULL;
+
+    return (PNTFS_ATTR_RECORD)((PCHAR)MftRecord + MftRecord->AttributesOffset);
+}
+
+static PUCHAR NtfsDecodeRun(PUCHAR DataRun, PUCHAR End, LONGLONG *DataRunOffset, ULONGLONG *DataRunLength)
 {
     UCHAR DataRunOffsetSize;
     UCHAR DataRunLengthSize;
-    CHAR i;
+    UCHAR i;
+    ULONGLONG Offset = 0;
+
+    if (DataRun >= End || *DataRun == 0)
+        return NULL;
 
     DataRunOffsetSize = (*DataRun >> 4) & 0xF;
     DataRunLengthSize = *DataRun & 0xF;
+    if (DataRunLengthSize == 0 || DataRunLengthSize > sizeof(*DataRunLength) ||
+        DataRunOffsetSize > sizeof(*DataRunOffset) ||
+        (SIZE_T)(End - DataRun - 1) < DataRunLengthSize + DataRunOffsetSize)
+    {
+        return NULL;
+    }
     *DataRunOffset = 0;
     *DataRunLength = 0;
     DataRun++;
@@ -67,6 +146,9 @@ static PUCHAR NtfsDecodeRun(PUCHAR DataRun, LONGLONG *DataRunOffset, ULONGLONG *
         DataRun++;
     }
 
+    if (*DataRunLength == 0)
+        return NULL;
+
     /* NTFS 3+ sparse files */
     if (DataRunOffsetSize == 0)
     {
@@ -74,13 +156,15 @@ static PUCHAR NtfsDecodeRun(PUCHAR DataRun, LONGLONG *DataRunOffset, ULONGLONG *
     }
     else
     {
-        for (i = 0; i < DataRunOffsetSize - 1; i++)
+        for (i = 0; i < DataRunOffsetSize; i++)
         {
-            *DataRunOffset += ((ULONG64)*DataRun) << (i * 8);
+            Offset |= (ULONGLONG)*DataRun << (i * 8);
             DataRun++;
         }
         /* The last byte contains sign so we must process it different way. */
-        *DataRunOffset = ((LONG64)(CHAR)(*(DataRun++)) << (i * 8)) + *DataRunOffset;
+        if (DataRunOffsetSize < sizeof(Offset) && (DataRun[-1] & 0x80))
+            Offset |= ~0ULL << (DataRunOffsetSize * 8);
+        *DataRunOffset = (LONGLONG)Offset;
     }
 
     return DataRun;
@@ -89,19 +173,56 @@ static PUCHAR NtfsDecodeRun(PUCHAR DataRun, LONGLONG *DataRunOffset, ULONGLONG *
 static PNTFS_ATTR_CONTEXT NtfsPrepareAttributeContext(PNTFS_ATTR_RECORD AttrRecord)
 {
     PNTFS_ATTR_CONTEXT Context;
+    SIZE_T Size = (SIZE_T)FIELD_OFFSET(NTFS_ATTR_CONTEXT, Record) + AttrRecord->Length;
 
-    Context = FwAllocate(FIELD_OFFSET(NTFS_ATTR_CONTEXT, Record) + AttrRecord->Length);
+    if (Size < AttrRecord->Length)
+        return NULL;
+
+    if (AttrRecord->Length < FIELD_OFFSET(NTFS_ATTR_RECORD, Resident) || AttrRecord->IsNonResident > 1)
+        return NULL;
+    if (AttrRecord->IsNonResident)
+    {
+        if (AttrRecord->Length < FIELD_OFFSET(NTFS_ATTR_RECORD, NonResident.CompressedSize) ||
+            AttrRecord->NonResident.MappingPairsOffset < FIELD_OFFSET(NTFS_ATTR_RECORD, NonResident.CompressedSize) ||
+            AttrRecord->NonResident.MappingPairsOffset >= AttrRecord->Length)
+        {
+            return NULL;
+        }
+    }
+    else if (AttrRecord->Length < FIELD_OFFSET(NTFS_ATTR_RECORD, Resident) + sizeof(AttrRecord->Resident) ||
+             AttrRecord->Resident.ValueOffset > AttrRecord->Length ||
+             AttrRecord->Resident.ValueLength > AttrRecord->Length - AttrRecord->Resident.ValueOffset)
+    {
+        return NULL;
+    }
+
+    Context = FwAllocate(Size);
+    if (!Context)
+        return NULL;
+
     RtlCopyMemory(&Context->Record, AttrRecord, AttrRecord->Length);
     if (AttrRecord->IsNonResident)
     {
         LONGLONG DataRunOffset;
         ULONGLONG DataRunLength;
+        BOOLEAN Sparse;
 
         Context->CacheRun = (PUCHAR)&Context->Record + Context->Record.NonResident.MappingPairsOffset;
         Context->CacheRunOffset = 0;
-        Context->CacheRun = NtfsDecodeRun(Context->CacheRun, &DataRunOffset, &DataRunLength);
+        Sparse = (*Context->CacheRun >> 4) == 0;
+        if (*Context->CacheRun == 0)
+        {
+            Context->CacheRunLength = 0;
+            return Context;
+        }
+        Context->CacheRun = NtfsDecodeRun(Context->CacheRun, (PUCHAR)&Context->Record + Context->Record.Length, &DataRunOffset, &DataRunLength);
+        if (!Context->CacheRun)
+        {
+            FwFree(Context);
+            return NULL;
+        }
         Context->CacheRunLength = DataRunLength;
-        if (DataRunOffset != -1)
+        if (!Sparse)
         {
             /* Normal run. */
             Context->CacheRunStartLCN =
@@ -134,152 +255,81 @@ static BOOLEAN NtfsDiskRead(PNTFS_VOLUME_INFO Volume, ULONGLONG Offset, ULONGLON
 
 static ULONG NtfsReadAttribute(PNTFS_VOLUME_INFO Volume, PNTFS_ATTR_CONTEXT Context, ULONGLONG Offset, PCHAR Buffer, ULONG Length)
 {
-    ULONGLONG LastLCN;
-    PUCHAR DataRun;
+    ULONGLONG LastLCN = 0, CurrentOffset = 0, RunBytes, Skip, DataRunLength;
+    ULONGLONG FileSize = NtfsGetAttributeSize(&Context->Record);
     LONGLONG DataRunOffset;
-    ULONGLONG DataRunLength;
-    LONGLONG DataRunStartLCN;
-    ULONGLONG CurrentOffset;
-    ULONG ReadLength;
-    ULONG AlreadyRead;
+    PUCHAR DataRun, End;
+    ULONG ReadLength, AlreadyRead = 0;
+    BOOLEAN Sparse;
+
+    if (Offset >= FileSize || Length == 0)
+        return 0;
+    if (Length > FileSize - Offset)
+        Length = (ULONG)(FileSize - Offset);
 
     if (!Context->Record.IsNonResident)
     {
-        if (Offset > Context->Record.Resident.ValueLength)
-            return 0;
-        if (Offset + Length > Context->Record.Resident.ValueLength)
-            Length = (ULONG)(Context->Record.Resident.ValueLength - Offset);
         RtlCopyMemory(Buffer, (PCHAR)&Context->Record + Context->Record.Resident.ValueOffset + Offset, Length);
         return Length;
     }
 
-    /*
-     * Non-resident attribute
-     */
-
-    /*
-     * I. Find the corresponding start data run.
-     */
-
-    AlreadyRead = 0;
-
-    // FIXME: Cache seems to be non-working. Disable it for now
-    //if(Context->CacheRunOffset <= Offset && Offset < Context->CacheRunOffset + Context->CacheRunLength * Volume->ClusterSize)
-    if (0)
+    if (Volume->ClusterSize == 0 || Context->Record.NonResident.DataSize < 0 ||
+        Context->Record.NonResident.InitializedSize < 0 ||
+        Context->Record.NonResident.InitializedSize > Context->Record.NonResident.DataSize)
     {
-        DataRun = Context->CacheRun;
-        LastLCN = Context->CacheRunLastLCN;
-        DataRunStartLCN = Context->CacheRunStartLCN;
-        DataRunLength = Context->CacheRunLength;
-        CurrentOffset = Context->CacheRunCurrentOffset;
+        return 0;
     }
-    else
+
+    DataRun = (PUCHAR)&Context->Record + Context->Record.NonResident.MappingPairsOffset;
+    End = (PUCHAR)&Context->Record + Context->Record.Length;
+    while (Length != 0)
     {
-        LastLCN = 0;
-        DataRun = (PUCHAR)&Context->Record + Context->Record.NonResident.MappingPairsOffset;
-        CurrentOffset = 0;
-
-        while (1)
+        if (Offset >= (ULONGLONG)Context->Record.NonResident.InitializedSize)
         {
-            DataRun = NtfsDecodeRun(DataRun, &DataRunOffset, &DataRunLength);
-            if (DataRunOffset != -1)
-            {
-                /* Normal data run. */
-                DataRunStartLCN = LastLCN + DataRunOffset;
-                LastLCN = DataRunStartLCN;
-            }
-            else
-            {
-                /* Sparse data run. */
-                DataRunStartLCN = -1;
-            }
-
-            if (Offset >= CurrentOffset &&
-                Offset < CurrentOffset + (DataRunLength * Volume->ClusterSize))
+            RtlZeroMemory(Buffer, Length);
+            return AlreadyRead + Length;
+        }
+        if (DataRun >= End || *DataRun == 0)
+            break;
+        Sparse = (*DataRun >> 4) == 0;
+        DataRun = NtfsDecodeRun(DataRun, End, &DataRunOffset, &DataRunLength);
+        if (!DataRun || DataRunLength > (~0ULL - CurrentOffset) / Volume->ClusterSize)
+            break;
+        RunBytes = DataRunLength * Volume->ClusterSize;
+        if (!Sparse)
+        {
+            if ((DataRunOffset < 0 && (0ULL - (ULONGLONG)DataRunOffset) > LastLCN) ||
+                (DataRunOffset >= 0 && (ULONGLONG)DataRunOffset > (~0ULL >> 1) - LastLCN))
             {
                 break;
             }
-
-            if (*DataRun == 0)
+            LastLCN += DataRunOffset;
+            if (LastLCN > Volume->Device.Length / Volume->ClusterSize ||
+                DataRunLength > Volume->Device.Length / Volume->ClusterSize - LastLCN)
             {
-                return AlreadyRead;
+                break;
             }
-
-            CurrentOffset += DataRunLength * Volume->ClusterSize;
         }
-    }
+        if (Offset >= CurrentOffset + RunBytes)
+        {
+            CurrentOffset += RunBytes;
+            continue;
+        }
 
-    /*
-     * II. Go through the run list and read the data
-     */
+        Skip = Offset - CurrentOffset;
+        ReadLength = (ULONG)min(RunBytes - Skip, Length);
+        ReadLength = (ULONG)min(ReadLength, (ULONGLONG)Context->Record.NonResident.InitializedSize - Offset);
+        if (Sparse)
+            RtlZeroMemory(Buffer, ReadLength);
+        else if (!NtfsDiskRead(Volume, LastLCN * Volume->ClusterSize + Skip, ReadLength, Buffer))
+            break;
 
-    ReadLength = (ULONG)min(DataRunLength * Volume->ClusterSize - (Offset - CurrentOffset), Length);
-    if (DataRunStartLCN == -1)
-        RtlZeroMemory(Buffer, ReadLength);
-    if (DataRunStartLCN == -1 || NtfsDiskRead(Volume, DataRunStartLCN * Volume->ClusterSize + Offset - CurrentOffset, ReadLength, Buffer))
-    {
         Length -= ReadLength;
         Buffer += ReadLength;
         AlreadyRead += ReadLength;
-
-        if (ReadLength == DataRunLength * Volume->ClusterSize - (Offset - CurrentOffset))
-        {
-            CurrentOffset += DataRunLength * Volume->ClusterSize;
-            DataRun = NtfsDecodeRun(DataRun, &DataRunOffset, &DataRunLength);
-            if (DataRunOffset != (ULONGLONG)-1)
-            {
-                DataRunStartLCN = LastLCN + DataRunOffset;
-                LastLCN = DataRunStartLCN;
-            }
-            else
-                DataRunStartLCN = -1;
-        }
-
-        while (Length > 0)
-        {
-            ReadLength = (ULONG)min(DataRunLength * Volume->ClusterSize, Length);
-            if (DataRunStartLCN == -1)
-                RtlZeroMemory(Buffer, ReadLength);
-            else if (!NtfsDiskRead(Volume, DataRunStartLCN * Volume->ClusterSize, ReadLength, Buffer))
-                break;
-
-            Length -= ReadLength;
-            Buffer += ReadLength;
-            AlreadyRead += ReadLength;
-
-            /* We finished this request, but there still data in this data run. */
-            if (Length == 0 && ReadLength != DataRunLength * Volume->ClusterSize)
-                break;
-
-            /*
-             * Go to next run in the list.
-             */
-
-            if (*DataRun == 0)
-                break;
-            CurrentOffset += DataRunLength * Volume->ClusterSize;
-            DataRun = NtfsDecodeRun(DataRun, &DataRunOffset, &DataRunLength);
-            if (DataRunOffset != -1)
-            {
-                /* Normal data run. */
-                DataRunStartLCN = LastLCN + DataRunOffset;
-                LastLCN = DataRunStartLCN;
-            }
-            else
-            {
-                /* Sparse data run. */
-                DataRunStartLCN = -1;
-            }
-        } /* while */
-
-    } /* if Disk */
-
-    Context->CacheRun = DataRun;
-    Context->CacheRunOffset = Offset + AlreadyRead;
-    Context->CacheRunStartLCN = DataRunStartLCN;
-    Context->CacheRunLength = DataRunLength;
-    Context->CacheRunLastLCN = LastLCN;
-    Context->CacheRunCurrentOffset = CurrentOffset;
+        Offset += ReadLength;
+        CurrentOffset += RunBytes;
+    }
 
     return AlreadyRead;
 }
@@ -316,7 +366,7 @@ static PNTFS_ATTR_CONTEXT NtfsFindAttributeHelperList(
     if (!MftRecord)
         return NULL;
 
-    while (AttrListRecord < AttrListRecordEnd)
+    while (NtfsListEntryFits(AttrListRecord, AttrListRecordEnd))
     {
         ULONGLONG MftIndex = AttrListRecord->BaseFileRef & NTFS_MFT_MASK;
         ULONG AttrType = AttrListRecord->Type;
@@ -348,8 +398,10 @@ static PNTFS_ATTR_CONTEXT NtfsFindAttributeHelperList(
                         goto skip;
                 }
 
-                AttrRecord = (PNTFS_ATTR_RECORD)((PCHAR)MftRecord + MftRecord->AttributesOffset);
+                AttrRecord = NtfsFirstAttribute(MftRecord, Volume->MftRecordSize);
                 AttrRecordEnd = (PNTFS_ATTR_RECORD)((PCHAR)MftRecord + Volume->MftRecordSize);
+                if (!AttrRecord)
+                    goto skip;
 
                 Context = NtfsFindAttributeHelper(Volume, MftIndex,
                                                   AttrRecord, AttrRecordEnd,
@@ -390,7 +442,7 @@ static PNTFS_ATTR_CONTEXT NtfsFindAttributeHelper(
     if (RecursionLimit < 1)
         return NULL;
 
-    while (AttrRecord < AttrRecordEnd)
+    while (NtfsAttributeFits(AttrRecord, AttrRecordEnd))
     {
         ULONG AttrType = AttrRecord->Type;
         ULONG AttrInstance = AttrRecord->Instance;
@@ -412,6 +464,8 @@ static PNTFS_ATTR_CONTEXT NtfsFindAttributeHelper(
             PNTFS_ATTR_LIST_ATTR ListAttrRecordEnd;
 
             ListContext = NtfsPrepareAttributeContext(AttrRecord);
+            if (!ListContext)
+                break;
 
             ListSize = NtfsGetAttributeSize(&ListContext->Record);
             if (ListSize <= 0xFFFFFFFF)
@@ -516,13 +570,18 @@ static PNTFS_ATTR_CONTEXT NtfsAppendAttributeExtent(PNTFS_ATTR_CONTEXT Context, 
     LONGLONG LastLCN = 0;
     LONGLONG ExtentLCN = 0;
     BOOLEAN Sparse;
-    ULONG NewLength;
+    SIZE_T NewLength, Extra;
 
     if (Extent->NonResident.MappingPairsOffset > Extent->Length)
         return NULL;
 
-    NewLength = Context->Record.Length +
-                (Extent->Length - Extent->NonResident.MappingPairsOffset) * 9 + 1;
+    Extra = Extent->Length - Extent->NonResident.MappingPairsOffset;
+    if (Context->Record.Length > MAXULONG - FIELD_OFFSET(NTFS_ATTR_CONTEXT, Record) - 1 ||
+        Extra > (MAXULONG - FIELD_OFFSET(NTFS_ATTR_CONTEXT, Record) - Context->Record.Length - 1) / 9)
+    {
+        return NULL;
+    }
+    NewLength = Context->Record.Length + Extra * 9 + 1;
     NewContext = FwAllocate(FIELD_OFFSET(NTFS_ATTR_CONTEXT, Record) + NewLength);
     if (!NewContext)
         return NULL;
@@ -531,37 +590,62 @@ static PNTFS_ATTR_CONTEXT NtfsAppendAttributeExtent(PNTFS_ATTR_CONTEXT Context, 
 
     DataRun = (PUCHAR)&NewContext->Record + NewContext->Record.NonResident.MappingPairsOffset;
     NewContext->CacheRun = DataRun;
-    while (*DataRun != 0)
+    SourceEnd = (PUCHAR)&NewContext->Record + NewContext->Record.Length;
+    while (DataRun < SourceEnd && *DataRun != 0)
     {
         Sparse = ((*DataRun >> 4) == 0);
-        DataRun = NtfsDecodeRun(DataRun, &DataRunOffset, &DataRunLength);
+        DataRun = NtfsDecodeRun(DataRun, SourceEnd, &DataRunOffset, &DataRunLength);
+        if (!DataRun)
+            goto Fail;
         if (!Sparse)
+        {
+            if ((DataRunOffset < 0 && (0ULL - (ULONGLONG)DataRunOffset) > (ULONGLONG)LastLCN) ||
+                (DataRunOffset >= 0 && (ULONGLONG)DataRunOffset > (~0ULL >> 1) - LastLCN))
+            {
+                goto Fail;
+            }
             LastLCN += DataRunOffset;
+        }
     }
+    if (DataRun == SourceEnd)
+        goto Fail;
 
     Source = (PUCHAR)Extent + Extent->NonResident.MappingPairsOffset;
     SourceEnd = (PUCHAR)Extent + Extent->Length;
     while (Source < SourceEnd && *Source != 0)
     {
         Sparse = ((*Source >> 4) == 0);
-        Source = NtfsDecodeRun(Source, &DataRunOffset, &DataRunLength);
+        Source = NtfsDecodeRun(Source, SourceEnd, &DataRunOffset, &DataRunLength);
+        if (!Source)
+            goto Fail;
         if (Sparse)
         {
             DataRun = NtfsEncodeRun(DataRun, 0, TRUE, DataRunLength);
         }
         else
         {
+            if ((DataRunOffset < 0 && (0ULL - (ULONGLONG)DataRunOffset) > (ULONGLONG)ExtentLCN) ||
+                (DataRunOffset >= 0 && (ULONGLONG)DataRunOffset > (~0ULL >> 1) - ExtentLCN))
+            {
+                goto Fail;
+            }
             ExtentLCN += DataRunOffset;
             DataRun = NtfsEncodeRun(DataRun, ExtentLCN - LastLCN, FALSE, DataRunLength);
             LastLCN = ExtentLCN;
         }
     }
+    if (Source == SourceEnd)
+        goto Fail;
     *DataRun++ = 0;
 
     NewContext->Record.Length = (ULONG)(DataRun - (PUCHAR)&NewContext->Record);
     NewContext->Record.NonResident.HighestVCN = Extent->NonResident.HighestVCN;
 
     return NewContext;
+
+Fail:
+    FwFree(NewContext);
+    return NULL;
 }
 
 static PNTFS_ATTR_CONTEXT NtfsFindAttributeExtents(
@@ -591,20 +675,23 @@ static PNTFS_ATTR_CONTEXT NtfsFindAttributeExtents(
     if (!Volume->MFTContext)
         return NULL;
 
-    AttrRecord = (PNTFS_ATTR_RECORD)((PCHAR)MftRecord + MftRecord->AttributesOffset);
+    AttrRecord = NtfsFirstAttribute(MftRecord, Volume->MftRecordSize);
     AttrRecordEnd = (PNTFS_ATTR_RECORD)((PCHAR)MftRecord + Volume->MftRecordSize);
-    while (AttrRecord < AttrRecordEnd &&
+    if (!AttrRecord)
+        return NULL;
+    while (NtfsAttributeFits(AttrRecord, AttrRecordEnd) &&
            AttrRecord->Type != NTFS_ATTR_TYPE_END &&
            AttrRecord->Type != NTFS_ATTR_TYPE_ATTRIBUTE_LIST)
     {
-        if (AttrRecord->Length == 0)
-            return NULL;
         AttrRecord = (PNTFS_ATTR_RECORD)((PCHAR)AttrRecord + AttrRecord->Length);
     }
-    if (AttrRecord >= AttrRecordEnd || AttrRecord->Type != NTFS_ATTR_TYPE_ATTRIBUTE_LIST)
+    if (!NtfsAttributeFits(AttrRecord, AttrRecordEnd) || AttrRecord->Type != NTFS_ATTR_TYPE_ATTRIBUTE_LIST)
         return NULL;
 
     ListContext = NtfsPrepareAttributeContext(AttrRecord);
+    if (!ListContext)
+        return NULL;
+
     ListSize = NtfsGetAttributeSize(&ListContext->Record);
     if (ListSize != 0 && ListSize <= 0xFFFFFFFF)
         ListBuffer = FwAllocate((ULONG)ListSize);
@@ -620,7 +707,7 @@ static PNTFS_ATTR_CONTEXT NtfsFindAttributeExtents(
 
     ListEntry = (PNTFS_ATTR_LIST_ATTR)ListBuffer;
     ListEnd = (PNTFS_ATTR_LIST_ATTR)((PCHAR)ListBuffer + ListSize);
-    while (ListEntry < ListEnd && ListEntry->Type != NTFS_ATTR_TYPE_END && ListEntry->RecLength != 0)
+    while (NtfsListEntryFits(ListEntry, ListEnd) && ListEntry->Type != NTFS_ATTR_TYPE_END)
     {
         if (ListEntry->Type == Type &&
             ListEntry->NameLength == NameLength &&
@@ -643,17 +730,17 @@ static PNTFS_ATTR_CONTEXT NtfsFindAttributeExtents(
                 Record = ExtentRecord;
             }
 
-            AttrRecord = (PNTFS_ATTR_RECORD)((PCHAR)Record + Record->AttributesOffset);
+            AttrRecord = NtfsFirstAttribute(Record, Volume->MftRecordSize);
             AttrRecordEnd = (PNTFS_ATTR_RECORD)((PCHAR)Record + Volume->MftRecordSize);
-            while (AttrRecord < AttrRecordEnd &&
+            if (!AttrRecord)
+                goto Cleanup;
+            while (NtfsAttributeFits(AttrRecord, AttrRecordEnd) &&
                    AttrRecord->Type != NTFS_ATTR_TYPE_END &&
                    (AttrRecord->Type != Type || AttrRecord->Instance != ListEntry->AttrId))
             {
-                if (AttrRecord->Length == 0)
-                    goto Cleanup;
                 AttrRecord = (PNTFS_ATTR_RECORD)((PCHAR)AttrRecord + AttrRecord->Length);
             }
-            if (AttrRecord >= AttrRecordEnd || AttrRecord->Type != Type || !AttrRecord->IsNonResident)
+            if (!NtfsAttributeFits(AttrRecord, AttrRecordEnd) || AttrRecord->Type != Type || !AttrRecord->IsNonResident)
                 goto Cleanup;
 
             if (!Context)
@@ -661,6 +748,8 @@ static PNTFS_ATTR_CONTEXT NtfsFindAttributeExtents(
                 if (AttrRecord->NonResident.LowestVCN != 0)
                     goto Cleanup;
                 Context = NtfsPrepareAttributeContext(AttrRecord);
+                if (!Context)
+                    goto Cleanup;
             }
             else
             {
@@ -702,8 +791,10 @@ static PNTFS_ATTR_CONTEXT NtfsFindAttribute(PNTFS_VOLUME_INFO Volume, PNTFS_MFT_
     PNTFS_ATTR_CONTEXT Context;
     ULONG NameLength;
 
-    AttrRecord = (PNTFS_ATTR_RECORD)((PCHAR)MftRecord + MftRecord->AttributesOffset);
+    AttrRecord = NtfsFirstAttribute(MftRecord, Volume->MftRecordSize);
     AttrRecordEnd = (PNTFS_ATTR_RECORD)((PCHAR)MftRecord + Volume->MftRecordSize);
+    if (!AttrRecord)
+        return NULL;
     for (NameLength = 0; Name[NameLength] != 0; NameLength++)
         ;
 
@@ -714,24 +805,69 @@ static PNTFS_ATTR_CONTEXT NtfsFindAttribute(PNTFS_VOLUME_INFO Volume, PNTFS_MFT_
     return NtfsFindAttributeHelper(Volume, MftIndex, AttrRecord, AttrRecordEnd, Type, Name, NameLength, NTFS_MAX_ATTRIBUTE_LIST_RECURSION, -1);
 }
 
-static BOOLEAN NtfsFixupRecord(PNTFS_VOLUME_INFO Volume, PNTFS_RECORD Record)
+/* The size of a file or index record from its boot sector field: clusters when positive, else a power of two */
+static ULONG NtfsRecordSize(CHAR ClustersPerRecord, ULONG ClusterSize)
+{
+    ULONGLONG Size;
+
+    if (ClustersPerRecord > 0)
+        Size = (ULONGLONG)ClustersPerRecord * ClusterSize;
+    else if (-ClustersPerRecord < 32)
+        Size = 1ULL << -ClustersPerRecord;
+    else
+        return 0;
+
+    if (Size < NTFS_SEQUENCE_NUMBER_STRIDE || Size > NTFS_MAX_RECORD_SIZE || (Size & (Size - 1)) != 0)
+        return 0;
+
+    return (ULONG)Size;
+}
+
+static BOOLEAN NtfsFixupRecord(PNTFS_VOLUME_INFO Volume, PNTFS_RECORD Record, ULONG RecordSize)
 {
     USHORT *USA;
     USHORT USANumber;
     USHORT USACount;
     USHORT *Block;
+    ULONG Stride = NTFS_SEQUENCE_NUMBER_STRIDE;
+
+    /* LiberNT volumes formatted on 4Kn disks protect each sector instead of each 512 bytes */
+    if (Volume->BootSector.BytesPerSector > NTFS_SEQUENCE_NUMBER_STRIDE &&
+        RecordSize % Volume->BootSector.BytesPerSector == 0 &&
+        Record->USACount == RecordSize / Volume->BootSector.BytesPerSector + 1)
+    {
+        Stride = Volume->BootSector.BytesPerSector;
+    }
+
+    if (RecordSize < Stride ||
+        RecordSize % Stride != 0 ||
+        Record->USACount != RecordSize / Stride + 1 ||
+        Record->USAOffset < sizeof(*Record) || Record->USAOffset % sizeof(USHORT) != 0 ||
+        Record->USAOffset > Stride - sizeof(USHORT) ||
+        Record->USACount > (Stride - sizeof(USHORT) - Record->USAOffset) / sizeof(USHORT))
+    {
+        return FALSE;
+    }
 
     USA = (USHORT*)((PCHAR)Record + Record->USAOffset);
     USANumber = *(USA++);
     USACount = Record->USACount - 1; /* Exclude the USA Number. */
-    Block = (USHORT*)((PCHAR)Record + Volume->BootSector.BytesPerSector - 2);
+    Block = (USHORT*)((PCHAR)Record + Stride - sizeof(USHORT));
 
     while (USACount)
     {
         if (*Block != USANumber)
             return FALSE;
+        Block = (USHORT*)((PCHAR)Block + Stride);
+        USACount--;
+    }
+
+    USACount = Record->USACount - 1;
+    Block = (USHORT*)((PCHAR)Record + Stride - sizeof(USHORT));
+    while (USACount)
+    {
         *Block = *(USA++);
-        Block = (USHORT*)((PCHAR)Block + Volume->BootSector.BytesPerSector);
+        Block = (USHORT*)((PCHAR)Block + Stride);
         USACount--;
     }
 
@@ -747,7 +883,7 @@ static BOOLEAN NtfsReadMftRecord(PNTFS_VOLUME_INFO Volume, ULONGLONG MFTIndex, P
         return FALSE;
 
     /* Apply update sequence array fixups. */
-    return NtfsFixupRecord(Volume, (PNTFS_RECORD)Buffer);
+    return NtfsFixupRecord(Volume, (PNTFS_RECORD)Buffer, Volume->MftRecordSize);
 }
 
 static BOOLEAN
@@ -826,18 +962,32 @@ NtfsFindMftRecord(
         IndexRecord = FwAllocate(Volume->IndexRecordSize);
         if (IndexRecord == NULL)
         {
+            NtfsReleaseAttributeContext(IndexRootCtx);
             FwFree(MftRecord);
             return FALSE;
         }
 
-        NtfsReadAttribute(Volume, IndexRootCtx, 0, IndexRecord, Volume->IndexRecordSize);
-        IndexRoot = (PNTFS_INDEX_ROOT)IndexRecord;
-        IndexEntry = (PNTFS_INDEX_ENTRY)((PCHAR)&IndexRoot->IndexHeader + IndexRoot->IndexHeader.EntriesOffset);
         /* Index root is always resident. */
+        if (IndexRootCtx->Record.IsNonResident ||
+            IndexRootCtx->Record.Resident.ValueLength < sizeof(*IndexRoot) ||
+            IndexRootCtx->Record.Resident.ValueLength > Volume->IndexRecordSize ||
+            NtfsReadAttribute(Volume, IndexRootCtx, 0, IndexRecord, Volume->IndexRecordSize) !=
+                IndexRootCtx->Record.Resident.ValueLength)
+        {
+            NtfsReleaseAttributeContext(IndexRootCtx);
+            FwFree(IndexRecord);
+            FwFree(MftRecord);
+            return FALSE;
+        }
+        IndexRoot = (PNTFS_INDEX_ROOT)IndexRecord;
         IndexEntryEnd = (PNTFS_INDEX_ENTRY)(IndexRecord + IndexRootCtx->Record.Resident.ValueLength);
+        IndexEntry = (IndexRoot->IndexHeader.EntriesOffset <=
+                      IndexRootCtx->Record.Resident.ValueLength - FIELD_OFFSET(NTFS_INDEX_ROOT, IndexHeader))
+                     ? (PNTFS_INDEX_ENTRY)((PCHAR)&IndexRoot->IndexHeader + IndexRoot->IndexHeader.EntriesOffset)
+                     : IndexEntryEnd;
         NtfsReleaseAttributeContext(IndexRootCtx);
 
-        while (IndexEntry < IndexEntryEnd &&
+        while (NtfsIndexEntryFits(IndexEntry, IndexEntryEnd) &&
                !(IndexEntry->Flags & NTFS_INDEX_ENTRY_END))
         {
             if (NtfsCompareFileName(FileName, FileNameLen, IndexEntry))
@@ -854,10 +1004,17 @@ NtfsFindMftRecord(
         if (IndexRoot->IndexHeader.Flags & NTFS_LARGE_INDEX)
         {
             IndexBlockSize = IndexRoot->IndexBlockSize;
+            if (IndexBlockSize != Volume->IndexRecordSize)
+            {
+                FwFree(IndexRecord);
+                FwFree(MftRecord);
+                return FALSE;
+            }
 
             IndexBitmapCtx = NtfsFindAttribute(Volume, MftRecord, MFTIndex, NTFS_ATTR_TYPE_BITMAP, L"$I30");
             if (IndexBitmapCtx == NULL)
             {
+                FwFree(IndexRecord);
                 FwFree(MftRecord);
                 return FALSE;
             }
@@ -869,11 +1026,13 @@ NtfsFindMftRecord(
 
             if (BitmapData == NULL)
             {
+                NtfsReleaseAttributeContext(IndexBitmapCtx);
                 FwFree(IndexRecord);
                 FwFree(MftRecord);
                 return FALSE;
             }
-            NtfsReadAttribute(Volume, IndexBitmapCtx, 0, BitmapData, (ULONG)BitmapDataSize);
+            if (NtfsReadAttribute(Volume, IndexBitmapCtx, 0, BitmapData, (ULONG)BitmapDataSize) != BitmapDataSize)
+                BitmapDataSize = 0;
             NtfsReleaseAttributeContext(IndexBitmapCtx);
 
             IndexAllocationCtx = NtfsFindAttribute(Volume, MftRecord, MFTIndex, NTFS_ATTR_TYPE_INDEX_ALLOCATION, L"$I30");
@@ -894,6 +1053,11 @@ NtfsFindMftRecord(
                 {
                     UCHAR Bit = 1 << ((RecordOffset / IndexBlockSize) & 7);
                     ULONG Byte = (RecordOffset / IndexBlockSize) >> 3;
+                    if (Byte >= BitmapDataSize)
+                    {
+                        RecordOffset = IndexAllocationSize;
+                        break;
+                    }
                     if ((BitmapData[Byte] & Bit))
                         break;
                     RecordOffset += IndexBlockSize;
@@ -904,18 +1068,20 @@ NtfsFindMftRecord(
                     break;
                 }
 
-                NtfsReadAttribute(Volume, IndexAllocationCtx, RecordOffset, IndexRecord, IndexBlockSize);
-
-                if (!NtfsFixupRecord(Volume, (PNTFS_RECORD)IndexRecord))
+                ASSERT(IndexBlockSize == Volume->IndexRecordSize);
+                if (NtfsReadAttribute(Volume, IndexAllocationCtx, RecordOffset, IndexRecord, IndexBlockSize) != IndexBlockSize ||
+                    !NtfsFixupRecord(Volume, (PNTFS_RECORD)IndexRecord, IndexBlockSize))
                 {
                     break;
                 }
 
                 /* FIXME */
-                IndexEntry = (PNTFS_INDEX_ENTRY)(IndexRecord + 0x18 + *(USHORT *)(IndexRecord + 0x18));
                 IndexEntryEnd = (PNTFS_INDEX_ENTRY)(IndexRecord + IndexBlockSize);
+                IndexEntry = (*(USHORT *)(IndexRecord + NTFS_INDEX_BLOCK_ENTRIES) < IndexBlockSize - NTFS_INDEX_BLOCK_ENTRIES)
+                             ? (PNTFS_INDEX_ENTRY)(IndexRecord + NTFS_INDEX_BLOCK_ENTRIES + *(USHORT *)(IndexRecord + NTFS_INDEX_BLOCK_ENTRIES))
+                             : IndexEntryEnd;
 
-                while (IndexEntry < IndexEntryEnd &&
+                while (NtfsIndexEntryFits(IndexEntry, IndexEntryEnd) &&
                        !(IndexEntry->Flags & NTFS_INDEX_ENTRY_END))
                 {
                     if (NtfsCompareFileName(FileName, FileNameLen, IndexEntry))
@@ -1155,14 +1321,13 @@ NtfsMount(
     }
 
     Volume->ClusterSize = Volume->BootSector.SectorsPerCluster * Volume->BootSector.BytesPerSector;
-    if (Volume->BootSector.ClustersPerMftRecord > 0)
-        Volume->MftRecordSize = Volume->BootSector.ClustersPerMftRecord * Volume->ClusterSize;
-    else
-        Volume->MftRecordSize = 1 << (-Volume->BootSector.ClustersPerMftRecord);
-    if (Volume->BootSector.ClustersPerIndexRecord > 0)
-        Volume->IndexRecordSize = Volume->BootSector.ClustersPerIndexRecord * Volume->ClusterSize;
-    else
-        Volume->IndexRecordSize = 1 << (-Volume->BootSector.ClustersPerIndexRecord);
+    Volume->MftRecordSize = NtfsRecordSize(Volume->BootSector.ClustersPerMftRecord, Volume->ClusterSize);
+    Volume->IndexRecordSize = NtfsRecordSize(Volume->BootSector.ClustersPerIndexRecord, Volume->ClusterSize);
+    if (Volume->MftRecordSize == 0 || Volume->IndexRecordSize == 0)
+    {
+        FwFree(Volume);
+        return NULL;
+    }
 
     Volume->MasterFileTable = FwAllocate(Volume->MftRecordSize);
     if (!Volume->MasterFileTable)
@@ -1175,7 +1340,7 @@ NtfsMount(
                       Volume->BootSector.MftLocation * Volume->ClusterSize,
                       Volume->MftRecordSize,
                       (PCHAR)Volume->MasterFileTable) ||
-        !NtfsFixupRecord(Volume, (PNTFS_RECORD)Volume->MasterFileTable))
+        !NtfsFixupRecord(Volume, (PNTFS_RECORD)Volume->MasterFileTable, Volume->MftRecordSize))
     {
         FwFree(Volume->MasterFileTable);
         FwFree(Volume);

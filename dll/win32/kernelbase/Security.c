@@ -32,7 +32,7 @@ BasepOpenEffectiveToken(
         return TRUE;
 
     if (OpenThreadToken(GetCurrentThread(), Access, TRUE, Token) ||
-        OpenProcessToken(GetCurrentProcess(), Access, Token))
+        (GetLastError() == ERROR_NO_TOKEN && OpenProcessToken(GetCurrentProcess(), Access, Token)))
     {
         *Opened = TRUE;
         return TRUE;
@@ -110,6 +110,16 @@ CheckTokenMembershipEx(
         return FALSE;
     }
     return TRUE;
+}
+
+BOOL
+WINAPI
+CheckTokenMembership(
+    _In_opt_ HANDLE TokenHandle,
+    _In_ PSID SidToCheck,
+    _Out_ PBOOL IsMember)
+{
+    return CheckTokenMembershipEx(TokenHandle, SidToCheck, 0, IsMember);
 }
 
 BOOL
@@ -535,4 +545,18 @@ QuerySecurityAccessMask(
 
     /* TODO: PROCESS_TRUST_LABEL and ACCESS_FILTER information have no documented right and add none */
     *DesiredAccess = Access;
+}
+
+BOOL
+WINAPI
+IsValidRelativeSecurityDescriptor(PSECURITY_DESCRIPTOR SecurityDescriptor,
+                                  ULONG SecurityDescriptorLength,
+                                  SECURITY_INFORMATION RequiredInformation)
+{
+    if (!RtlValidRelativeSecurityDescriptor(SecurityDescriptor, SecurityDescriptorLength, RequiredInformation))
+    {
+        SetLastError(ERROR_INVALID_SECURITY_DESCR);
+        return FALSE;
+    }
+    return TRUE;
 }

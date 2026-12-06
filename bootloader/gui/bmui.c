@@ -29,6 +29,8 @@
 #define BMUI_ROW_ENTRIES        5
 #define BMUI_ROW_ADVANCED       16
 #define BMUI_ROW_COUNTDOWN      17
+#define BMUI_ROW_DESCRIPTION    18
+#define BMUI_DESCRIPTION_ROWS   5
 #define BMUI_ROW_FOOTER         24
 #define BMUI_COLUMN_ENTRY       6
 #define BMUI_ENTRY_RIGHT_MARGIN 10
@@ -273,14 +275,21 @@ BmUiReadKey(
 
 BOOLEAN
 BmUiWaitForKey(
-    _In_ LONG Seconds)
+    _In_ LONG Seconds,
+    _Out_ PBOOLEAN EditOptions)
 {
     BOOLEAN Extended;
+    int Key;
 
+    *EditOptions = FALSE;
     while (Seconds > 0)
     {
-        if (BmUiReadKey(&Seconds, &Extended) >= 0)
+        Key = BmUiReadKey(&Seconds, &Extended);
+        if (Key >= 0)
+        {
+            *EditOptions = Extended && Key == KEY_F10;
             return TRUE;
+        }
     }
 
     return FALSE;
@@ -368,6 +377,42 @@ BmUiDrawEntries(
 
 static
 VOID
+BmUiDrawDescription(
+    _In_opt_ PCSTR Text)
+{
+    static const WCHAR Label[] = L"Description: ";
+    WCHAR Line[BMUI_TEXT_CHARS];
+    ULONG Column = BMUI_COLUMN_ENTRY + RTL_NUMBER_OF(Label) - 1;
+    ULONG Width = BmUiColumns - min(Column + BMUI_ENTRY_RIGHT_MARGIN, BmUiColumns);
+    ULONG Row, Count, Fit, Space, i;
+
+    Width = min(Width, BMUI_TEXT_CHARS - 1);
+    for (Row = 0; Row < BMUI_DESCRIPTION_ROWS; Row++)
+    {
+        Fit = 0;
+        while (Text && *Text == ' ')
+            Text++;
+        if (Text && *Text)
+        {
+            Space = 0;
+            for (Count = 0; Text[Count] && Count < Width; Count++)
+            {
+                if (Text[Count] == ' ')
+                    Space = Count;
+            }
+            Fit = (Text[Count] == ANSI_NULL || Text[Count] == ' ' || Space == 0) ? Count : Space;
+            for (i = 0; i < Fit; i++)
+                Line[i] = (UCHAR)Text[i];
+            Text += Fit;
+        }
+        Line[Fit] = UNICODE_NULL;
+        BmUiPutText(BMUI_ROW_DESCRIPTION + Row, 0, Column, (Row == 0 && Fit != 0) ? Label : NULL, BMUI_ATTR_NORMAL);
+        BmUiPutText(BMUI_ROW_DESCRIPTION + Row, Column, BmUiColumns - min(Column, BmUiColumns), Line, BMUI_ATTR_NORMAL);
+    }
+}
+
+static
+VOID
 BmUiDrawFrame(
     _In_ PCWSTR Title,
     _In_ PCWSTR Heading,
@@ -429,7 +474,7 @@ BmUiChooseEntry(
         *Selected = 0;
 
     BmUiDrawFrame(Title, L"Choose an operating system to start:", L"ESC=Exit");
-    BmUiPutRow(BMUI_ROW_ADVANCED, L"To choose a startup option for LiberNT, press F8.", BMUI_ATTR_NORMAL);
+    BmUiPutRow(BMUI_ROW_ADVANCED, L"F8=Startup options    F10=Edit boot options for the selected OS", BMUI_ATTR_NORMAL);
 
     for (;;)
     {
@@ -471,13 +516,97 @@ BmUiChooseEntry(
         if (Key == KEY_F8)
             return BmUiActionAdvanced;
 
+        if (Key == KEY_F10)
+            return BmUiActionEditOptions;
+
         BmUiMoveSelection(Key, Count, Selected);
+    }
+}
+
+VOID
+BmUiEditKey(
+    _Inout_updates_z_(Capacity) PSTR Text,
+    _In_ ULONG Capacity,
+    _Inout_ PULONG Cursor,
+    _In_ ULONG Key,
+    _In_ BOOLEAN Extended)
+{
+    ULONG Length = (ULONG)strlen(Text);
+
+    ASSERT(Length < Capacity);
+    if (*Cursor > Length)
+        *Cursor = Length;
+
+    if (Extended)
+    {
+        if (Key == KEY_LEFT && *Cursor > 0)
+            (*Cursor)--;
+        else if (Key == KEY_RIGHT && *Cursor < Length)
+            (*Cursor)++;
+        else if (Key == KEY_HOME)
+            *Cursor = 0;
+        else if (Key == KEY_END)
+            *Cursor = Length;
+        else if (Key == KEY_DELETE && *Cursor < Length)
+            memmove(Text + *Cursor, Text + *Cursor + 1, Length - *Cursor);
+    }
+    else if (Key == KEY_BACKSPACE && *Cursor > 0)
+    {
+        (*Cursor)--;
+        memmove(Text + *Cursor, Text + *Cursor + 1, Length - *Cursor);
+    }
+    else if (Key >= ' ' && Key < 0x7F && Length + 1 < Capacity)
+    {
+        memmove(Text + *Cursor + 1, Text + *Cursor, Length - *Cursor + 1);
+        Text[(*Cursor)++] = (CHAR)Key;
+    }
+}
+
+BOOLEAN
+BmUiEditOptions(
+    _In_ PCWSTR Title,
+    _Inout_updates_z_(Capacity) PSTR Options,
+    _In_ ULONG Capacity)
+{
+    WCHAR Line[BMUI_TEXT_CHARS];
+    ULONG Cursor = (ULONG)strlen(Options), Start = 0, i;
+    ULONG Width = BmUiColumns - 2 * BMUI_COLUMN_ENTRY;
+    BOOLEAN Extended;
+    int Key;
+
+    ASSERT(BmUiColumns > 2 * BMUI_COLUMN_ENTRY);
+    if (Width > RTL_NUMBER_OF(Line) - 1)
+        Width = RTL_NUMBER_OF(Line) - 1;
+
+    BmUiDrawFrame(Title, L"Edit boot options for this boot:", L"ESC=Cancel");
+    BmUiPutRow(BMUI_ROW_HINT, L"Use Left and Right to move the cursor. Press Enter to start.", BMUI_ATTR_NORMAL);
+    BmUiPutText(BMUI_ROW_FOOTER, 0, 12, L"ENTER=Start", BMUI_ATTR_INVERSE);
+    for (;;)
+    {
+        if (Cursor < Start)
+            Start = Cursor;
+        else if (Cursor - Start >= Width)
+            Start = Cursor - Width + 1;
+
+        for (i = 0; i < Width && Options[Start + i]; i++)
+            Line[i] = (UCHAR)Options[Start + i];
+        Line[i] = UNICODE_NULL;
+        BmUiPutText(BMUI_ROW_ENTRIES, BMUI_COLUMN_ENTRY, Width, Line, BMUI_ATTR_NORMAL);
+        BmUiPutText(BMUI_ROW_ENTRIES, BMUI_COLUMN_ENTRY + Cursor - Start, 1,
+                    &Line[Cursor - Start], BMUI_ATTR_INVERSE);
+        BmUiPresent(0, BmUiHeight);
+
+        Key = BmUiReadKey(NULL, &Extended);
+        if (!Extended && (Key == KEY_ENTER || Key == KEY_ESC))
+            return Key == KEY_ENTER;
+        BmUiEditKey(Options, Capacity, &Cursor, Key, Extended);
     }
 }
 
 BOOLEAN
 BmUiStartupSettings(
     _In_reads_(Count) PCSTR* Names,
+    _In_reads_(Count) PCSTR* Descriptions,
     _In_ ULONG Count,
     _Out_ PULONG Choice)
 {
@@ -502,6 +631,7 @@ BmUiStartupSettings(
     for (;;)
     {
         BmUiDrawEntries(Lines, Count, *Choice);
+        BmUiDrawDescription(Descriptions[*Choice]);
         BmUiPresent(0, BmUiHeight);
 
         Key = BmUiReadKey(NULL, &Extended);

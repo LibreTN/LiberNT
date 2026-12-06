@@ -178,7 +178,7 @@ void print_list_(const CSimpleArray<message>& input, const char* file, int line)
     for (int n = 0; n < input.GetSize(); ++n)
     {
         const message& msg = input[n];
-        trace_(file, line)("msg: %d(%s), wParam:0x%Ix, lParam:0x%Ix\n", msg.uMsg, msg2str(msg.uMsg), msg.wParam, msg.lParam);
+        trace_(file, line)("msg: %d(%s), wParam:0x%Ix, lParam:0x%Ix\n", msg.uMsg, msg2str(msg.uMsg), msg.wParam, (size_t)msg.lParam);
     }
     trace_(file, line)("End of list.\n");
 }
@@ -197,7 +197,7 @@ void compare_list_(const CSimpleArray<message>& input, const message* compare, c
             if (cmp.lParam != (LPARAM)PTR_VALUE)
             {
                 ok_(file, line)(cmp.lParam == inp.lParam, "Expected lParam to be 0x%Ix, was 0x%Ix for %i(%s)\n",
-                                cmp.lParam, inp.lParam, compare_item, msg2str(cmp.uMsg));
+                                (size_t)cmp.lParam, (size_t)inp.lParam, compare_item, msg2str(cmp.uMsg));
             }
             else
             {
@@ -580,6 +580,7 @@ START_TEST(IShellFolderViewCB)
     compare_list(destroy_list);
     clear_list();
 
+    BOOL bDesktopShell = FALSE;
     CComPtr<IShellFolderView> folderView;
     hr = psv->QueryInterface(IID_PPV_ARG(IShellFolderView, &folderView));
     ok_hex(hr, S_OK);
@@ -602,8 +603,10 @@ START_TEST(IShellFolderViewCB)
                 ok_int(g_Release, 1);
                 break;
             case _WIN32_WINNT_WIN10:
-                ok_int(g_AddRef, 6);
-                ok_int(g_Release, 4);
+                /* Without its desktop shell (Windows PE) Windows 11 queries the callback two times less */
+                bDesktopShell = (g_AddRef == 6);
+                ok_int(g_AddRef, bDesktopShell ? 6 : 4);
+                ok_int(g_Release, bDesktopShell ? 4 : 2);
                 break;
             default:
                 skip("Unknown NT Version (0x%lX)\n", GetNTVersion());
@@ -627,8 +630,8 @@ START_TEST(IShellFolderViewCB)
                 ok_int(g_Release, 1);
                 break;
             case _WIN32_WINNT_WIN10:
-                ok_int(g_AddRef, 7);
-                ok_int(g_Release, 4);
+                ok_int(g_AddRef, bDesktopShell ? 7 : 5);
+                ok_int(g_Release, bDesktopShell ? 4 : 2);
                 break;
             default:
                 skip("Unknown NT Version (0x%lX)\n", GetNTVersion());
@@ -648,8 +651,10 @@ START_TEST(IShellFolderViewCB)
         case _WIN32_WINNT_WIN7:
         case _WIN32_WINNT_WIN8:
         case _WIN32_WINNT_WINBLUE:
-        case _WIN32_WINNT_WIN10:
             ok(refCount == 6, "refCount = %lu\n", refCount);
+            break;
+        case _WIN32_WINNT_WIN10:
+            ok(refCount == (bDesktopShell ? 6UL : 1UL), "refCount = %lu\n", refCount);
             break;
         default:
             skip("Unknown NT Version (0x%lX)\n", GetNTVersion());

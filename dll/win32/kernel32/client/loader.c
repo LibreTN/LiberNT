@@ -309,7 +309,7 @@ BasepLoadLibraryAsDatafile(PWSTR Path, LPCWSTR Name, DWORD Flags, HMODULE *hModu
     if (hFile == INVALID_HANDLE_VALUE) return NtCurrentTeb()->LastStatusValue;
 
     if (Flags & LOAD_LIBRARY_AS_IMAGE_RESOURCE)
-        Protect |= SEC_IMAGE;
+        Protect |= SEC_IMAGE_NO_EXECUTE;
 
     /* Create file mapping */
     hMapping = CreateFileMappingW(hFile, NULL, Protect, 0, 0, NULL);
@@ -414,6 +414,14 @@ BasepIsMissingPrivateDll(IN LPCWSTR lpLibFileName,
         return FALSE;
 
     RtlInitUnicodeString(&FileName, lpLibFileName);
+    RtlInitEmptyUnicodeString(&Prefix, Buffer, sizeof(Buffer));
+    if (NT_SUCCESS(RtlAppendUnicodeToString(&Prefix, SharedUserData->NtSystemRoot)) &&
+        NT_SUCCESS(RtlAppendUnicodeToString(&Prefix, L"\\System32\\DriverStore\\")) &&
+        RtlPrefixUnicodeString(&Prefix, &FileName, TRUE))
+    {
+        return TRUE;
+    }
+
     for (Index = 0; Index < RTL_NUMBER_OF(SystemDirectories); Index++)
     {
         RtlInitEmptyUnicodeString(&Prefix, Buffer, sizeof(Buffer));
@@ -505,9 +513,18 @@ LoadLibraryExW(LPCWSTR lpLibFileName,
     NTSTATUS Status = STATUS_UNSUCCESSFUL;
     PWSTR SearchPath;
     ULONG DllCharacteristics = 0;
-    DWORD SearchFlags;
-    RTL_PATH_TYPE PathType;
+    PWSTR UnknownPath;
     BOOL FreeString = FALSE;
+    ULONG SearchFlags = dwFlags & (LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                                   LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
+                                   LOAD_LIBRARY_SEARCH_USER_DIRS |
+                                   LOAD_LIBRARY_SEARCH_SYSTEM32 |
+                                   LOAD_LIBRARY_SEARCH_DEFAULT_DIRS |
+                                   LOAD_WITH_ALTERED_SEARCH_PATH);
+
+    /* Windows 11 reads the altered search path as the DLL load directory once a search flag is given */
+    if ((SearchFlags & LOAD_WITH_ALTERED_SEARCH_PATH) && (SearchFlags & ~LOAD_WITH_ALTERED_SEARCH_PATH))
+        SearchFlags = (SearchFlags & ~LOAD_WITH_ALTERED_SEARCH_PATH) | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR;
 
     /* Check for any flags LdrLoadDll might be interested in */
     if (dwFlags & DONT_RESOLVE_DLL_REFERENCES)
@@ -554,48 +571,27 @@ LoadLibraryExW(LPCWSTR lpLibFileName,
         FreeString = TRUE;
     }
 
-    SearchFlags = dwFlags & (LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
-                             LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
-                             LOAD_LIBRARY_SEARCH_USER_DIRS |
-                             LOAD_LIBRARY_SEARCH_SYSTEM32 |
-                             LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-
-    if (!SearchFlags)
-        SearchFlags = BaseDefaultDllDirectoriesFlags;
-    if ((dwFlags & LOAD_WITH_ALTERED_SEARCH_PATH) && SearchFlags)
-        SearchFlags |= LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR;
-
-    if (SearchFlags & LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR)
+    Status = LdrGetDllPath(DllName.Buffer, SearchFlags, &SearchPath, &UnknownPath);
+    if (Status == STATUS_INVALID_PARAMETER)
     {
-        PathType = RtlDetermineDosPathNameType_U(DllName.Buffer);
-        if (PathType != RtlPathTypeRooted && PathType != RtlPathTypeDriveAbsolute && PathType != RtlPathTypeUncAbsolute && PathType != RtlPathTypeLocalDevice)
+        /* Windows still returns a loaded module or a KnownDLL for a bare name */
+        if (RtlDetermineDosPathNameType_U(DllName.Buffer) == RtlPathTypeRelative &&
+            !wcschr(DllName.Buffer, L'\\') && !wcschr(DllName.Buffer, L'/') &&
+            !(dwFlags & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)))
         {
-            /* Windows still returns a loaded module or a KnownDLL for a bare name */
-            if (PathType == RtlPathTypeRelative &&
-                !wcschr(DllName.Buffer, L'\\') && !wcschr(DllName.Buffer, L'/') &&
-                !(dwFlags & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)))
-            {
-                Status = BasepLoadDllWithoutSearch(&DllCharacteristics, &DllName, (PVOID*)&hInst);
-            }
-            else
-            {
-                Status = STATUS_INVALID_PARAMETER;
-            }
-
-            if (FreeString) RtlFreeUnicodeString(&DllName);
-            if (!NT_SUCCESS(Status))
-            {
-                BaseSetLastNTError(Status);
-                return NULL;
-            }
-            return hInst;
+            Status = BasepLoadDllWithoutSearch(&DllCharacteristics, &DllName, (PVOID*)&hInst);
         }
-    }
 
-    if (SearchFlags)
-        SearchPath = BaseComputeSecureDllPath(DllName.Buffer, SearchFlags);
-    else
-        SearchPath = BaseComputeProcessDllPath((dwFlags & LOAD_WITH_ALTERED_SEARCH_PATH) ? DllName.Buffer : NULL, NULL);
+        if (FreeString) RtlFreeUnicodeString(&DllName);
+        if (!NT_SUCCESS(Status))
+        {
+            BaseSetLastNTError(Status);
+            return NULL;
+        }
+        return hInst;
+    }
+    if (!NT_SUCCESS(Status))
+        SearchPath = NULL;
     if (!SearchPath)
     {
         /* Getting DLL path failed, so set last error, free mem and return */
@@ -967,8 +963,7 @@ BOOLEAN
 WINAPI
 BasepGetModuleHandleExW(BOOLEAN NoLock, DWORD dwPublicFlags, LPCWSTR lpwModuleName, HMODULE *phModule)
 {
-    ULONG_PTR Cookie;
-    NTSTATUS Status = STATUS_SUCCESS, Status2;
+    NTSTATUS Status = STATUS_SUCCESS;
     HANDLE hModule = NULL;
     UNICODE_STRING ModuleNameU;
     DWORD dwValid;
@@ -978,21 +973,7 @@ BasepGetModuleHandleExW(BOOLEAN NoLock, DWORD dwPublicFlags, LPCWSTR lpwModuleNa
     dwValid = BasepGetModuleHandleExParameterValidation(dwPublicFlags, lpwModuleName, phModule);
     ASSERT(dwValid == BASEP_GET_MODULE_HANDLE_EX_PARAMETER_VALIDATION_CONTINUE);
 
-    if (dwPublicFlags & GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT)
-        NoLock = TRUE;
-
-    /* Acquire lock if necessary */
-    if (!NoLock)
-    {
-        Status = LdrLockLoaderLock(0, NULL, &Cookie);
-        if (!NT_SUCCESS(Status))
-        {
-            /* Fail */
-            BaseSetLastNTError(Status);
-            if (phModule) *phModule = NULL;
-            return NT_SUCCESS(Status);
-        }
-    }
+    UNREFERENCED_PARAMETER(NoLock);
 
     if (!(dwPublicFlags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS))
     {
@@ -1043,13 +1024,6 @@ quickie:
     /* Set last error in case of failure */
     if (!NT_SUCCESS(Status))
         BaseSetLastNTError(Status);
-
-    /* Unlock loader lock if it was acquired */
-    if (!NoLock)
-    {
-        Status2 = LdrUnlockLoaderLock(0, Cookie);
-        ASSERT(NT_SUCCESS(Status2));
-    }
 
     /* Set the module handle to the caller */
     if (phModule) *phModule = hModule;
@@ -1228,8 +1202,10 @@ LoadModule(LPCSTR lpModuleName,
     STARTUPINFOA StartupInfo;
     PROCESS_INFORMATION ProcessInformation;
     LOADPARMS32 *LoadParams;
+    PWORD CmdShow;
     char FileName[MAX_PATH];
     LPSTR CommandLine;
+    BYTE CommandLength;
     DWORD Length, Error;
     BOOL ProcessStatus;
     ANSI_STRING AnsiStr;
@@ -1238,9 +1214,10 @@ LoadModule(LPCSTR lpModuleName,
     HANDLE Handle;
 
     LoadParams = (LOADPARMS32*)lpParameterBlock;
+    CmdShow = (PWORD)LoadParams->lpCmdShow;
 
     /* Check load parameters */
-    if (LoadParams->dwReserved || LoadParams->wMagicValue != 2)
+    if (LoadParams->dwReserved || (CmdShow && CmdShow[0] != 2))
     {
         /* Fail with invalid param error */
         BaseSetLastNTError(STATUS_INVALID_PARAMETER);
@@ -1257,20 +1234,23 @@ LoadModule(LPCSTR lpModuleName,
         RtlZeroMemory(&StartupInfo, sizeof(StartupInfo));
 
         StartupInfo.cb = sizeof(STARTUPINFOA);
-        StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
-        StartupInfo.wShowWindow = LoadParams->wCmdShow;
+        if (CmdShow)
+        {
+            StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
+            StartupInfo.wShowWindow = CmdShow[1];
+        }
 
         /* Allocate command line buffer */
-        CommandLine = RtlAllocateHeap(RtlGetProcessHeap(),
-                                      HEAP_ZERO_MEMORY,
-                                      (ULONG)LoadParams->lpCmdLine[0] + Length + 2);
+        CommandLength = (BYTE)LoadParams->lpCmdLine[0];
+        CommandLine = RtlAllocateHeap(RtlGetProcessHeap(), HEAP_ZERO_MEMORY, CommandLength + Length + 2);
+        if (!CommandLine) return 0;
 
         /* Put module name there, then a space, and then copy provided command line,
            and null-terminate it */
         RtlCopyMemory(CommandLine, FileName, Length);
         CommandLine[Length] = ' ';
-        RtlCopyMemory(&CommandLine[Length + 1], &LoadParams->lpCmdLine[1], (ULONG)LoadParams->lpCmdLine[0]);
-        CommandLine[Length + 1 + (ULONG)LoadParams->lpCmdLine[0]] = 0;
+        RtlCopyMemory(&CommandLine[Length + 1], &LoadParams->lpCmdLine[1], CommandLength);
+        CommandLine[Length + 1 + CommandLength] = 0;
 
         /* Create the process */
         ProcessStatus = CreateProcessA(FileName,

@@ -12,7 +12,7 @@
 #include <dwmapi.h>
 #include <objbase.h>
 #include <wincodec.h>
-#include <reactos/dwmcore.h>
+#include <libernt/dwmcore.h>
 
 #define DWM_E_ENGINE_NOT_INITIALIZED ((HRESULT)0x8000000EL)
 #define DWM_E_CHANNEL_UNAVAILABLE    ((HRESULT)0x88980416L)
@@ -242,6 +242,8 @@ static const DWM_NAMED_EXPORT DwmApiNamedExports[] =
     {208, "DwmpDxPublishWindowSurface"},
     {209, "DwmpDxGetWindowGpuSurface"},
     {210, "DwmpDxPublishWindowGpuSurface"},
+    {211, "DwmpDxPublishWindowPixels"},
+    {212, "DwmpDxRetireWindowPixels"},
 };
 
 static const char * const DwmApiOrdinalNames[] =
@@ -357,10 +359,12 @@ static const char * const DwmApiOrdinalNames[] =
     "DwmpDxPublishWindowSurface",
     "DwmpDxGetWindowGpuSurface",
     "DwmpDxPublishWindowGpuSurface",
+    "DwmpDxPublishWindowPixels",
+    "DwmpDxRetireWindowPixels",
 };
 
 /* Windows' ordinals 100-207, then the LiberNT DwmpDx extensions from 208. */
-C_ASSERT(sizeof(DwmApiOrdinalNames) / sizeof(DwmApiOrdinalNames[0]) == 111);
+C_ASSERT(sizeof(DwmApiOrdinalNames) / sizeof(DwmApiOrdinalNames[0]) == 113);
 
 static const WORD DwmApiFormerStubOrdinals[] =
 {
@@ -1818,7 +1822,7 @@ TestDwmSessionShutdownEventName(HANDLE Event, DWORD SessionId)
     ExpectedLength = lstrlenW(Expected) * sizeof(WCHAR);
     ok(NameBuffer.Information.Name.Length == ExpectedLength,
        "shutdown event name length %u, expected %Iu\n",
-       NameBuffer.Information.Name.Length, ExpectedLength);
+       NameBuffer.Information.Name.Length, (size_t)ExpectedLength);
     if (NameBuffer.Information.Name.Length == ExpectedLength)
     {
         ok(!memcmp(NameBuffer.Information.Name.Buffer, Expected,

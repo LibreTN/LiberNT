@@ -24,6 +24,8 @@
 #include <afd/shared.h>
 #include <pseh/pseh2.h>
 
+#include <libernt/drivers/qosmark.h>
+#include <libernt/drivers/udprecv.h>
 #include "tdi_proto.h"
 #include "tdiconn.h"
 #include "debug.h"
@@ -55,6 +57,8 @@
 #define TAG_AFD_TDI_CONNECTION_INFORMATION 'cTfA'
 #define TAG_AFD_WSA_BUFFER                 'bWfA'
 #define TAG_AFD_TDI_IRP_CONTEXT            'iTfA'
+
+#define AFD_CMSG32_HEADER_LENGTH (3 * sizeof(ULONG))
 
 static __inline BOOLEAN
 AfdIs32bitIoctl(PIRP Irp)
@@ -239,6 +243,7 @@ typedef struct _AFD_DATA_WINDOW {
 
 typedef struct _AFD_STORED_DATAGRAM {
     LIST_ENTRY ListEntry;
+    NTSTATUS Status;
     UINT Len;
     PTRANSPORT_ADDRESS Address;
     PVOID Control;
@@ -265,7 +270,13 @@ typedef struct _AFD_FCB {
     UINT ConnSeq;
     USHORT DisconnectFlags;
     BOOLEAN DisconnectPending;
+    BOOLEAN BackgroundDisconnect;
     LARGE_INTEGER DisconnectTimeout;
+    KTIMER DisconnectTimer;
+    KDPC DisconnectDpc;
+    PIO_WORKITEM DisconnectWorkItem;
+    LONG DisconnectWorkerActive;
+    KEVENT DisconnectWorkerDone;
     PTRANSPORT_ADDRESS LocalAddress, RemoteAddress;
     ULONG ConnectedSourceAddress;
     USHORT ConnectedSource6[8];
@@ -307,6 +318,9 @@ typedef struct _AFD_FCB {
     LIST_ENTRY DatagramList;
     LIST_ENTRY PendingConnections;
     LIST_ENTRY AddressListChangeEntry;
+    ULONG QosDscp;
+    PIRP SuperAcceptIrp;
+    PFILE_OBJECT SuperAcceptListener;
 } AFD_FCB, *PAFD_FCB;
 
 /* bind.c */
@@ -371,6 +385,15 @@ BOOLEAN
 AfdTryApplyPendingReceiveWindow(PAFD_FCB FCB);
 
 NTSTATUS
+AfdApplyDatagramReceiveWindow(PAFD_FCB FCB);
+
+NTSTATUS
+AfdApplyQosMarking(PAFD_FCB FCB);
+
+NTSTATUS NTAPI
+AfdSetQosDscp(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp);
+
+NTSTATUS
 AfdRearmDatagram(PAFD_FCB FCB);
 
 NTSTATUS NTAPI
@@ -385,6 +408,7 @@ AfdGetPeerName( PDEVICE_OBJECT DeviceObject, PIRP Irp,
 NTSTATUS AfdSuperAccept( PDEVICE_OBJECT DeviceObject, PIRP Irp,
                          PIO_STACK_LOCATION IrpSp );
 VOID AfdSuperAcceptRelease( PIRP Irp );
+VOID AfdCancelSuperAcceptFor( PFILE_OBJECT AcceptFileObject );
 VOID AfdCompleteAcceptData( PIRP Irp, NTSTATUS Status, ULONG_PTR Information );
 NTSTATUS AfdWaitForListen( PDEVICE_OBJECT DeviceObject, PIRP Irp,
 			   PIO_STACK_LOCATION IrpSp );
@@ -419,6 +443,7 @@ VOID UnlockHandles( PAFD_HANDLE HandleArray, UINT HandleCount );
 PVOID LockRequest( PIRP Irp, PIO_STACK_LOCATION IrpSp, BOOLEAN Output, KPROCESSOR_MODE *LockMode );
 VOID UnlockRequest( PIRP Irp, PIO_STACK_LOCATION IrpSp );
 PVOID GetLockedData( PIRP Irp, PIO_STACK_LOCATION IrpSp );
+NTSTATUS AfdCopyToUserBuffer(PIRP Irp, PVOID Source, ULONG Length);
 BOOLEAN AfdCaptureRecvRequest(PVOID InputBuffer, ULONG InputBufferLength, KPROCESSOR_MODE Mode, BOOLEAN Is32Bit, PAFD_RECV_INFO Request);
 VOID AfdReadUserWsaBuf(PAFD_WSABUF Array, UINT Index, KPROCESSOR_MODE Mode, BOOLEAN Is32Bit, PAFD_WSABUF Buffer);
 NTSTATUS LeaveIrpUntilLater( PAFD_FCB FCB, PIRP Irp, UINT Function );
@@ -468,6 +493,7 @@ BOOLEAN SignalSocket(PAFD_ACTIVE_POLL Poll OPTIONAL, PIRP _Irp OPTIONAL, PAFD_PO
 
 /* write.c */
 
+VOID AfdFailSendQueue(PAFD_FCB FCB, NTSTATUS Status);
 NTSTATUS NTAPI
 AfdConnectedSocketWriteData(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 			    PIO_STACK_LOCATION IrpSp, BOOLEAN Short);

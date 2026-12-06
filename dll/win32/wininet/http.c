@@ -1091,6 +1091,22 @@ void free_authorization_cache(void)
     LeaveCriticalSection(&authcache_cs);
 }
 
+#ifdef __REACTOS__
+static BOOL is_intranet_host(const WCHAR *host)
+{
+    const WCHAR *p;
+
+    if (!host[0] || host[0] == '[')
+        return FALSE;
+    for (p = host; *p && *p != ':'; p++)
+    {
+        if (*p == '.')
+            return FALSE;
+    }
+    return TRUE;
+}
+
+#endif
 static BOOL HTTP_DoAuthorization( http_request_t *request, LPCWSTR pszAuthValue,
                                   struct HttpAuthInfo **ppAuthInfo,
                                   LPWSTR domain_and_username, LPWSTR password,
@@ -1169,6 +1185,13 @@ static BOOL HTTP_DoAuthorization( http_request_t *request, LPCWSTR pszAuthValue,
             }
             else if(retrieve_cached_authorization(host, pAuthInfo->scheme, &nt_auth_identity))
                 pAuthData = &nt_auth_identity;
+#ifdef __REACTOS__
+            else if (host && !is_intranet_host(host))
+            {
+                destroy_authinfo(pAuthInfo);
+                return FALSE;
+            }
+#endif
             else
                 /* use default credentials */
                 pAuthData = NULL;
@@ -3341,6 +3364,23 @@ static const data_stream_vtbl_t chunked_stream_vtbl = {
     chunked_drain_content,
     chunked_destroy
 };
+
+#ifdef __REACTOS__
+/* Data past the declared length leaves the stream out of step, so the connection cannot carry another request */
+static void release_netconn_after_excess_data(http_request_t *request)
+{
+    if(request->data_stream != &request->netconn_stream.data_stream ||
+       !request->contentLength || request->contentLength == ~0 ||
+       request->read_size <= request->netconn_stream.content_length ||
+       !is_valid_netconn(request->netconn))
+        return;
+
+    request->read_size = request->netconn_stream.content_length;
+    request->netconn_stream.content_read = request->netconn_stream.content_length;
+    http_release_netconn(request, FALSE);
+}
+
+#endif
 
 /* set the request content length based on the headers */
 static DWORD set_content_length(http_request_t *request)
@@ -5854,6 +5894,10 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                 goto lend;
             if(!request->contentLength && !secure_proxy_connect)
                 http_release_netconn(request, TRUE);
+#ifdef __REACTOS__
+            if(!secure_proxy_connect)
+                release_netconn_after_excess_data(request);
+#endif
 
             if (!(request->hdr.dwFlags & INTERNET_FLAG_NO_AUTO_REDIRECT) && responseLen)
             {
@@ -5877,6 +5921,15 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                         request->verb = wcsdup(L"GET");
                     }
                     http_release_netconn(request, drain_content(request, FALSE) == ERROR_SUCCESS);
+#ifdef __REACTOS__
+                    if (request->redirect_count >= 10)
+                    {
+                        free(new_url);
+                        res = ERROR_HTTP_REDIRECT_FAILED;
+                        break;
+                    }
+                    request->redirect_count++;
+#endif
                     res = HTTP_HandleRedirect(request, new_url);
                     free(new_url);
                     if (res == ERROR_SUCCESS)
@@ -6055,6 +6108,60 @@ static BOOL cache_entry_fresh(http_request_t *request, const WCHAR *url, const I
     return INTERNET_IsSessionSyncedUrl(request->session->appInfo, url);
 }
 
+static BOOL cached_header_has_token(const WCHAR *value, const WCHAR *token)
+{
+    SIZE_T length = lstrlenW(token);
+
+    while (*value)
+    {
+        while (*value == ' ' || *value == '\t' || *value == ',')
+            value++;
+        if (!wcsnicmp(value, token, length) &&
+            (!value[length] || value[length] == ',' || value[length] == '=' ||
+             value[length] == ' ' || value[length] == '\t'))
+            return TRUE;
+        while (*value && *value != ',')
+            value++;
+    }
+    return FALSE;
+}
+
+/* A response that must be revalidated or must not be stored is never answered from the cache */
+static BOOL cached_response_needs_validation(const INTERNET_CACHE_ENTRY_INFOW *info, DWORD size)
+{
+    WCHAR *headers, *line, *next;
+    SIZE_T max_len;
+    BOOL validate = FALSE;
+
+    if (!info->lpHeaderInfo || (BYTE *)info->lpHeaderInfo < (BYTE *)info ||
+        (BYTE *)info->lpHeaderInfo >= (BYTE *)info + size)
+        return FALSE;
+
+    max_len = (size - ((BYTE *)info->lpHeaderInfo - (BYTE *)info)) / sizeof(WCHAR);
+    if (!(headers = malloc((max_len + 1) * sizeof(WCHAR))))
+        return TRUE;
+    memcpy(headers, info->lpHeaderInfo, max_len * sizeof(WCHAR));
+    headers[wcsnlen((WCHAR *)info->lpHeaderInfo, max_len)] = 0;
+
+    for (line = headers; line && *line && !validate; line = next)
+    {
+        if ((next = wcschr(line, '\n')))
+            *next++ = 0;
+        if (!wcsnicmp(line, L"Cache-Control:", ARRAY_SIZE(L"Cache-Control:") - 1))
+        {
+            line += ARRAY_SIZE(L"Cache-Control:") - 1;
+            validate = cached_header_has_token(line, L"no-cache") || cached_header_has_token(line, L"no-store");
+        }
+        else if (!wcsnicmp(line, L"Pragma:", ARRAY_SIZE(L"Pragma:") - 1))
+        {
+            validate = cached_header_has_token(line + ARRAY_SIZE(L"Pragma:") - 1, L"no-cache");
+        }
+    }
+
+    free(headers);
+    return validate;
+}
+
 static DWORD open_cached_response(http_request_t *request)
 {
     INTERNET_CACHE_ENTRY_INFOW *info;
@@ -6072,7 +6179,8 @@ static DWORD open_cached_response(http_request_t *request)
         return ERROR_FILE_NOT_FOUND;
     }
     if (!GetUrlCacheEntryInfoW(url, info, &size) || !info->lpszLocalFileName ||
-        (!(request->hdr.dwFlags & INTERNET_FLAG_FROM_CACHE) && !cache_entry_fresh(request, url, info)))
+        (!(request->hdr.dwFlags & INTERNET_FLAG_FROM_CACHE) &&
+         (!cache_entry_fresh(request, url, info) || cached_response_needs_validation(info, size))))
     {
         free(info);
         free(url);
@@ -6308,6 +6416,9 @@ static void AsyncHttpSendRequestProc(task_header_t *hdr)
 
     TRACE("%p\n", request);
 
+#ifdef __REACTOS__
+    request->redirect_count = 0;
+#endif
     HTTP_HttpSendRequestW(request, task->headers, task->headers_len, task->optional,
             task->optional_len, task->content_len, task->end_request);
 #ifdef __REACTOS__
@@ -6377,6 +6488,9 @@ static DWORD HTTP_HttpEndRequestW(http_request_t *request, DWORD dwFlags, DWORD_
     if ((res = set_content_length(request)) == ERROR_SUCCESS) {
         if(!request->contentLength)
             http_release_netconn(request, TRUE);
+#ifdef __REACTOS__
+        release_netconn_after_excess_data(request);
+#endif
     }
 
     if (res == ERROR_SUCCESS && !(request->hdr.dwFlags & INTERNET_FLAG_NO_AUTO_REDIRECT))
@@ -6401,6 +6515,15 @@ static DWORD HTTP_HttpEndRequestW(http_request_t *request, DWORD dwFlags, DWORD_
                 request->verb = wcsdup(L"GET");
             }
             http_release_netconn(request, drain_content(request, FALSE) == ERROR_SUCCESS);
+#ifdef __REACTOS__
+            if (request->redirect_count >= 10)
+            {
+                free(new_url);
+                res = ERROR_HTTP_REDIRECT_FAILED;
+                break;
+            }
+            request->redirect_count++;
+#endif
             res = HTTP_HandleRedirect(request, new_url);
             free(new_url);
             if (res == ERROR_SUCCESS)
@@ -6705,6 +6828,9 @@ BOOL WINAPI HttpSendRequestExW(HINTERNET hRequest,
     }
     else
     {
+#ifdef __REACTOS__
+        request->redirect_count = 0;
+#endif
         if (lpBuffersIn)
             res = HTTP_HttpSendRequestW(request, lpBuffersIn->lpcszHeader, lpBuffersIn->dwHeadersLength,
                                         lpBuffersIn->lpvBuffer, lpBuffersIn->dwBufferLength,
@@ -6824,6 +6950,9 @@ BOOL WINAPI HttpSendRequestW(HINTERNET hHttpRequest, LPCWSTR lpszHeaders,
     }
     else
     {
+#ifdef __REACTOS__
+	request->redirect_count = 0;
+#endif
 	res = HTTP_HttpSendRequestW(request, lpszHeaders,
 		dwHeaderLength, lpOptional, dwOptionalLength,
 		dwOptionalLength, TRUE);

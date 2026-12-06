@@ -11,11 +11,7 @@
 DBG_DEFAULT_CHANNEL(UserInput);
 
 /* LastRITEventTickCount update cycle has been adjusted from 60s to 1s since NT6 */
-#if (NTDDI_VERSION < NTDDI_VISTA)
-#define LAST_RIT_EVENT_UPDATE_INTERVAL 60000UL
-#else
 #define LAST_RIT_EVENT_UPDATE_INTERVAL 1000UL
-#endif
 
 #define MOUSE_INPUT_BUFFER_SIZE 64
 
@@ -569,20 +565,31 @@ InputDevicesStop(VOID)
 
 static
 NTSTATUS
+InputDeviceOpenSynchronous(
+    _In_ PINPUT_DEVICE Device,
+    _Out_ PHANDLE Handle)
+{
+    OBJECT_ATTRIBUTES ObjectAttributes;
+    IO_STATUS_BLOCK Block;
+
+    InitializeObjectAttributes(&ObjectAttributes, &Device->Path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    return ZwOpenFile(Handle, SYNCHRONIZE | FILE_READ_DATA, &ObjectAttributes, &Block,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT);
+}
+
+static
+NTSTATUS
 InputDeviceControl(
     _In_ PINPUT_DEVICE Device,
     _In_ ULONG IoControlCode,
     _In_reads_bytes_(InputLength) PVOID Input,
     _In_ ULONG InputLength)
 {
-    OBJECT_ATTRIBUTES ObjectAttributes;
     IO_STATUS_BLOCK Block;
     HANDLE Handle;
     NTSTATUS Status;
 
-    InitializeObjectAttributes(&ObjectAttributes, &Device->Path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    Status = ZwOpenFile(&Handle, SYNCHRONIZE | FILE_READ_DATA, &ObjectAttributes, &Block,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT);
+    Status = InputDeviceOpenSynchronous(Device, &Handle);
     if (!NT_SUCCESS(Status))
         return Status;
 
@@ -634,6 +641,8 @@ InputKeyboardConnected(
     _In_ PINPUT_DEVICE_STATE State,
     _In_ PINPUT_DEVICE Device)
 {
+    HANDLE Handle;
+
     if (gKeyboardConnected)
     {
         UserEnterShared();
@@ -646,8 +655,11 @@ InputKeyboardConnected(
     gKeyboardConnected = TRUE;
     TRACE("Keyboard connected!\n");
     InputDeviceLock(State);
-    if (Device->Handle)
-        UserInitKeyboard(Device->Handle);
+    if (Device->Handle && NT_SUCCESS(InputDeviceOpenSynchronous(Device, &Handle)))
+    {
+        UserInitKeyboard(Handle);
+        ZwClose(Handle);
+    }
     InputDeviceUnlock(State);
     UserEnterExclusive();
     UserRegisterHotKey(PWND_BOTTOM, IDHK_WINKEY, MOD_WIN, 0);
@@ -668,6 +680,7 @@ InputDeviceAttach(
     OBJECT_ATTRIBUTES ObjectAttributes, EventAttributes;
     IO_STATUS_BLOCK Iosb;
     PINPUT_DEVICE Device;
+    HANDLE Handle;
     ULONG Index, Free = INPUT_MAX_DEVICES;
     NTSTATUS Status;
 
@@ -735,8 +748,11 @@ InputDeviceAttach(
     else
     {
         InputDeviceLock(State);
-        if (Device->Handle)
-            RawInputSetMouseAttributes(Device->Handle);
+        if (Device->Handle && NT_SUCCESS(InputDeviceOpenSynchronous(Device, &Handle)))
+        {
+            RawInputSetMouseAttributes(Handle);
+            ZwClose(Handle);
+        }
         InputDeviceUnlock(State);
     }
     RawInputUpdateDevices();
@@ -936,6 +952,109 @@ InputDevicesProcess(VOID)
     }
 }
 
+typedef struct _CONSOLE_INPUT_CHANGE
+{
+    KEVENT Request;
+    KEVENT Done;
+} CONSOLE_INPUT_CHANGE, *PCONSOLE_INPUT_CHANGE;
+
+static PCONSOLE_INPUT_CHANGE gConsoleInputChange;
+static BOOLEAN gbConsoleInputStarted;
+
+/* Only the raw input thread opens and closes the physical input devices */
+static
+VOID
+ConsoleInputApply(VOID)
+{
+    if (gbConsoleSession && !gbConsoleInputStarted)
+    {
+        HidInputStart();
+        TouchInputStart();
+        InputDevicesStart();
+        gbConsoleInputStarted = TRUE;
+    }
+    else if (!gbConsoleSession && gbConsoleInputStarted)
+    {
+        InputDevicesStop();
+        HidInputStop();
+        TouchInputStop();
+        gbConsoleInputStarted = FALSE;
+    }
+    KeSetEvent(&gConsoleInputChange->Done, IO_NO_INCREMENT, FALSE);
+}
+
+BOOLEAN
+NTAPI
+UserChangeConsoleInput(VOID)
+{
+    LARGE_INTEGER Timeout;
+    NTSTATUS Status;
+
+    ASSERT(UserIsEnteredExclusive());
+    ASSERT(ptiRawInput != NULL);
+
+    Timeout.QuadPart = -10 * 1000 * 10000LL;
+    KeClearEvent(&gConsoleInputChange->Done);
+    KeSetEvent(&gConsoleInputChange->Request, IO_NO_INCREMENT, FALSE);
+    UserLeave();
+    Status = KeWaitForSingleObject(&gConsoleInputChange->Done, UserRequest, KernelMode, FALSE, &Timeout);
+    UserEnterExclusive();
+    if (Status != STATUS_SUCCESS)
+        ERR("The raw input thread did not follow the console: 0x%08lx\n", Status);
+    return Status == STATUS_SUCCESS;
+}
+
+/* A session that does not own the display and input still runs its own timers */
+static VOID
+RawInputThreadTimers(VOID)
+{
+    PVOID WaitObjects[2];
+    KWAIT_BLOCK WaitBlockArray[RTL_NUMBER_OF(WaitObjects)];
+    PVOID ShutdownEvent;
+    NTSTATUS Status;
+
+    ASSERT(MasterTimer != NULL);
+
+    UserEnterExclusive();
+    StartTheTimers();
+    UserLeave();
+
+    PoRequestShutdownEvent(&ShutdownEvent);
+    WaitObjects[0] = ShutdownEvent;
+    WaitObjects[1] = MasterTimer;
+    for (;;)
+    {
+        Status = KeWaitForMultipleObjects(RTL_NUMBER_OF(WaitObjects),
+                                          WaitObjects,
+                                          WaitAny,
+                                          UserRequest,
+                                          KernelMode,
+                                          TRUE,
+                                          NULL,
+                                          WaitBlockArray);
+        if (Status == STATUS_WAIT_1)
+        {
+            UserEnterShared();
+            if (!ProcessTimers(FALSE))
+            {
+                UserLeave();
+                UserEnterExclusive();
+                ProcessTimers(TRUE);
+            }
+            UserLeave();
+        }
+        else if (Status == STATUS_WAIT_0)
+        {
+            break;
+        }
+        else if ((Status == STATUS_ALERTED || Status == STATUS_USER_APC) &&
+                 PsIsThreadTerminating(PsGetCurrentThread()))
+        {
+            break;
+        }
+    }
+}
+
 /*
  * RawInputThreadMain
  *
@@ -952,6 +1071,7 @@ RawInputThreadMain(VOID)
     PVOID ShutdownEvent;
     HWINSTA hWinSta;
     BOOL SyncDisplay;
+    PUSER_SESSION Session;
 
     ptiRawInput = GetW32ThreadInfo();
     ptiRawInput->TIF_flags |= TIF_SYSTEMTHREAD;
@@ -961,6 +1081,15 @@ RawInputThreadMain(VOID)
 
     KeSetPriorityThread(&PsGetCurrentThread()->Tcb,
                         LOW_REALTIME_PRIORITY + 3);
+
+    Session = UserGetCurrentSession();
+    ASSERT(Session != NULL);
+    if (Session != ReadPointerAcquire((PVOID volatile *)&gpDisplaySession))
+    {
+        RawInputThreadTimers();
+        TRACE("Raw Input Thread Exit!\n");
+        return;
+    }
 
     Status = ObOpenObjectByPointer(UserGetDisplayInputWindowStation(),
                                    0,
@@ -983,9 +1112,8 @@ RawInputThreadMain(VOID)
     StartTheTimers();
     UserLeave();
 
-    HidInputStart();
-    TouchInputStart();
-    InputDevicesStart();
+    ASSERT(ReadPointerAcquire((PVOID volatile *)&gpDisplaySession) != NULL);
+    ConsoleInputApply();
 
     PoRequestShutdownEvent(&ShutdownEvent);
     for (;;)
@@ -996,7 +1124,8 @@ RawInputThreadMain(VOID)
         cWaitObjects = 0;
         WaitObjects[cWaitObjects++] = ShutdownEvent;
         WaitObjects[cWaitObjects++] = MasterTimer;
-        cExpectedWaitObjects = 2 + HidInputPrepareWait(WaitObjects, &cWaitObjects);
+        WaitObjects[cWaitObjects++] = &gConsoleInputChange->Request;
+        cExpectedWaitObjects = 3 + HidInputPrepareWait(WaitObjects, &cWaitObjects);
         cExpectedWaitObjects += TouchInputPrepareWait(WaitObjects, &cWaitObjects);
         cExpectedWaitObjects += InputDevicesPrepareWait(WaitObjects, &cWaitObjects);
 
@@ -1034,12 +1163,22 @@ RawInputThreadMain(VOID)
                 {
                     break;
                 }
+                else if (pSignaledObject == &gConsoleInputChange->Request)
+                {
+                    ConsoleInputApply();
+                    continue;
+                }
                 else if (!InputDevicesSignaled(pSignaledObject) &&
                          !HidInputSignaled(pSignaledObject) &&
                          !TouchInputSignaled(pSignaledObject))
                 {
                     ASSERT(FALSE);
                 }
+            }
+            else if ((Status == STATUS_ALERTED || Status == STATUS_USER_APC) &&
+                     PsIsThreadTerminating(PsGetCurrentThread()))
+            {
+                break;
             }
         }
 
@@ -1059,6 +1198,7 @@ RawInputThreadMain(VOID)
     InputDevicesStop();
     HidInputStop();
     TouchInputStop();
+    gbConsoleInputStarted = FALSE;
 
     TRACE("Raw Input Thread Exit!\n");
 }
@@ -1083,8 +1223,34 @@ InitInputImpl(
         return STATUS_UNSUCCESSFUL;
     }
     KeInitializeTimer(MasterTimer);
+    gConsoleInputChange = ExAllocatePoolWithTag(NonPagedPool, sizeof(*gConsoleInputChange), USERTAG_SYSTEM);
+    if (!gConsoleInputChange)
+    {
+        ExFreePoolWithTag(MasterTimer, USERTAG_SYSTEM);
+        MasterTimer = NULL;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    KeInitializeEvent(&gConsoleInputChange->Request, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&gConsoleInputChange->Done, NotificationEvent, FALSE);
 
     return STATUS_SUCCESS;
+}
+
+VOID
+NTAPI
+FreeInputImpl(VOID)
+{
+    if (MasterTimer)
+    {
+        KeCancelTimer(MasterTimer);
+        ExFreePoolWithTag(MasterTimer, USERTAG_SYSTEM);
+        MasterTimer = NULL;
+    }
+    if (gConsoleInputChange)
+    {
+        ExFreePoolWithTag(gConsoleInputChange, USERTAG_SYSTEM);
+        gConsoleInputChange = NULL;
+    }
 }
 
 BOOL FASTCALL
@@ -1221,6 +1387,7 @@ UserAttachThreadInput(PTHREADINFO ptiFrom, PTHREADINFO ptiTo, BOOL fAttach)
         pai->pti1 = ptiFrom;
         pai->pti2 = ptiTo;
         gpai = pai;
+        ASSERT(UserIsEnteredExclusive());
         paiCount++;
         TRACE("Attach Allocated! ptiFrom 0x%p  ptiTo 0x%p paiCount %d\n",ptiFrom,ptiTo,paiCount);
 
@@ -1304,6 +1471,7 @@ UserAttachThreadInput(PTHREADINFO ptiFrom, PTHREADINFO ptiTo, BOOL fAttach)
               /* Remove it from the list */
               *ppai = (*ppai)->paiNext;
               ExFreePoolWithTag(pai, USERTAG_ATTACHINFO);
+              ASSERT(UserIsEnteredExclusive());
               paiCount--;
               Hit = TRUE;
               break;

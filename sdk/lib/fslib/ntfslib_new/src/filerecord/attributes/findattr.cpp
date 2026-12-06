@@ -131,6 +131,12 @@ FileRecord::GetAttribute(_In_     AttributeType Type,
     return FindAttributeFromList(Type, Name);
 }
 
+BOOLEAN
+FileRecord::HasAttributeList()
+{
+    return FindAttributeInRecord(TypeAttributeList, NULL, NULL) != NULL;
+}
+
 PAttribute
 FileRecord::FindAttributeInRecord(_In_ AttributeType Type,
                                   _In_opt_ PWSTR Name,
@@ -191,11 +197,8 @@ FileRecord::FindAttributeInRecord(_In_ AttributeType Type,
                 continue;
             }
 
-            // If no name is specified, return the first attribute with the target type.
-            if (!Name)
-            {
-                return (PAttribute)&Data[DataPtr];
-            }
+            if (!Name && (Type != TypeData || AttributeId || TestAttr->NameLength == 0))
+                return TestAttr;
 
             // Validate name fields before comparing
             if (TestAttr->NameLength &&
@@ -267,7 +270,7 @@ FileRecord::FindAttributeFromList(_In_ AttributeType Type,
 
         if (Entry->Type == (ULONG)Type &&
             Entry->FirstVCN == 0 &&
-            (!Name ||
+            (!Name ? (Type != TypeData || Entry->NameLength == 0) :
              (Entry->NameLength == NameLength &&
               RtlCompareMemory(ListData + Offset + Entry->NameOffset,
                                Name,
@@ -343,17 +346,31 @@ NTSTATUS
 FileRecord::LoadAttributeList()
 {
     PAttribute ListAttribute;
+    PUCHAR ListData = NULL;
+    ULONG ListLength = 0;
+    NTSTATUS Status;
 
-    if (AttributeListData)
+    if (NtfsReadPointerAcquire((void* const volatile*)&AttributeListData))
         return STATUS_SUCCESS;
 
     ListAttribute = FindAttributeInRecord(TypeAttributeList, NULL, NULL);
     if (!ListAttribute)
         return STATUS_NOT_FOUND;
 
-    return ReadAttributeAlloc(ListAttribute,
-                              &AttributeListData,
-                              &AttributeListLength);
+    Status = ReadAttributeAlloc(ListAttribute, &ListData, &ListLength);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    NtfsAcquireMutex(&DiskVolume->LazyCacheMutex);
+    if (!AttributeListData)
+    {
+        AttributeListLength = ListLength;
+        NtfsWritePointerRelease((void* volatile*)&AttributeListData, ListData);
+        ListData = NULL;
+    }
+    NtfsReleaseMutex(&DiskVolume->LazyCacheMutex);
+    delete[] ListData;
+    return STATUS_SUCCESS;
 }
 
 FileRecord*
@@ -365,7 +382,10 @@ FileRecord::GetExtentRecord(_In_ ULONGLONG FileReference)
     USHORT SequenceNumber = (USHORT)(FileReference >> 48);
     NTSTATUS Status;
 
-    for (Entry = ExtentCache; Entry; Entry = Entry->Next)
+    for (Entry = (PFileRecordExtentCacheEntry)NtfsReadPointerAcquire(
+             (void* const volatile*)&ExtentCache);
+         Entry;
+         Entry = Entry->Next)
     {
         if (Entry->FileReference == FileReference)
             return Entry->Record;
@@ -397,9 +417,22 @@ FileRecord::GetExtentRecord(_In_ ULONGLONG FileReference)
 
     Entry->FileReference = FileReference;
     Entry->Record = Record;
-    Entry->Next = ExtentCache;
+
+    NtfsAcquireMutex(&DiskVolume->LazyCacheMutex);
+    for (PFileRecordExtentCacheEntry Other = ExtentCache; Other; Other = Other->Next)
+    {
+        if (Other->FileReference == FileReference)
+        {
+            NtfsReleaseMutex(&DiskVolume->LazyCacheMutex);
+            delete Record;
+            delete Entry;
+            return Other->Record;
+        }
+    }
     Record->BaseRecordOwner = this;
-    ExtentCache = Entry;
+    Entry->Next = ExtentCache;
+    NtfsWritePointerRelease((void* volatile*)&ExtentCache, Entry);
+    NtfsReleaseMutex(&DiskVolume->LazyCacheMutex);
     return Record;
 }
 
@@ -841,7 +874,10 @@ FileRecord::GetCachedDataRuns(_In_ PAttribute Attribute)
 {
     PDataRunCacheEntry Entry;
 
-    for (Entry = DataRunCache; Entry; Entry = Entry->Next)
+    for (Entry = (PDataRunCacheEntry)NtfsReadPointerAcquire(
+             (void* const volatile*)&DataRunCache);
+         Entry;
+         Entry = Entry->Next)
     {
         if (Entry->Attribute == Attribute)
             return Entry->Runs;
@@ -859,8 +895,20 @@ FileRecord::GetCachedDataRuns(_In_ PAttribute Attribute)
     }
 
     Entry->Attribute = Attribute;
+    NtfsAcquireMutex(&DiskVolume->LazyCacheMutex);
+    for (PDataRunCacheEntry Other = DataRunCache; Other; Other = Other->Next)
+    {
+        if (Other->Attribute == Attribute)
+        {
+            NtfsReleaseMutex(&DiskVolume->LazyCacheMutex);
+            FreeDataRun(Entry->Runs);
+            delete Entry;
+            return Other->Runs;
+        }
+    }
     Entry->Next = DataRunCache;
-    DataRunCache = Entry;
+    NtfsWritePointerRelease((void* volatile*)&DataRunCache, Entry);
+    NtfsReleaseMutex(&DiskVolume->LazyCacheMutex);
     return Entry->Runs;
 }
 
@@ -933,8 +981,7 @@ FileRecord::GetAllocationSignature()
 }
 
 NTSTATUS
-FileRecord::GetRecordDiskRange(_Out_ PULONGLONG Offset,
-                               _Out_ PULONG Length)
+FileRecord::GetRecordDiskRange(_Out_ PULONGLONG Offset, _Out_ PULONG Length, _In_opt_ PAttribute Target)
 {
     if (!Header || !DiskVolume || !DiskVolume->MFT ||
         Header->BaseFileRecord != 0)
@@ -942,6 +989,9 @@ FileRecord::GetRecordDiskRange(_Out_ PULONGLONG Offset,
         return STATUS_NOT_IMPLEMENTED;
     }
 
+    FileRecord *Owner = Target ? GetAttributeOwner(Target) : this;
+    if (!Owner)
+        return STATUS_FILE_CORRUPT_ERROR;
     *Length = DiskVolume->MFT->FileRecordSize;
-    return DiskVolume->MFT->GetFileRecordDiskOffset(RecordNumber, Offset);
+    return DiskVolume->MFT->GetFileRecordDiskOffset(Owner->RecordNumber, Offset);
 }

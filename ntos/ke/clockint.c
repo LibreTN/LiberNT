@@ -6,7 +6,7 @@
  */
 
 #include <ntoskrnl.h>
-#include <reactos/smpdbg.h>
+#include <libernt/smpdbg.h>
 #define NDEBUG
 #include <debug.h>
 
@@ -22,12 +22,13 @@
  * speed up when a caller asks for a finer timer resolution, so a wait time
  * recorded against it stays comparable.
  */
-volatile KSYSTEM_TIME KeTickCount;
+DECLSPEC_ALIGN(8) volatile KSYSTEM_TIME KeTickCount;
 
 /* The system time the machine started at, and the bias between the clock the
    firmware keeps and the one the system reports. */
 LARGE_INTEGER KeBootTime;
 ULONGLONG KeBootTimeBias;
+static BOOLEAN KiSystemTimeKnown;
 
 /* The longest and shortest clock period the platform offers, and the one it is
    running at now, all in hundreds of nanoseconds. */
@@ -51,7 +52,7 @@ BOOLEAN KiRelaxedTiming;
 LONG KiTickOffset;
 
 /* What is left of the default period on each processor before its run time is charged again */
-static LONG KiRunTimeOffset[MAXIMUM_PROCESSORS];
+static LONG KiRunTimeOffset[KE_MAXIMUM_PROCESSORS];
 
 /* Where in a default-length tick the clock currently stands, so that a timer
    rounded to the default resolution lands on the same boundary as the tick. */
@@ -80,8 +81,8 @@ static BOOLEAN KiQuantumCalibrated;
  * mirror of these for user mode to read without a call, and it may not exist
  * yet when the first ticks arrive, so these and not the page are the truth.
  */
-static volatile KSYSTEM_TIME KiInterruptTimeValue;
-static volatile KSYSTEM_TIME KiSystemTimeValue;
+static DECLSPEC_ALIGN(8) volatile KSYSTEM_TIME KiInterruptTimeValue;
+static DECLSPEC_ALIGN(8) volatile KSYSTEM_TIME KiSystemTimeValue;
 
 /* The clock owner's tick reads and writes the system time back; a set from another processor must not fall in between.
    It is held at IPI_LEVEL, as the sleep IPI resumes the clock under it. */
@@ -100,6 +101,9 @@ static volatile ULONG KiTickSnapshotIncrement;
 
 /* Interrupt time stops moving while the debugger has the machine. */
 static BOOLEAN KiInterruptTimeFrozen;
+
+static volatile LONG KiClockStopCount;
+static LONG KiClockStopSeen[KE_MAXIMUM_PROCESSORS];
 
 /* The bucket of the timer table the clock has checked up to. */
 static ULONG KiTimerScanHand;
@@ -290,8 +294,12 @@ KiCountClockKeepAlive(
     _In_ ULONG Ticks)
 {
     ULONG Timeout = (ULONG)(KI_CLOCK_WATCHDOG_INTERVAL / KeMaximumIncrement);
+    ULONG Missed;
 
-    if ((ULONG)InterlockedExchangeAdd(&TargetPrcb->ClockKeepAlive, (LONG)Ticks) + Ticks > Timeout)
+    ASSERT(Ticks == 1);
+    Missed = (ULONG)InterlockedExchangeAdd(&TargetPrcb->ClockKeepAlive, (LONG)Ticks);
+    ASSERT(Missed <= Timeout);
+    if (Missed + Ticks > Timeout)
     {
         KeBugCheckEx(CLOCK_WATCHDOG_TIMEOUT,
                      Timeout,
@@ -308,8 +316,8 @@ KiCheckClockWatchdog(
     _In_ ULONG Ticks)
 {
     PKPRCB OwnerPrcb = KiClockOwnerPrcb;
-    KAFFINITY Watchers;
     ULONG Number;
+    LONG Stops;
 
     InterlockedExchange(&Prcb->ClockKeepAlive, 0);
 
@@ -319,17 +327,27 @@ KiCheckClockWatchdog(
         return;
     }
 
+    /* The first tick after the machine was stopped measures the stop, not a silent processor */
+    Stops = ReadAcquire(&KiClockStopCount);
+    ASSERT(Prcb->Number < KE_MAXIMUM_PROCESSORS);
+    if (KiClockStopSeen[Prcb->Number] != Stops)
+    {
+        KiClockStopSeen[Prcb->Number] = Stops;
+        return;
+    }
+
+    /* One period per interrupt: ticks beyond that are time the clock itself did not tick (held off, or the virtual machine was stopped) */
     if (Prcb == OwnerPrcb)
     {
-        for (Number = 0; Number < (ULONG)(UCHAR)KeNumberProcessors; Number++)
+        for (Number = 0; Number < KeProcessorCount; Number++)
         {
             PKPRCB TargetPrcb = KiProcessorBlock[Number];
 
             if ((TargetPrcb != NULL) && (TargetPrcb != Prcb) &&
-                (KeActiveProcessors & TargetPrcb->SetMember) &&
+                KiIsProcessorInSet(KeActiveProcessors.Bitmap, Number) &&
                 !KiClockTickSuspended(TargetPrcb))
             {
-                KiCountClockKeepAlive(TargetPrcb, Ticks);
+                KiCountClockKeepAlive(TargetPrcb, 1);
             }
         }
 
@@ -337,9 +355,17 @@ KiCheckClockWatchdog(
     }
 
     /* The lowest of the other active processors watches the one that owns the clock */
-    Watchers = KeActiveProcessors & ~OwnerPrcb->SetMember;
-    if ((Watchers & (~Watchers + 1)) == Prcb->SetMember)
-        KiCountClockKeepAlive(OwnerPrcb, Ticks);
+    if (!KiFindProcessorInSet(KeActiveProcessors.Bitmap, 0, &Number))
+        return;
+
+    if ((Number == OwnerPrcb->Number) &&
+        !KiFindProcessorInSet(KeActiveProcessors.Bitmap, Number + 1, &Number))
+    {
+        return;
+    }
+
+    if (Number == Prcb->Number)
+        KiCountClockKeepAlive(OwnerPrcb, 1);
 }
 
 /* PUBLIC FUNCTIONS: THE CLOCK PERIOD *****************************************/
@@ -380,13 +406,14 @@ KeSetTimeIncrement(
     ULONG Index;
 
     ASSERT(MaxIncrement >= MinIncrement);
+    ASSERT((((ULONG_PTR)&KeTickCount | (ULONG_PTR)&KiInterruptTimeValue | (ULONG_PTR)&KiSystemTimeValue) & 7) == 0);
 
     KeMaximumIncrement = MaxIncrement;
     KeMinimumIncrement = MinIncrement;
     KeTimeIncrement = MaxIncrement;
     KeTimeAdjustment = MaxIncrement;
     KiTickOffset = (LONG)MaxIncrement;
-    for (Index = 0; Index < MAXIMUM_PROCESSORS; Index++)
+    for (Index = 0; Index < KE_MAXIMUM_PROCESSORS; Index++)
         KiRunTimeOffset[Index] = (LONG)MaxIncrement;
 }
 
@@ -672,7 +699,6 @@ KiUpdateSharedTime(
  * platform's performance counter, which is slower but is the only monotonic
  * reading available. It is the counter a thread's turn is charged in.
  */
-static
 ULONG64
 KiReadCycleCounter(VOID)
 {
@@ -734,6 +760,56 @@ KiTickClockOwner(
  * it is how the period is charged to the right account. The caller keeps the
  * IRQL it raised.
  */
+static ULONGLONG KiClockCatchUpCounter;
+static LONGLONG KiClockCatchUpStopped;
+static LONGLONG KiClockCatchUpOwed;
+
+/*
+ * A clock interrupt that came due while the previous one was still pending
+ * was merged into it. The clock owner measures the time since its last update
+ * on the performance counter, leaves out what the debugger held the machine
+ * for, and answers that time in place of the period the interrupt stands for.
+ */
+static
+ULONG
+KiClockCatchUp(
+    _In_ ULONG Increment)
+{
+    LARGE_INTEGER Frequency;
+    ULONGLONG Now, Ticks, Elapsed;
+    LONGLONG Stopped, Debugger, Measured;
+
+    ASSERT(KeGetCurrentIrql() >= CLOCK_LEVEL);
+    ASSERT(KeGetCurrentPrcb() == KiClockOwnerPrcb);
+    ASSERT(Increment != 0);
+
+    Now = (ULONGLONG)KeQueryPerformanceCounter(&Frequency).QuadPart;
+    Debugger = KdTimerDifference.QuadPart;
+    Stopped = Debugger - KiClockCatchUpStopped;
+    KiClockCatchUpStopped = Debugger;
+
+    if ((KiClockCatchUpCounter == 0) || (Now < KiClockCatchUpCounter) || (Frequency.QuadPart <= 0))
+    {
+        KiClockCatchUpCounter = Now;
+        KiClockCatchUpOwed = 0;
+        return Increment;
+    }
+
+    Ticks = Now - KiClockCatchUpCounter;
+    KiClockCatchUpCounter = Now;
+    if (Stopped > 0)
+        Ticks = ((ULONGLONG)Stopped < Ticks) ? (Ticks - (ULONGLONG)Stopped) : 0;
+
+    Elapsed = (Ticks / (ULONGLONG)Frequency.QuadPart) * 10000000ULL +
+              (Ticks % (ULONGLONG)Frequency.QuadPart) * 10000000ULL / (ULONGLONG)Frequency.QuadPart;
+    /* Less than a period too: the tick that comes on time after a late one covers only what was left of its period */
+    Measured = min(max(KiClockCatchUpOwed + (LONGLONG)Elapsed, 1), (LONGLONG)MAXULONG);
+    KiClockCatchUpOwed += (LONGLONG)Elapsed - Measured;
+
+    ASSERT((Measured >= 1) && (Measured <= MAXULONG));
+    return (ULONG)Measured;
+}
+
 VOID
 FASTCALL
 KeUpdateSystemTime(
@@ -758,6 +834,8 @@ KeUpdateSystemTime(
     }
 
     ClockOwner = (Prcb == KiClockOwnerPrcb);
+    if (ClockOwner)
+        Increment = KiClockCatchUp(Increment);
 
     InterruptTime = KiUpdateSharedTime(Increment, ClockOwner);
 
@@ -857,23 +935,27 @@ KiUpdateClockTime(
  * Charges one clock period to whatever this processor was doing when the
  * interrupt arrived, and ends the running thread's turn if it is over.
  */
+static
 VOID
-NTAPI
-KiUpdateRunTime(
+KiChargeRunTime(
+    _Inout_ PKPRCB Prcb,
     _In_opt_ PKTRAP_FRAME TrapFrame,
     _In_ KIRQL Irql,
     _In_ ULONG Ticks)
 {
-    PKPRCB Prcb = KeGetCurrentPrcb();
     PKTHREAD Thread = Prcb->CurrentThread;
     PKPROCESS Process;
 
-    KiCheckClockWatchdog(Prcb, Ticks);
+    ASSERT(Prcb == KeGetCurrentPrcb());
 
     if (Thread == NULL)
         return;
 
-    Process = Thread->ApcState.Process;
+    Process = (Thread == Prcb->IdleThread) ? Thread->Process : Thread->ApcState.Process;
+    ASSERT((Thread != Prcb->IdleThread) || (Process != NULL));
+
+    if (Ticks != 0)
+        KiAccountServiceLoad(Prcb, (Irql > DISPATCH_LEVEL) || Prcb->DpcRoutineActive, Ticks);
 
     if (Irql > DISPATCH_LEVEL)
     {
@@ -892,14 +974,14 @@ KiUpdateRunTime(
         Thread->UserTime += Ticks;
         Prcb->UserTime += Ticks;
         if (Process != NULL)
-            Process->UserTime += Ticks;
+            InterlockedExchangeAdd((PLONG)&Process->UserTime, (LONG)Ticks);
     }
     else
     {
         Thread->KernelTime += Ticks;
         Prcb->KernelTime += Ticks;
         if (Process != NULL)
-            Process->KernelTime += Ticks;
+            InterlockedExchangeAdd((PLONG)&Process->KernelTime, (LONG)Ticks);
     }
 
     /* DPCs queued here without an interrupt of their own are drained on the tick */
@@ -945,6 +1027,35 @@ KiUpdateRunTime(
 
 VOID
 NTAPI
+KiUpdateRunTime(
+    _In_opt_ PKTRAP_FRAME TrapFrame,
+    _In_ KIRQL Irql,
+    _In_ ULONG Ticks)
+{
+    PKPRCB Prcb = KeGetCurrentPrcb();
+
+    KiCheckClockWatchdog(Prcb, Ticks);
+    KiChargeRunTime(Prcb, TrapFrame, Irql, Ticks);
+}
+
+/* A processor watches no other one while its clock is stopped for idle, so the periods it slept through are not counted against them */
+VOID
+NTAPI
+KiUpdateIdleRunTime(
+    _In_opt_ PKTRAP_FRAME TrapFrame,
+    _In_ ULONG Ticks)
+{
+    PKPRCB Prcb = KeGetCurrentPrcb();
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+    ASSERT(Prcb->CurrentThread == Prcb->IdleThread);
+
+    InterlockedExchange(&Prcb->ClockKeepAlive, 0);
+    KiChargeRunTime(Prcb, TrapFrame, DISPATCH_LEVEL, Ticks);
+}
+
+VOID
+NTAPI
 KeUpdateRunTime(
     _In_opt_ PKTRAP_FRAME TrapFrame,
     _In_ KIRQL Irql)
@@ -965,29 +1076,40 @@ KiChargeThreadCycleTime(
 {
     ULONG64 Cycles;
     ULONG64 Charge;
+    BOOLEAN Enabled;
+
+    /* A clock tick in between would charge the same span again and move StartCycles back */
+    Enabled = KeDisableInterrupts();
 
     Cycles = KiReadCycleCounter();
 
     if (Cycles <= Prcb->StartCycles)
     {
         Prcb->StartCycles = Cycles;
+        KeRestoreInterrupts(Enabled);
         return;
     }
 
     Charge = Cycles - Prcb->StartCycles;
     Prcb->StartCycles = Cycles;
 
-    Thread->CycleTime += Charge;
+    InterlockedExchangeAdd64((PLONG64)&Thread->CycleTime, (LONG64)Charge);
     Prcb->CycleTime += Charge;
 
     if (Thread->ApcState.Process != NULL)
         InterlockedExchangeAdd64((PLONG64)&Thread->ApcState.Process->CycleTime, (LONG64)Charge);
 
+    KeRestoreInterrupts(Enabled);
+
     if (SmpDbgEnabled)
         SmpDbgCycleCharge(Prcb->Number, Charge, FALSE);
 }
 
-/* PUBLIC FUNCTIONS: SETTING THE CLOCK ****************************************/
+typedef struct _KI_SYSTEM_TIME_CHANGE
+{
+    LARGE_INTEGER NewTime;
+    LARGE_INTEGER OldTime;
+} KI_SYSTEM_TIME_CHANGE, *PKI_SYSTEM_TIME_CHANGE;
 
 /*
  * Moves the system time to a new value and carries every armed timer with it.
@@ -995,15 +1117,12 @@ KiChargeThreadCycleTime(
  * moment on the new one is a different interrupt time; a relative timer is
  * unaffected and must not be moved.
  */
+static
 VOID
-NTAPI
-KeSetSystemTime(
-    _In_ PLARGE_INTEGER NewSystemTime,
-    _Out_ PLARGE_INTEGER OldSystemTime,
-    _In_ BOOLEAN FixInterruptTime,
-    _In_opt_ PLARGE_INTEGER HalTime)
+KiChangeSystemTime(
+    _Inout_ PKI_SYSTEM_TIME_CHANGE Change)
 {
-    KIRQL OldIrql, ClockIrql;
+    KIRQL ClockIrql;
     PKSPIN_LOCK_QUEUE LockQueue;
     LIST_ENTRY AbsoluteList;
     LARGE_INTEGER Difference, Previous, NewTime;
@@ -1012,18 +1131,16 @@ KeSetSystemTime(
     ULONG Bucket;
     ULONG Hand;
 
-    ASSERT_IRQL_LESS_OR_EQUAL(APC_LEVEL);
+    ASSERT(KeGetCurrentIrql() >= SYNCH_LEVEL);
 
     InitializeListHead(&AbsoluteList);
-
-    OldIrql = KiAcquireDispatcherLock();
 
     /* Above the clock and the sleep IPI, so neither can wait on this processor for the lock it holds */
     ClockIrql = KfRaiseIrql(IPI_LEVEL);
     KxAcquireSpinLock(&KiSystemTimeLock);
 
     Previous.QuadPart = (LONGLONG)KiGetSystemTime();
-    NewTime = *NewSystemTime;
+    NewTime = Change->NewTime;
     Difference.QuadPart = NewTime.QuadPart - Previous.QuadPart;
 
     KiWriteSystemTime(&KiSystemTimeValue, NewTime);
@@ -1034,7 +1151,17 @@ KeSetSystemTime(
 
     /* The moment the machine started moves with the clock it is measured on */
     KeBootTime.QuadPart += Difference.QuadPart;
-    KeBootTimeBias += (ULONGLONG)Difference.QuadPart;
+
+    /* The setting that first gives the clock a wall time is no change since boot */
+    if (KiSystemTimeKnown)
+    {
+        KeBootTimeBias += (ULONGLONG)Difference.QuadPart;
+    }
+    else
+    {
+        ASSERT(KeBootTimeBias == 0);
+        KiSystemTimeKnown = TRUE;
+    }
 
     /*
      * Every absolute timer has to be taken out of the table, recomputed and
@@ -1060,12 +1187,6 @@ KeSetSystemTime(
         }
 
         KiReleaseTimerLock(LockQueue);
-    }
-
-    if (FixInterruptTime)
-    {
-        /* TODO: no platform here reports the interrupt time the firmware kept */
-        UNREFERENCED_PARAMETER(HalTime);
     }
 
     /* Put the absolute timers back where the new clock says they belong */
@@ -1096,9 +1217,60 @@ KeSetSystemTime(
         KxInsertTimer(Timer, Hand);
     }
 
-    KiReleaseDispatcherLock(OldIrql);
+    Change->OldTime = Previous;
+}
 
-    *OldSystemTime = Previous;
+/* Every processor is held here while the timers move: none of them can be inside a timer, or working out an absolute due time against the old clock */
+static
+VOID
+NTAPI
+KiSystemTimeChangeDpc(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID DeferredContext,
+    _In_opt_ PVOID SystemArgument1,
+    _In_opt_ PVOID SystemArgument2)
+{
+    KIRQL OldIrql;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+
+    if (KeSignalCallDpcSynchronize(SystemArgument2))
+    {
+        OldIrql = KiEnterDispatcher();
+        KiChangeSystemTime((PKI_SYSTEM_TIME_CHANGE)DeferredContext);
+        KiExitDispatcher(OldIrql);
+    }
+
+    KeSignalCallDpcSynchronize(SystemArgument2);
+    KeSignalCallDpcDone(SystemArgument1);
+}
+
+/* PUBLIC FUNCTIONS: SETTING THE CLOCK ****************************************/
+
+VOID
+NTAPI
+KeSetSystemTime(
+    _In_ PLARGE_INTEGER NewSystemTime,
+    _Out_ PLARGE_INTEGER OldSystemTime,
+    _In_ BOOLEAN FixInterruptTime,
+    _In_opt_ PLARGE_INTEGER HalTime)
+{
+    KI_SYSTEM_TIME_CHANGE Change;
+
+    ASSERT_IRQL_LESS_OR_EQUAL(APC_LEVEL);
+
+    if (FixInterruptTime)
+    {
+        /* TODO: no platform here reports the interrupt time the firmware kept */
+        UNREFERENCED_PARAMETER(HalTime);
+    }
+
+    Change.NewTime = *NewSystemTime;
+    Change.OldTime.QuadPart = 0;
+    KeGenericCallDpc(KiSystemTimeChangeDpc, &Change);
+
+    *OldSystemTime = Change.OldTime;
 }
 
 /*
@@ -1271,6 +1443,7 @@ VOID
 NTAPI
 KiThawInterruptTime(VOID)
 {
+    InterlockedIncrement(&KiClockStopCount);
     KiInterruptTimeFrozen = FALSE;
 }
 
@@ -1305,6 +1478,7 @@ KiResumeClockTime(
     KxReleaseSpinLock(&KiSystemTimeLock);
 
     KiInterruptTimeBias += SleepTime;
+    InterlockedIncrement(&KiClockStopCount);
     KiInterruptTimeFrozen = FALSE;
 }
 

@@ -29,7 +29,10 @@ ULONG ApicVersion;
 UCHAR HalpVectorToIndex[256];
 ULONG HalpIoApicMaxIrq = APIC_MAX_IRQ;
 BOOLEAN HalpApicHvMsrs;
+BOOLEAN HalpApicX2Eoi;
+BOOLEAN HalpX2ApicMode;
 
+extern PPROCESSOR_IDENTITY HalpProcessorIdentity;
 extern HALP_APIC_INFO_TABLE HalpApicInfoTable;
 
 typedef struct _HALP_IOAPIC
@@ -263,15 +266,28 @@ ApicRequestSelfInterrupt(IN UCHAR Vector, UCHAR TriggerMode)
     Flags = __readeflags();
     _disable();
 
-    /* Wait for the APIC to be idle */
-    do
+    if (HalpX2ApicMode && TriggerMode == APIC_TGM_Edge)
     {
-        IcrStatus.Long0 = ApicRead(APIC_ICR0);
-    } while (IcrStatus.DeliveryStatus);
+        /* Extended mode has a register of its own for this, taking the
+         * vector alone. */
+        __writemsr(MSR_X2APIC_SELF, Vector);
+    }
+    else if (HalpX2ApicMode)
+    {
+        __writemsr(MSR_X2APIC_ICR, Icr.LongLong);
+    }
+    else
+    {
+        /* Wait for the APIC to be idle */
+        do
+        {
+            IcrStatus.Long0 = ApicRead(APIC_ICR0);
+        } while (IcrStatus.DeliveryStatus);
 
-    /* Write high dword first, then low dword to send the interrupt */
-    ApicWrite(APIC_ICR1, Icr.Long1);
-    ApicWrite(APIC_ICR0, Icr.Long0);
+        /* Write high dword first, then low dword to send the interrupt */
+        ApicWrite(APIC_ICR1, Icr.Long1);
+        ApicWrite(APIC_ICR0, Icr.Long0);
+    }
 
     /* Wait until we see the interrupt request.
      * It will stay in requested state until we re-enable interrupts.
@@ -301,6 +317,8 @@ ApicSendEOI(void)
 {
     if (HalpApicHvMsrs)
         __writemsr(HV_X64_MSR_EOI, 0);
+    else if (HalpApicX2Eoi)
+        __writemsr(MSR_X2APIC_EOI, 0);
     else
         ApicWrite(APIC_EOI, 0);
 }
@@ -400,30 +418,63 @@ HalpSendEOI(VOID)
     ApicSendEOI();
 }
 
+/* The Hyper-V recommendations (CPUID 0x40000004 EAX) and privileges (0x40000003 EAX), or 0 without that interface */
 static
-BOOLEAN
-ApicHvMsrsRecommended(VOID)
+ULONG
+ApicHvRecommendations(
+    _Out_ PULONG Privileges)
 {
     INT CpuInfo[4];
 
+    *Privileges = 0;
     __cpuid(CpuInfo, 1);
     if (!(CpuInfo[2] & 0x80000000))
-        return FALSE;
+        return 0;
 
     __cpuid(CpuInfo, 0x40000000);
     if ((ULONG)CpuInfo[0] < 0x40000004)
-        return FALSE;
+        return 0;
 
     __cpuid(CpuInfo, 0x40000001);
     if ((ULONG)CpuInfo[0] != HV_CPUID_INTERFACE_HV1)
-        return FALSE;
+        return 0;
 
     __cpuid(CpuInfo, 0x40000003);
-    if (!(CpuInfo[0] & HV_ACCESS_INTR_CTRL_REGS))
-        return FALSE;
+    *Privileges = (ULONG)CpuInfo[0];
 
     __cpuid(CpuInfo, 0x40000004);
-    return (CpuInfo[0] & (HV_APIC_ACCESS_RECOMMENDED | HV_X2APIC_MSRS_RECOMMENDED)) != 0;
+    return (ULONG)CpuInfo[0];
+}
+
+/*
+ * Extended mode reaches the local APIC through model specific registers rather
+ * than the memory mapped window, which costs one instruction per access
+ * instead of a bus transaction.  The identifiers stay inside a byte, so an I/O
+ * APIC still names every processor in physical mode without interrupt
+ * remapping; that is what makes the mode usable here.
+ */
+static
+BOOLEAN
+ApicExtendedModeUsable(VOID)
+{
+    INT CpuInfo[4];
+    ULONG Index;
+
+    __cpuid(CpuInfo, 0);
+    if (CpuInfo[0] < 1)
+        return FALSE;
+
+    __cpuid(CpuInfo, 1);
+    if (!(CpuInfo[2] & (1 << 21)))
+        return FALSE;
+
+    for (Index = 0; Index < HalpApicInfoTable.ProcessorCount; Index++)
+    {
+        if (HalpProcessorIdentity[Index].ProcessorId > 0xFF)
+            return FALSE;
+    }
+
+    return TRUE;
 }
 
 VOID
@@ -436,27 +487,50 @@ ApicInitializeLocalApic(ULONG Cpu)
 
     if (Cpu == 0)
     {
-        HalpApicHvMsrs = ApicHvMsrsRecommended();
-        DPRINT1("APIC: Hyper-V synthetic EOI/ICR MSRs %s\n", HalpApicHvMsrs ? "enabled" : "not used");
+        ULONG HvPrivileges, HvRecommendations = ApicHvRecommendations(&HvPrivileges);
+
+        /* Windows 11 (HalpApicSetupRegisterAccess) reaches the local APIC through the x2APIC registers when the
+         * hypervisor recommends them (bit 8), with the APIC left in xAPIC mode, and takes the synthetic EOI/ICR
+         * registers (bit 3) only otherwise. VirtualBox recommends bit 8 and accepts x2APIC register accesses in
+         * xAPIC mode for exactly that (its "Hyper-V x2APIC compatibility mode"). */
+        /* TODO: the other x2APIC registers (ICR, reads) on bit 8 as Windows does; only the EOI moves for now */
+        HalpApicX2Eoi = (HvRecommendations & HV_X2APIC_MSRS_RECOMMENDED) != 0;
+        HalpApicHvMsrs = !HalpApicX2Eoi && (HvPrivileges & HV_ACCESS_INTR_CTRL_REGS) &&
+                         (HvRecommendations & HV_APIC_ACCESS_RECOMMENDED);
+        DPRINT1("APIC: Hyper-V synthetic EOI/ICR MSRs %s, x2APIC EOI register %s\n",
+                HalpApicHvMsrs ? "enabled" : "not used", HalpApicX2Eoi ? "enabled" : "not used");
+        BaseRegister.LongLong = __readmsr(MSR_APIC_BASE);
+        HalpX2ApicMode = BaseRegister.ExtendedMode && ApicExtendedModeUsable();
+        DPRINT1("APIC: extended (x2APIC) mode %s\n", HalpX2ApicMode ? "enabled" : "not used");
     }
 
     /* Enable the APIC if it wasn't yet */
     BaseRegister.LongLong = __readmsr(MSR_APIC_BASE);
 
-    /* This HAL drives the LAPIC through the xAPIC MMIO window, which is
-     * disabled while x2APIC EXTD is set; the only legal exit from x2APIC
-     * is through the disabled state. */
-    if (BaseRegister.ExtendedMode)
+    /* The window and the registers are not both live: leaving extended mode
+     * is only legal through the disabled state, so a processor handed over in
+     * it stays there when this HAL uses the registers, and is taken out of it
+     * when it uses the window. */
+    if (BaseRegister.ExtendedMode && !HalpX2ApicMode)
     {
         DPRINT1("APIC: CPU %lu handed over in x2APIC mode, forcing xAPIC\n", Cpu);
         BaseRegister.Enable = 0;
         BaseRegister.ExtendedMode = 0;
         __writemsr(MSR_APIC_BASE, BaseRegister.LongLong);
+        BaseRegister.LongLong = __readmsr(MSR_APIC_BASE);
     }
 
+    /* A disabled local APIC is only reached through the window, so enable
+     * that first and move to the registers after. */
     BaseRegister.Enable = 1;
     BaseRegister.BootStrapCPUCore = (Cpu == 0);
     __writemsr(MSR_APIC_BASE, BaseRegister.LongLong);
+
+    if (HalpX2ApicMode && !BaseRegister.ExtendedMode)
+    {
+        BaseRegister.ExtendedMode = 1;
+        __writemsr(MSR_APIC_BASE, BaseRegister.LongLong);
+    }
 
     /* Set spurious vector and SoftwareEnable to 1 */
     SpIntRegister.Long = ApicRead(APIC_SIVR);
@@ -468,11 +542,15 @@ ApicInitializeLocalApic(ULONG Cpu)
     /* Read the version and save it globally */
     if (Cpu == 0) ApicVersion = ApicRead(APIC_VER);
 
-    /* Set the mode to flat (max 8 CPUs supported!) */
-    ApicWrite(APIC_DFR, APIC_DF_Flat);
+    /* Extended mode derives both from the identifier and refuses the writes. */
+    if (!HalpX2ApicMode)
+    {
+        /* Set the mode to flat (max 8 CPUs supported!) */
+        ApicWrite(APIC_DFR, APIC_DF_Flat);
 
-    /* Set logical apic ID */
-    ApicWrite(APIC_LDR, ApicLogicalId(Cpu) << 24);
+        /* Set logical apic ID */
+        ApicWrite(APIC_LDR, ApicLogicalId(Cpu) << 24);
+    }
 
     /* Set the spurious ISR */
     KeRegisterInterruptHandler(APIC_SPURIOUS_VECTOR, ApicSpuriousService);
@@ -491,10 +569,15 @@ ApicInitializeLocalApic(ULONG Cpu)
     ApicWrite(APIC_TMRLVTR, LvtEntry.Long);
     ApicWrite(APIC_THRMLVTR, LvtEntry.Long);
     ApicWrite(APIC_PCLVTR, LvtEntry.Long);
-    ApicWrite(APIC_EXT0LVTR, LvtEntry.Long);
-    ApicWrite(APIC_EXT1LVTR, LvtEntry.Long);
-    ApicWrite(APIC_EXT2LVTR, LvtEntry.Long);
-    ApicWrite(APIC_EXT3LVTR, LvtEntry.Long);
+    /* The extended interrupt tables are an AMD addition to the window with
+     * no register of their own, so extended mode cannot reach them. */
+    if (!HalpX2ApicMode)
+    {
+        ApicWrite(APIC_EXT0LVTR, LvtEntry.Long);
+        ApicWrite(APIC_EXT1LVTR, LvtEntry.Long);
+        ApicWrite(APIC_EXT2LVTR, LvtEntry.Long);
+        ApicWrite(APIC_EXT3LVTR, LvtEntry.Long);
+    }
 
     /* LINT0 */
     LvtEntry.Vector = APIC_SPURIOUS_VECTOR;
@@ -511,6 +594,7 @@ ApicInitializeLocalApic(ULONG Cpu)
     /* Enable error LVTR */
     LvtEntry.Vector = APIC_ERROR_VECTOR;
     LvtEntry.MessageType = APIC_MT_Fixed;
+    LvtEntry.TriggerMode = APIC_TGM_Edge;
     ApicWrite(APIC_ERRLVTR, LvtEntry.Long);
 
     /* Set the IRQL from the PCR */
@@ -530,7 +614,7 @@ HalpAllocateSystemInterrupt(
     IOAPIC_REDIRECTION_REGISTER ReDirReg;
 
     ASSERT(Irq < HalpIoApicMaxIrq);
-    ASSERT(HalpVectorToIndex[Vector] == APIC_FREE_VECTOR);
+    ASSERT(HalpVectorToIndex[Vector] == APIC_FREE_VECTOR || HalpVectorToIndex[Vector] == APIC_RESERVED_VECTOR);
 
     /* Setup a redirection entry. Use fixed physical delivery: lowest-priority logical delivery can land the vector on a CPU whose IDT was never patched by KeConnectInterrupt, where it would be swallowed by KiUnexpectedInterrupt. */
     ReDirReg.Vector = Vector;
@@ -542,7 +626,7 @@ HalpAllocateSystemInterrupt(
     ReDirReg.TriggerMode = APIC_TGM_Edge;
     ReDirReg.Mask = 1;
     ReDirReg.Reserved = 0;
-    ReDirReg.Destination = ApicRead(APIC_ID) >> 24;
+    ReDirReg.Destination = ApicGetId();
 
     /* Initialize entry */
     ApicWriteIORedirectionEntry(Irq, ReDirReg);
@@ -617,8 +701,14 @@ HalpGetRootInterruptVector(
 
         if (Vector == 0)
         {
-            DPRINT1("HalpGetRootInterruptVector: spillover vector window exhausted for GSI %lu\n", BusInterruptLevel);
-            goto Reject;
+            KAFFINITY PoolAffinity;
+
+            /* The window is full: the line keeps a vector of the pool message interrupts are served from */
+            if (!HalpAllocateMsiVector(CLOCK_LEVEL - 1, &Vector, OutIrql, &PoolAffinity))
+            {
+                DPRINT1("HalpGetRootInterruptVector: no vector left for GSI %lu\n", BusInterruptLevel);
+                goto Reject;
+            }
         }
 
         Vector = HalpAllocateSystemInterrupt((UCHAR)BusInterruptLevel, Vector);
@@ -776,7 +866,7 @@ ApicInitializeIOApic(VOID)
     ReDirReg.TriggerMode = APIC_TGM_Edge;
     ReDirReg.Mask = 1;
     ReDirReg.Reserved = 0;
-    ReDirReg.Destination = ApicRead(APIC_ID) >> 24;
+    ReDirReg.Destination = ApicGetId();
 
     /* Loop all table entries */
     for (Index = 0; Index < HalpIoApicMaxIrq; Index++)
@@ -797,7 +887,7 @@ ApicInitializeIOApic(VOID)
     ReDirReg.DestinationMode = APIC_DM_Physical;
     ReDirReg.TriggerMode = APIC_TGM_Level;
     ReDirReg.Mask = 1;
-    ReDirReg.Destination = ApicRead(APIC_ID) >> 24;
+    ReDirReg.Destination = ApicGetId();
     ApicWriteIORedirectionEntry(APIC_CLOCK_INDEX, ReDirReg);
 }
 
@@ -1187,7 +1277,7 @@ HalEnableSystemInterrupt(
             DPRINT1("HalEnableSystemInterrupt: repairing RTE[%u] vector 0x%lx routing (was MT %u DM %u dest 0x%x)\n", Index, Vector, ReDirReg.MessageType, ReDirReg.DestinationMode, ReDirReg.Destination);
             ReDirReg.MessageType = APIC_MT_Fixed;
             ReDirReg.DestinationMode = APIC_DM_Physical;
-            ReDirReg.Destination = ApicRead(APIC_ID) >> 24;
+            ReDirReg.Destination = ApicGetId();
             ApicWriteIORedirectionEntry(Index, ReDirReg);
         }
         return TRUE;
@@ -1197,7 +1287,7 @@ HalEnableSystemInterrupt(
     ReDirReg.Vector = Vector;
     ReDirReg.MessageType = APIC_MT_Fixed;
     ReDirReg.DestinationMode = APIC_DM_Physical;
-    ReDirReg.Destination = ApicRead(APIC_ID) >> 24;
+    ReDirReg.Destination = ApicGetId();
     ReDirReg.TriggerMode = (InterruptMode == LevelSensitive) ? APIC_TGM_Level : APIC_TGM_Edge;
     ReDirReg.Mask = FALSE;
 
@@ -1311,8 +1401,9 @@ HalBeginSystemInterrupt(
             /* Read the I/O redirection entry */
             RedirReg = ApicReadIORedirectionEntry(Index);
 
-            /* Re-request the interrupt to be handled later */
-            ApicRequestSelfInterrupt(Vector, (UCHAR)RedirReg.TriggerMode);
+            /* A level line asserts again after the EOI; a self IPI is edge and would keep its next EOI from the I/O APIC */
+            if (RedirReg.TriggerMode == APIC_TGM_Edge)
+                ApicRequestSelfInterrupt(Vector, APIC_TGM_Edge);
        }
        else
        {

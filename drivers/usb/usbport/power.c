@@ -58,6 +58,8 @@ USBPORT_HcWakeDpc(IN PRKDPC Dpc,
                   IN PVOID SystemArgument1,
                   IN PVOID SystemArgument2)
 {
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+
     DPRINT("USBPORT_HcWakeDpc: ... \n");
     USBPORT_CompletePdoWaitWake((PDEVICE_OBJECT)DeferredContext);
 }
@@ -101,28 +103,6 @@ USBPORT_CompletePendingIdleIrp(IN PDEVICE_OBJECT PdoDevice)
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
     }
-}
-
-VOID
-NTAPI
-USBPORT_DoSetPowerD0(IN PDEVICE_OBJECT FdoDevice)
-{
-    PUSBPORT_DEVICE_EXTENSION FdoExtension;
-
-    FdoExtension = FdoDevice->DeviceExtension;
-
-    if (FdoExtension->CommonExtension.DevicePowerState != PowerDeviceD0 ||
-        !(FdoExtension->Flags & USBPORT_FLAG_HC_SUSPEND))
-    {
-        return;
-    }
-
-    if (InterlockedCompareExchange(&FdoExtension->SetPowerLockCounter, 1, 0) != 0)
-        return;
-
-    USBPORT_ResumeController(FdoDevice);
-
-    InterlockedExchange(&FdoExtension->SetPowerLockCounter, 0);
 }
 
 VOID

@@ -6,6 +6,7 @@ list(APPEND LIBCNTPR_MATH_SOURCE
     math/_dclass.c
     math/_dsign.c
     math/_dtest.c
+    math/_dpcomp.c
     math/_fdclass.c
     math/_fdsign.c
     math/_fdtest.c
@@ -24,8 +25,6 @@ list(APPEND LIBCNTPR_MATH_SOURCE
     math/nextafter.c
     math/nextafterf.c
     math/nexttowardf.c
-    math/round.c
-    math/roundf.c
     math/scalbn.c
     math/scalbnf.c
     math/sincos.c
@@ -34,7 +33,9 @@ list(APPEND LIBCNTPR_MATH_SOURCE
 if(ARCH STREQUAL "i386")
     list(APPEND LIBCNTPR_MATH_SOURCE
         math/fabs.c
-        math/fabsf.c
+        math/i386/fabsf.c
+        math/round.c
+        math/roundf.c
         math/i386/ci.c
         math/i386/cicos.c
         math/i386/cilog.c
@@ -54,6 +55,8 @@ if(ARCH STREQUAL "i386")
         math/log10.c
         math/pow.c
         math/trig.c
+        math/trunc.c
+        math/truncf.c
     )
     set_source_files_properties(math/libm_sse2/acos.c PROPERTIES COMPILE_DEFINITIONS acos=__libm_sse2_core_acos)
     set_source_files_properties(math/libm_sse2/asin.c PROPERTIES COMPILE_DEFINITIONS asin=__libm_sse2_core_asin)
@@ -101,11 +104,11 @@ if(ARCH STREQUAL "i386")
     list(APPEND CRT_MATH_ASM_SOURCE
         math/i386/ceilf.S
         math/i386/floorf.S
-        math/i386/fmod_asm.s
-        math/i386/fmodf_asm.s
     )
     list(APPEND CRT_MATH_SOURCE
         math/_hypotf.c
+        math/fmod.c
+        math/fmodf.c
         math/i386/libm_crt.c
         math/ldexp.c
         math/logb.c
@@ -118,11 +121,12 @@ if(ARCH STREQUAL "i386")
             PROPERTIES COMPILE_OPTIONS "-msse2;-mfpmath=sse")
     endif()
 elseif(ARCH STREQUAL "amd64")
-    list(REMOVE_ITEM LIBCNTPR_MATH_SOURCE math/round.c math/roundf.c)
     list(APPEND LIBCNTPR_MATH_SOURCE
         math/amd64/_set_statfp.c
         math/amd64/round.c
         math/amd64/roundf.c
+        math/amd64/trunc.c
+        math/amd64/truncf.c
         # math/libm_sse2/_chgsign.c
         # math/libm_sse2/_chgsignf.c
         # math/libm_sse2/_copysign.c
@@ -205,71 +209,6 @@ elseif(ARCH STREQUAL "amd64")
         math/libm_sse2/sin.asm
         math/libm_sse2/sinf.asm
     )
-elseif(ARCH STREQUAL "arm")
-    list(APPEND LIBCNTPR_MATH_SOURCE
-        math/cos.c
-        math/ceilf.c
-        math/fabs.c
-        math/fabsf.c
-        math/floorf.c
-        math/sin.c
-        math/sqrt.c
-        math/sqrtf.c
-        math/arm/__rt_sdiv.c
-        math/arm/__rt_sdiv64_worker.c
-        math/arm/__rt_udiv.c
-        math/arm/__rt_udiv64_worker.c
-        math/arm/__rt_div_worker.h
-        math/arm/__dtoi64.c
-        math/arm/__dtou64.c
-        math/arm/__stoi64.c
-        math/arm/__stou64.c
-        math/arm/__fto64.h
-        math/arm/__i64tod.c
-        math/arm/__u64tod.c
-        math/arm/__i64tos.c
-        math/arm/__u64tos.c
-        math/arm/__64tof.h
-    )
-    list(APPEND CRT_MATH_SOURCE
-        math/_hypotf.c
-        math/acosf.c
-        math/asinf.c
-        math/atan2f.c
-        math/atanf.c
-        math/ceilf.c
-        math/coshf.c
-        math/expf.c
-        math/fabsf.c
-        math/floorf.c
-        math/fmodf.c
-        math/ldexp.c
-        math/modff.c
-        math/sinf.c
-        math/sinhf.c
-        math/sqrtf.c
-        math/tanf.c
-        math/tanhf.c
-    )
-    list(APPEND LIBCNTPR_MATH_ASM_SOURCE
-        math/arm/atan.s
-        math/arm/atan2.s
-        math/arm/ceil.s
-        math/arm/exp.s
-        math/arm/fmod.s
-        math/arm/floor.s
-        math/arm/ldexp.s
-        math/arm/log.s
-        math/arm/log10.s
-        math/arm/pow.s
-        math/arm/tan.s
-        math/arm/__rt_sdiv64.s
-        math/arm/__rt_srsh.s
-        math/arm/__rt_udiv64.s
-    )
-    list(APPEND CRT_MATH_ASM_SOURCE
-        math/arm/_logb.s
-    )
 else()
     # Portable C math is the fallback; only FP status access depends on the ISA.
     list(APPEND LIBCNTPR_MATH_SOURCE
@@ -287,31 +226,46 @@ else()
         math/log10.c
         math/pow.c
         math/libm_sse2/remainder_piby2.c
+        math/round.c
+        math/roundf.c
         math/sqrt.c
         math/trig.c
+        math/trunc.c
+        math/truncf.c
         math/cosf.c
         math/powf.c
         math/sinf.c
         math/sqrtf.c
     )
     list(APPEND CRT_MATH_SOURCE
-        math/_hypotf.c
         math/acosf.c
         math/asinf.c
         math/atan2f.c
         math/atanf.c
         math/ceilf.c
-        math/coshf.c
+        math/libm_sse2/cosh.c
+        math/libm_sse2/coshf.c
         math/expf.c
         math/fabsf.c
         math/floorf.c
         math/fmodf.c
+        math/libm_sse2/hypot.c
+        math/libm_sse2/hypotf.c
         math/ldexp.c
         math/modff.c
-        math/sinhf.c
+        math/libm_sse2/sinh.c
+        math/libm_sse2/sinhf.c
         math/tanf.c
-        math/tanhf.c
+        math/libm_sse2/tanh.c
+        math/libm_sse2/tanhf.c
+        math/libm_sse2/two_to_jby64_head_tail_table.c
+        math/libm_sse2/two_to_jby64_table.c
     )
+endif()
+
+if(ARCH STREQUAL "arm")
+    list(APPEND LIBCNTPR_MATH_SOURCE
+        math/arm/rt_srsh.c)
 endif()
 
 if(NOT ARCH STREQUAL "i386")
@@ -326,12 +280,17 @@ if(NOT ARCH STREQUAL "amd64")
     list(APPEND CRT_MATH_SOURCE
         math/acos.c
         math/asin.c
-        math/cosh.c
         math/cosf.c
         math/exp2.c
-        math/hypot.c
         math/modf.c
         math/s_modf.c
+    )
+endif()
+
+if(ARCH STREQUAL "i386")
+    list(APPEND CRT_MATH_SOURCE
+        math/cosh.c
+        math/hypot.c
         math/sinh.c
         math/tanh.c
     )
@@ -355,8 +314,6 @@ list(APPEND CRT_MATH_SOURCE
     math/ldiv.c
     math/logf.c
     math/powf.c
-    math/trunc.c
-    math/truncf.c
 )
 list(REMOVE_DUPLICATES CRT_MATH_SOURCE)
 
@@ -384,8 +341,6 @@ if(ARCH STREQUAL "i386")
     list(APPEND ATAN2_ASM_SOURCE math/i386/atan2_asm.s)
 elseif(ARCH STREQUAL "amd64")
     list(APPEND ATAN2_SOURCE math/_invoke_matherr.c math/amd64/_set_statfp.c math/libm_sse2/_handle_error.c math/libm_sse2/atan2.c)
-elseif(ARCH STREQUAL "arm")
-    list(APPEND ATAN2_ASM_SOURCE math/arm/atan2.s)
 else()
     # Portable C math is the fallback; only FP status access depends on the ISA.
     list(APPEND ATAN2_SOURCE

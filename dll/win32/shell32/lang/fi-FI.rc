@@ -735,8 +735,8 @@ BEGIN
 
     /* modern Computer folder view */
     IDS_COMPUTER_DEVICES_AND_DRIVES "Laitteet ja asemat (%u)"
-    IDS_COMPUTER_SYSTEM_LOCATIONS "Järjestelmäsijainnit (%u)"
-    IDS_COMPUTER_FREE_SPACE "%s vapaana / %s"
+    IDS_COMPUTER_SYSTEM_LOCATIONS "Järjestelmän sijainnit (%u)"
+    IDS_COMPUTER_FREE_SPACE "%s vapaana, yhteensä %s"
     IDS_COMPUTER_FOLDERS "Kansiot (%u)"
 
     /* special folders */
@@ -839,7 +839,7 @@ BEGIN
 
     /* Shell folder path default values. See also: dll/win32/userenv/lang */
     IDS_PROGRAMS "Käynnistä-valikko\\Kaikki ohjelmat"
-    IDS_PERSONAL "Omat tiedostot"
+    IDS_PERSONAL "Tiedostot"
     IDS_FAVORITES "Suosikit"
     IDS_STARTUP "Käynnistä-valikko\\Kaikki ohjelmat\\Käynnistys"
     IDS_RECENT "Äskettäin käytetyt"
@@ -876,6 +876,10 @@ BEGIN
     IDS_DRIVE_FLOPPY "3,5 tuuman levykeasema"
     IDS_DRIVE_REMOVABLE "Siirrettävä levy"
     IDS_FS_UNKNOWN "Tuntematon"
+    IDS_FOLDER_DOWNLOADS "Ladatut tiedostot"
+    IDS_FOLDER_MUSIC "Musiikki"
+    IDS_FOLDER_PICTURES "Kuvat"
+    IDS_FOLDER_VIDEOS "Videot"
 
     /* Open With */
     IDS_OPEN_WITH "Avaa ohjelmalla"
@@ -938,6 +942,7 @@ BEGIN
     IDS_ANY_FILE "%s-tiedosto"
 
     IDS_OPEN_VERB "&Avaa"
+    IDS_OPEN_NEW_WINDOW_VERB "Avaa uude&ssa ikkunassa"
     IDS_EXPLORE_VERB "S&elaa"
     IDS_RUNAS_VERB "&Suorita käyttäjänä..."
     IDS_EDIT_VERB "&Muokkaa"

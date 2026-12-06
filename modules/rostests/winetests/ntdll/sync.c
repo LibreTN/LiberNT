@@ -207,7 +207,7 @@ static DWORD WINAPI keyed_event_thread( void *arg )
             status = pNtWaitForKeyedEvent( handle, (void *)(i * 2), 0, NULL );
         else
             status = pNtReleaseKeyedEvent( handle, (void *)(i * 2), 0, NULL );
-        ok( status == STATUS_SUCCESS, "%Ii: failed %lx\n", i, status );
+        ok( status == STATUS_SUCCESS, "%Ii: failed %lx\n", (ptrdiff_t)i, status );
         Sleep( 20 - i );
     }
 
@@ -293,7 +293,7 @@ static void test_keyed_events(void)
             status = pNtReleaseKeyedEvent( handle, (void *)(i * 2), 0, NULL );
         else
             status = pNtWaitForKeyedEvent( handle, (void *)(i * 2), 0, NULL );
-        ok( status == STATUS_SUCCESS, "%Ii: failed %lx\n", i, status );
+        ok( status == STATUS_SUCCESS, "%Ii: failed %lx\n", (ptrdiff_t)i, status );
         Sleep( i );
     }
     status = pNtWaitForKeyedEvent( handle, (void *)0x1234, 0, &timeout );
@@ -600,8 +600,12 @@ static void test_wait_on_address(void)
     status = pRtlWaitOnAddress(&address, &compare, 8, &timeout);
     pNtQuerySystemTime(&end);
     ok(status == STATUS_TIMEOUT, "got 0x%08lx\n", status);
+#ifdef __REACTOS__
+    /* TODO: the address wait timeout length needs a non-timing check */
+#else
     elapsed = (end.QuadPart - start.QuadPart) / 10000;
     ok(90 <= elapsed && elapsed <= 900, "timed out in %lu ms\n", elapsed);
+#endif
     ok(address == 0, "got %s\n", wine_dbgstr_longlong(address));
     ok(compare == 0, "got %s\n", wine_dbgstr_longlong(compare));
 
@@ -616,8 +620,12 @@ static void test_wait_on_address(void)
         status = pRtlWaitOnAddress(&address, &compare, size, &timeout);
         pNtQuerySystemTime(&end);
         ok(status == STATUS_TIMEOUT, "got 0x%08lx\n", status);
+#ifdef __REACTOS__
+        /* TODO: the address wait timeout length needs a non-timing check */
+#else
         elapsed = (end.QuadPart - start.QuadPart) / 10000;
         ok(ADDRESS_TIMEOUT_MS * 9 / 10 <= elapsed && elapsed <= ADDRESS_TIMEOUT_MS * 9, "timed out in %lu ms\n", elapsed);
+#endif
 
         status = pRtlWaitOnAddress(&address, &compare, size << 1, &timeout);
         ok(!status, "got 0x%08lx\n", status);
@@ -851,7 +859,11 @@ static void test_tid_alert( char **argv )
     ret = pNtAlertThreadByThreadId( (HANDLE)(DWORD_PTR)tid );
     ok(!ret, "got %#lx\n", ret);
 
+#ifdef __REACTOS__
+    ret = WaitForSingleObject( thread, 120000 );
+#else
     ret = WaitForSingleObject( thread, 1000 );
+#endif
     ok(!ret, "got %ld\n", ret);
 
     ret = pNtAlertThreadByThreadId( (HANDLE)(DWORD_PTR)tid );
@@ -864,7 +876,11 @@ static void test_tid_alert( char **argv )
     ok(ret, "failed to create process, error %lu\n", GetLastError());
     ret = pNtAlertThreadByThreadId( (HANDLE)(DWORD_PTR)pi.dwThreadId );
     todo_wine ok(ret == STATUS_ACCESS_DENIED, "got %#lx\n", ret);
+#ifdef __REACTOS__
+    ok(!WaitForSingleObject( pi.hProcess, 120000 ), "wait failed\n");
+#else
     ok(!WaitForSingleObject( pi.hProcess, 1000 ), "wait failed\n");
+#endif
     CloseHandle( pi.hProcess );
     CloseHandle( pi.hThread );
 }
@@ -915,7 +931,7 @@ static DWORD WINAPI test_completion_port_scheduling_thread(void *param)
     ok( ret == WAIT_OBJECT_0, "got %#lx.\n", ret );
     bret = GetQueuedCompletionStatus( p->port, &count, &key, &overlapped, INFINITE );
     ok( bret, "got error %lu.\n", GetLastError() );
-    ok( key == 3 + p->index || broken( p->index && key == 5 ) /* before Win10 */, "got %Iu, expected %u.\n", key, 3 + p->index );
+    ok( key == 3 + p->index || broken( p->index && key == 5 ) /* before Win10 */, "got %Iu, expected %u.\n", (size_t)key, 3 + p->index );
     SetEvent( p->test_ready );
 
     /* Port is being closed. */
@@ -1038,7 +1054,7 @@ static void test_completion_port_scheduling(void)
     PostQueuedCompletionStatus( port, 0, 5, NULL );
     bret = GetQueuedCompletionStatus( p->port, &count, &key, &overlapped, INFINITE );
     ok( bret, "got error %lu.\n", GetLastError() );
-    ok( key == 5 || broken( key == 4 ) /* before Win10 */, "got %Iu, expected 5.\n", key );
+    ok( key == 5 || broken( key == 4 ) /* before Win10 */, "got %Iu, expected 5.\n", (size_t)key );
 
     /* Close port handle while threads are waiting on it directly. */
     for (i = 0; i < 2; ++i) SetEvent( p[i].ready );

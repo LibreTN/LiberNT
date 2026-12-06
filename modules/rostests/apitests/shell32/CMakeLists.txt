@@ -9,25 +9,33 @@ list(APPEND SOURCE
     DefaultProperties.cpp
     ILLoadFromStreamEx.cpp
     ItemPropertyStores.cpp
+    KnownFolderName.cpp
     LocalizedName.cpp
     SHAssocEnumHandlers.cpp
     SHGetDriveMedia.cpp
+    DriveBackupAvailability.cpp
+    StockIconResources.c
     CFSFolder.cpp
     CheckEscapes.cpp
     CIDLData.cpp
     CMyComputer.cpp
     CommandLineToArgvW.cpp
+    ControlPanelItem.cpp
     CShellDesktop.cpp
     CShellDispatch.cpp
     CShellLink.cpp
     #CUserNotification.cpp # Test is broken on Win 2003
     Control_RunDLLW.cpp
     DragDrop.cpp
+    DriveOptimizeAvailability.cpp
     ExtractIconEx.cpp
+    FileTypeName.cpp
     FindExecutable.cpp
+    FolderReuseObserver.c
     GetDisplayNameOf.cpp
     GUIDFromString.cpp
     IconPositions.cpp
+    ImageAssociations.cpp
     LockServer.cpp
     Int64ToString.cpp
     IShellFolderViewCB.cpp
@@ -42,13 +50,18 @@ list(APPEND SOURCE
     PreviewHandler.cpp
     ProgramFilesDir.cpp
     SHGetFolderPathToken.cpp
+    SHSetFolderPath.cpp
     RealShellExecuteEx.cpp
+    RecycleBin.cpp
     RecentDocs.cpp
+    RunFileDlg.cpp
     RegItemDisplayName.cpp
     RegItemParse.cpp
     SearchFolder.cpp
     SHAppBarMessage.cpp
     SHChangeNotify.cpp
+    SHChangeNotifyLocalized.cpp
+    SHChangeNotifyWatch.cpp
     SHCreateDataObject.cpp
     SHCreateFileDataObject.cpp
     SHCreateFileExtractIconW.cpp
@@ -57,6 +70,7 @@ list(APPEND SOURCE
     SHGetUnreadMailCountW.cpp
     SHIsBadInterfacePtr.cpp
     SHParseDisplayName.cpp
+    ShortcutNames.cpp
     SHRestricted.cpp
     SHShouldShowWizards.cpp
     SHEnumerateUnreadMailAccountsW.cpp
@@ -64,7 +78,9 @@ list(APPEND SOURCE
     #ShellExec_RunDLL.cpp # Broke on Windows
     #ShellExecCmdLine.cpp # Broke on Windows
     ShellExecuteEx.cpp
+    ShellExecuteSlash.cpp
     ShellExecuteLink.cpp
+    ShellExecuteUrlExe.cpp
     #ShellExecuteW.cpp # Broke on Windows
     ShellHook.cpp
     ShellInfo.cpp
@@ -78,10 +94,14 @@ list(APPEND SOURCE
     SHSetUnreadMailCountW.cpp
     StrRStr.cpp
     Thumbnails.cpp
+    UsersFilesFolder.cpp
     menu.cpp
     shelltest.cpp)
 
 list(APPEND PCH_SKIP_SOURCE
+    LargeFileSize.c
+    DeleteLongPath.c
+    ProgressDialog.c
     ModernShell.c
     StartMenuPin.c
     Win81Ordinals.c

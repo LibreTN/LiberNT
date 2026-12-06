@@ -31,13 +31,17 @@ enum SM2RCMD
     SM2C_COMPUTER,
     SM2C_CONTROL,
     SM2C_PRINTERS,
+#ifdef REMOTE_ASSISTANCE
     SM2C_ASSIST,
+#endif
+    SM2C_RUN,
     SM2C_GAP
 };
 
 enum
 {
     SM2_TIMER_ANIM = 1,
+    SM2_TIMER_WARM = 2,
     SM2_IDC_SEARCH = 1000,
     SM2_CONTEXT_FIRST = 1,
     SM2_CONTEXT_LAST = 0x6FFF,
@@ -46,7 +50,7 @@ enum
     SM2M_FLYOUTGONE = WM_APP + 42
 };
 
-enum SM2ANIMPHASE { SM2A_NONE, SM2A_OPEN, SM2A_CLOSE };
+enum SM2ANIMPHASE { SM2A_NONE, SM2A_CLOSE };
 
 struct SM2PALETTE
 {
@@ -226,6 +230,7 @@ struct SM2ITEM
     CStringW szPath;
     CStringW szTargetPath;
     ULONGLONG Created;
+    ULONGLONG Written;
     BOOL bFolder;
     BOOL bExpanded;
     HICON hSmallIcon;
@@ -234,7 +239,7 @@ struct SM2ITEM
     BOOL bTargetTried;
     CAtlArray<SM2ITEM*> Children;
 
-    SM2ITEM() : Created(0), bFolder(FALSE), bExpanded(FALSE), hSmallIcon(NULL), hLargeIcon(NULL),
+    SM2ITEM() : Created(0), Written(0), bFolder(FALSE), bExpanded(FALSE), hSmallIcon(NULL), hLargeIcon(NULL),
                 bSmallTried(FALSE), bTargetTried(FALSE) {}
 
     ~SM2ITEM()
@@ -348,6 +353,8 @@ SM2EnumFolder(LPCWSTR pszDir, SM2ITEM *pParent, BOOL bFilesOnly)
             pItem->szPath = szFull;
             pItem->Created = ((ULONGLONG)wfd.ftCreationTime.dwHighDateTime << 32) |
                              wfd.ftCreationTime.dwLowDateTime;
+            pItem->Written = ((ULONGLONG)wfd.ftLastWriteTime.dwHighDateTime << 32) |
+                             wfd.ftLastWriteTime.dwLowDateTime;
             pParent->Children.Add(pItem);
         }
     } while (FindNextFileW(hFind, &wfd));
@@ -387,6 +394,41 @@ SM2FlattenTree(SM2ITEM *pParent, CAtlArray<SM2ITEM*> &Flat)
             SM2FlattenTree(p, Flat);
         else
             Flat.Add(p);
+    }
+}
+
+static VOID
+SM2AdoptCaches(const CAtlArray<SM2ITEM*> &Flat, const CAtlArray<SM2ITEM*> &Old)
+{
+    SIZE_T Next = 0;
+
+    for (SIZE_T i = 0; i < Flat.GetCount() && Old.GetCount(); i++)
+    {
+        SM2ITEM *pItem = Flat[i];
+        SM2ITEM *pOld = NULL;
+
+        for (SIZE_T n = 0; n < Old.GetCount(); n++)
+        {
+            SIZE_T k = (Next + n) % Old.GetCount();
+            if (Old[k]->Written == pItem->Written && !Old[k]->szPath.CompareNoCase(pItem->szPath))
+            {
+                pOld = Old[k];
+                Next = k + 1;
+                break;
+            }
+        }
+        if (!pOld)
+            continue;
+
+        ATLASSERT(!pItem->bFolder && !pOld->bFolder);
+        ATLASSERT(!pItem->hSmallIcon && !pItem->hLargeIcon && !pItem->bTargetTried);
+        pItem->szTargetPath = pOld->szTargetPath;
+        pItem->bTargetTried = pOld->bTargetTried;
+        pItem->bSmallTried = pOld->bSmallTried;
+        pItem->hSmallIcon = pOld->hSmallIcon;
+        pItem->hLargeIcon = pOld->hLargeIcon;
+        pOld->hSmallIcon = NULL;
+        pOld->hLargeIcon = NULL;
     }
 }
 
@@ -488,7 +530,7 @@ SM2LaunchItem(SM2ITEM *pItem)
         return;
 
     HINSTANCE hResult = ShellExecuteW(NULL, NULL, pItem->szPath, NULL, NULL, SW_SHOWNORMAL);
-    if ((INT_PTR)hResult > 32)
+    if ((INT_PTR)hResult > 32 && GetAdvancedBool(L"Start_TrackProgs", TRUE))
         SM2SetLastUsed(SM2_RECENT_LINK_KEY, pItem->szPath);
 }
 
@@ -599,12 +641,25 @@ SM2Suspend(BOOL bHibernate)
     return ERROR_SUCCESS;
 }
 
+struct SM2Str
+{
+    WCHAR sz[128];
+
+    explicit SM2Str(UINT nId)
+    {
+        if (!LoadStringW(hExplorerInstance, nId, sz, _countof(sz)))
+            sz[0] = UNICODE_NULL;
+    }
+
+    operator LPCWSTR() const { return sz; }
+};
+
 static VOID
 SM2DoShutdownCmd(HWND hwndOwner, int nCmd)
 {
     static BOOL bInProgress = FALSE;
     DWORD dwError = ERROR_SUCCESS;
-    LPCWSTR pszAction;
+    UINT nAction;
 
     /* ExitWindowsEx can pump messages while the shutdown request is pending. */
     if (bInProgress)
@@ -613,22 +668,22 @@ SM2DoShutdownCmd(HWND hwndOwner, int nCmd)
     switch (nCmd)
     {
         case SM2F_SHUTDOWN:
-            pszAction = L"Shut down";
+            nAction = IDS_SM2_SHUTDOWN;
             break;
         case SM2F_RESTART:
-            pszAction = L"Restart";
+            nAction = IDS_SM2_RESTART;
             break;
         case SM2F_LOGOFF:
-            pszAction = L"Log off";
+            nAction = IDS_SM2_LOGOFF;
             break;
         case SM2F_LOCK:
-            pszAction = L"Lock";
+            nAction = IDS_SM2_LOCK;
             break;
         case SM2F_SLEEP:
-            pszAction = L"Sleep";
+            nAction = IDS_SM2_SLEEP;
             break;
         case SM2F_HIBERNATE:
-            pszAction = L"Hibernate";
+            nAction = IDS_SM2_HIBERNATE;
             break;
         default:
             return;
@@ -663,8 +718,8 @@ SM2DoShutdownCmd(HWND hwndOwner, int nCmd)
     {
         WCHAR szError[512];
         if (!FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, dwError, 0, szError, _countof(szError), NULL))
-            StringCchPrintfW(szError, _countof(szError), L"The operation could not be completed (error %lu).", dwError);
-        ::MessageBoxW(hwndOwner, szError, pszAction, MB_OK | MB_ICONERROR);
+            StringCchPrintfW(szError, _countof(szError), SM2Str(IDS_SM2_ERROR), dwError);
+        ::MessageBoxW(hwndOwner, szError, SM2Str(nAction), MB_OK | MB_ICONERROR);
     }
     bInProgress = FALSE;
 }
@@ -719,6 +774,7 @@ SM2OpenGames(VOID)
     SM2OpenCsidlFolder(CSIDL_PROGRAMS);
 }
 
+#ifdef REMOTE_ASSISTANCE
 static BOOL
 SM2NetworkAssistanceEnabled(VOID)
 {
@@ -729,6 +785,13 @@ SM2NetworkAssistanceEnabled(VOID)
     if (lError == ERROR_SUCCESS)
         RegCloseKey(hKey);
     return lError == ERROR_SUCCESS || lError == ERROR_ACCESS_DENIED;
+}
+#endif
+
+static BOOL
+SM2ShowRun(VOID)
+{
+    return !SHRestricted(REST_NORUN) && GetAdvancedBool(L"StartMenuRun", TRUE);
 }
 
 static VOID
@@ -744,28 +807,33 @@ SM2ExecRightCmd(int nCmd)
         case SM2C_COMPUTER:  SM2OpenCsidlIdList(CSIDL_DRIVES); break;
         case SM2C_CONTROL:   ShellExecuteW(NULL, NULL, L"ms-settings:", NULL, NULL, SW_SHOWNORMAL); break;
         case SM2C_PRINTERS:  ShellExecuteW(NULL, NULL, L"ms-settings:devices", NULL, NULL, SW_SHOWNORMAL); break;
+#ifdef REMOTE_ASSISTANCE
         case SM2C_ASSIST:    ShellExecuteW(NULL, NULL, L"netassist.exe", NULL, NULL, SW_SHOWNORMAL); break;
+#endif
     }
 }
 
 struct SM2RIGHTDEF
 {
-    LPCWSTR pszLabel;
+    UINT nLabel;
     int nCmd;
 };
 
 static const SM2RIGHTDEF g_SM2RightDefs[] =
 {
-    { L"Documents",            SM2C_DOCUMENTS },
-    { L"Pictures",             SM2C_PICTURES },
-    { L"Music",                SM2C_MUSIC },
-    { NULL,                    SM2C_GAP },
-    { L"Games",                SM2C_GAMES },
-    { L"Computer",             SM2C_COMPUTER },
-    { NULL,                    SM2C_GAP },
-    { L"Settings",             SM2C_CONTROL },
-    { L"Devices",              SM2C_PRINTERS },
-    { L"Network Assistance",   SM2C_ASSIST },
+    { IDS_SM2_DOCUMENTS,       SM2C_DOCUMENTS },
+    { IDS_SM2_PICTURES,        SM2C_PICTURES },
+    { IDS_SM2_MUSIC,           SM2C_MUSIC },
+    { 0,                       SM2C_GAP },
+    { IDS_SM2_GAMES,           SM2C_GAMES },
+    { IDS_SM2_COMPUTER,        SM2C_COMPUTER },
+    { 0,                       SM2C_GAP },
+    { IDS_SM2_SETTINGS,        SM2C_CONTROL },
+    { IDS_SM2_DEVICES,         SM2C_PRINTERS },
+#ifdef REMOTE_ASSISTANCE
+    { IDS_SM2_ASSIST,          SM2C_ASSIST },
+#endif
+    { 0,                       SM2C_RUN },
 };
 
 struct SM2ROW
@@ -875,7 +943,7 @@ public:
     ULONGLONG m_AnimT0;
     BOOL m_bTracking;
 
-    struct FLYITEM { LPCWSTR pszLabel; int nCmd; };
+    struct FLYITEM { UINT nLabel; int nCmd; };
     static const FLYITEM c_Items[5];
     UINT m_Visible[5];
     UINT m_cItems;
@@ -973,7 +1041,7 @@ public:
             RECT rcText = rcItem;
             rcText.left += Sc(12);
             SetTextColor(hdcMem, (int)i == m_iHot ? SM2_CLR_RIGHT_HOT_TEXT : SM2_CLR_RIGHT_TEXT);
-            DrawTextW(hdcMem, c_Items[m_Visible[i]].pszLabel, -1, &rcText,
+            DrawTextW(hdcMem, SM2Str(c_Items[m_Visible[i]].nLabel), -1, &rcText,
                       DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
         }
 
@@ -1098,11 +1166,11 @@ public:
 
 const CStartMenu2Flyout::FLYITEM CStartMenu2Flyout::c_Items[5] =
 {
-    { L"Sleep",     SM2F_SLEEP },
-    { L"Hibernate", SM2F_HIBERNATE },
-    { L"Restart",   SM2F_RESTART },
-    { L"Log off",   SM2F_LOGOFF },
-    { L"Lock",      SM2F_LOCK },
+    { IDS_SM2_SLEEP, SM2F_SLEEP },
+    { IDS_SM2_HIBERNATE, SM2F_HIBERNATE },
+    { IDS_SM2_RESTART, SM2F_RESTART },
+    { IDS_SM2_LOGOFF, SM2F_LOGOFF },
+    { IDS_SM2_LOCK, SM2F_LOCK },
 };
 
 class CStartMenu2Wnd :
@@ -1123,6 +1191,8 @@ public:
     ITrayWindow *m_Tray;
     HWND m_hwndTray;
     HWND m_hwndEdit;
+    WCHAR m_szRun[128];
+    int m_RightW;
     HFONT m_hFont;
     HFONT m_hFontCue;
     HFONT m_hFontUser;
@@ -1133,6 +1203,7 @@ public:
     SM2ITEM m_Root;
     CAtlArray<SM2ITEM*> m_Flat;
     CAtlArray<SM2ITEM*> m_RecentExecutables;
+    SM2ITEM *m_pCommand;
     CAtlArray<SM2ITEM*> m_Recent;
     CAtlArray<SM2ITEM*> m_Results;
     CAtlArray<SM2ITEM*> m_TreeVis;
@@ -1171,6 +1242,8 @@ public:
     CStartMenu2UserPic m_UserPic;
     HWND m_hwndFlyout;
     ULONGLONG m_LastDismiss;
+    SIZE_T m_WarmNext;
+    BOOL m_bWarmTree;
     UINT m_uPosition;
     WCHAR m_szUser[128];
     BOOL m_bTracking;
@@ -1179,14 +1252,14 @@ public:
     CComPtr<IContextMenu3> m_ContextMenu3;
 
     CStartMenu2Wnd() :
-        m_Tray(NULL), m_hwndTray(NULL), m_hwndEdit(NULL),
+        m_Tray(NULL), m_hwndTray(NULL), m_hwndEdit(NULL), m_szRun(), m_RightW(0),
         m_hFont(NULL), m_hFontCue(NULL), m_hFontUser(NULL), m_hSearchIcon(NULL),
         m_hLiquidTheme(NULL), m_iDpi(96),
-        m_nView(SM2V_MAIN), m_nScroll(0), m_nContentH(0),
+        m_pCommand(NULL), m_nView(SM2V_MAIN), m_nScroll(0), m_nContentH(0),
         m_bScrollVis(FALSE), m_bDragScroll(FALSE), m_nDragOff(0),
         m_iHot(-1), m_iSel(-1), m_iPressed(-1),
         m_AnimPhase(SM2A_NONE), m_AnimT0(0), m_dxSlide(0), m_dySlide(0),
-        m_hwndFlyout(NULL), m_LastDismiss(0), m_uPosition(ABE_BOTTOM),
+        m_hwndFlyout(NULL), m_LastDismiss(0), m_WarmNext(0), m_bWarmTree(FALSE), m_uPosition(ABE_BOTTOM),
         m_bTracking(FALSE), m_bInContextMenu(FALSE)
     {
         ZeroMemory(&m_HotIn, sizeof(m_HotIn));
@@ -1205,7 +1278,7 @@ public:
             CloseThemeData(m_hLiquidTheme);
         m_hLiquidTheme = OpenThemeData(m_hWnd, L"StartMenu");
     }
-    int MenuW() const { return Sc(430); }
+    int MenuW() const { return LeftW() + m_RightW; }
     int MenuH() const { return Sc(488); }
     int LeftW() const { return Sc(250); }
     int RecentRowH() const { return Sc(40); }
@@ -1216,6 +1289,13 @@ public:
     {
         m_Tray = pTray;
         m_hwndTray = hwndTray;
+        HMENU hMenu = LoadPopupMenu(hExplorerInstance, MAKEINTRESOURCEW(IDM_STARTMENU));
+        if (hMenu)
+        {
+            GetMenuStringW(hMenu, IDM_RUN, m_szRun, _countof(m_szRun), MF_BYCOMMAND);
+            SHStripMneumonicW(m_szRun);
+            DestroyMenu(hMenu);
+        }
 
         HDC hdc = ::GetDC(NULL);
         if (hdc)
@@ -1246,6 +1326,8 @@ public:
     VOID BuildRecent()
     {
         m_Recent.SetCount(0);
+        if (!GetAdvancedBool(L"Start_TrackProgs", TRUE))
+            return;
 
         CAtlArray<ULONGLONG> LastUsed;
         LastUsed.SetCount(m_Flat.GetCount());
@@ -1481,8 +1563,11 @@ public:
         RegCloseKey(hKey);
     }
 
-    VOID RebuildData()
+    VOID RebuildTree()
     {
+        SM2ITEM Old;
+        CAtlArray<SM2ITEM*> OldFlat;
+
         ClearHotAnims();
         ClearViewAnim();
         ClearRecentExecutables();
@@ -1492,13 +1577,123 @@ public:
         m_TreeVis.SetCount(0);
         m_TreeDepth.SetCount(0);
         m_Rows.SetCount(0);
+
+        /* Shortcuts whose file did not change keep their resolved target and icons */
+        for (SIZE_T i = 0; i < m_Root.Children.GetCount(); i++)
+            Old.Children.Add(m_Root.Children[i]);
+        m_Root.Children.SetCount(0);
+        SM2FlattenTree(&Old, OldFlat);
+
         SM2BuildTree(&m_Root);
         SM2FlattenTree(&m_Root, m_Flat);
+        SM2AdoptCaches(m_Flat, OldFlat);
+    }
+
+    VOID WarmStep()
+    {
+        if (IsWindowVisible())
+        {
+            KillTimer(SM2_TIMER_WARM);
+            return;
+        }
+
+        if (!m_bWarmTree)
+        {
+            RebuildTree();
+            m_bWarmTree = TRUE;
+            m_WarmNext = 0;
+            SetTimer(SM2_TIMER_WARM, 15, NULL);
+        }
+
+        for (UINT n = 0; n < 8 && m_WarmNext < m_Flat.GetCount(); n++, m_WarmNext++)
+            SM2GetTargetPath(m_Flat[m_WarmNext]);
+
+        if (m_WarmNext >= m_Flat.GetCount())
+        {
+            KillTimer(SM2_TIMER_WARM);
+            RebuildData();
+        }
+    }
+
+    VOID RebuildData()
+    {
+        RebuildTree();
         AddRecentlyAddedList();
         AddRecentlyAdded();
         AddRecentExecutables();
         BuildRecent();
         BuildTreeVis();
+    }
+
+    BOOL ResolveCommand(LPCWSTR pszQuery, LPWSTR pszPath, DWORD cchPath)
+    {
+        WCHAR szFile[MAX_PATH], szKey[MAX_PATH + 64];
+        DWORD cb = cchPath * sizeof(WCHAR), attributes;
+
+        if (!pszQuery[0] || StrPBrkW(pszQuery, L"\\/:*?\"<>| \t") ||
+            FAILED(StringCchCopyW(szFile, _countof(szFile), pszQuery)))
+        {
+            return FALSE;
+        }
+        if (!*PathFindExtensionW(szFile) && FAILED(StringCchCatW(szFile, _countof(szFile), L".exe")))
+            return FALSE;
+        if (lstrcmpiW(PathFindExtensionW(szFile), L".exe"))
+            return FALSE;
+
+        pszPath[0] = UNICODE_NULL;
+        if (SUCCEEDED(StringCchPrintfW(szKey, _countof(szKey), L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\%s", szFile)) &&
+            SHGetValueW(HKEY_LOCAL_MACHINE, szKey, NULL, NULL, pszPath, &cb) == ERROR_SUCCESS && cb >= sizeof(WCHAR))
+        {
+            pszPath[cchPath - 1] = UNICODE_NULL;
+            PathUnquoteSpacesW(pszPath);
+        }
+        else
+        {
+            DWORD cch = SearchPathW(NULL, szFile, NULL, cchPath, pszPath, NULL);
+            if (!cch || cch >= cchPath)
+                return FALSE;
+        }
+
+        attributes = GetFileAttributesW(pszPath);
+        return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+    }
+
+    VOID AddCommandResult(LPCWSTR pszQuery)
+    {
+        WCHAR szPath[MAX_PATH];
+
+        if (!ResolveCommand(pszQuery, szPath, _countof(szPath)))
+            return;
+        for (SIZE_T i = 0; i < m_Results.GetCount(); i++)
+        {
+            if (SM2GetTargetPath(m_Results[i]) &&
+                !lstrcmpiW(PathFindFileNameW(m_Results[i]->szTargetPath), PathFindFileNameW(szPath)))
+            {
+                return;
+            }
+        }
+
+        if (!m_pCommand)
+        {
+            m_pCommand = new SM2ITEM;
+            if (!m_pCommand)
+                return;
+        }
+        if (m_pCommand->szPath.CompareNoCase(szPath))
+        {
+            m_pCommand->Clear();
+            m_pCommand->szPath = szPath;
+        }
+        m_pCommand->szTargetPath = szPath;
+        m_pCommand->bTargetTried = TRUE;
+        m_pCommand->szName = PathFindFileNameW(szPath);
+        PathRemoveExtensionW(m_pCommand->szName.GetBuffer());
+        m_pCommand->szName.ReleaseBuffer();
+        ASSERT(m_pCommand->szName.GetLength() > 0);
+        m_Results.Add(m_pCommand);
+        for (SIZE_T i = m_Results.GetCount() - 1; i > 0; i--)
+            m_Results[i] = m_Results[i - 1];
+        m_Results[0] = m_pCommand;
     }
 
     VOID BuildResults(LPCWSTR pszQuery)
@@ -1515,6 +1710,7 @@ public:
                 m_Results.Add(m_Flat[i]);
             }
         }
+        AddCommandResult(pszQuery);
     }
 
     VOID Layout()
@@ -1657,7 +1853,11 @@ public:
                 y += Sc(12);
                 continue;
             }
+#ifdef REMOTE_ASSISTANCE
             if (g_SM2RightDefs[i].nCmd == SM2C_ASSIST && !SM2NetworkAssistanceEnabled())
+                continue;
+#endif
+            if (g_SM2RightDefs[i].nCmd == SM2C_RUN && (!m_szRun[0] || !SM2ShowRun()))
                 continue;
             RECT rc = { rx, y, rw, y + RightRowH() };
             AddRow(rc, SM2R_RIGHT, NULL, g_SM2RightDefs[i].nCmd);
@@ -1742,6 +1942,27 @@ public:
         DeleteObject(hbr);
     }
 
+    int MeasureRightW()
+    {
+        int textW = 0;
+        HDC hdc = GetDC();
+        HGDIOBJ hFontOld = SelectObject(hdc, m_hFont);
+        for (UINT i = 0; i < _countof(g_SM2RightDefs); i++)
+        {
+            RECT rc = { 0, 0, 0, 0 };
+            if (g_SM2RightDefs[i].nCmd == SM2C_GAP)
+                continue;
+            if (g_SM2RightDefs[i].nCmd == SM2C_RUN)
+                DrawTextW(hdc, m_szRun, -1, &rc, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+            else if (g_SM2RightDefs[i].nLabel)
+                DrawTextW(hdc, SM2Str(g_SM2RightDefs[i].nLabel), -1, &rc, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+            textW = max(textW, (int)(rc.right - rc.left));
+        }
+        SelectObject(hdc, hFontOld);
+        ReleaseDC(hdc);
+        return max(Sc(180), textW + Sc(14) * 2 + Sc(8) + Sc(4) + 1);
+    }
+
     VOID DrawItemText(HDC hdc, LPCWSTR psz, RECT rc, COLORREF clr)
     {
         SetTextColor(hdc, clr);
@@ -1814,7 +2035,7 @@ public:
                             row.nType == SM2R_ALLPROGRAMS ? 0 : 1, SM2_CLR_TRI);
                     RECT rcText = { rc.left + Sc(28), rc.top, rc.right - Sc(4), rc.bottom };
                     DrawItemText(hdc,
-                                 row.nType == SM2R_ALLPROGRAMS ? L"All Programs" : L"Back",
+                                 SM2Str(row.nType == SM2R_ALLPROGRAMS ? IDS_SM2_ALLPROGRAMS : IDS_SM2_BACK),
                                  rcText, SM2Mix(SM2_CLR_LEFT_TEXT, SM2_CLR_LEFT_HOT_TEXT, alpha));
                     break;
                 }
@@ -1826,7 +2047,7 @@ public:
             RECT rcText = { m_rcList.left + Sc(8), m_rcList.top + Sc(4),
                             m_rcList.right, m_rcList.top + Sc(28) };
             SetTextColor(hdc, SM2_CLR_CUE);
-            DrawTextW(hdc, L"No items match your search.", -1, &rcText,
+            DrawTextW(hdc, SM2Str(IDS_SM2_NOMATCH), -1, &rcText,
                       DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         }
 
@@ -1885,19 +2106,23 @@ public:
                         DrawItemText(hdc, m_szUser, rcText, SM2Mix(SM2_CLR_RIGHT_TEXT, SM2_CLR_RIGHT_HOT_TEXT, alpha));
                         SelectObject(hdc, hPrev);
                     }
+                    else if (row.nData == SM2C_RUN)
+                    {
+                        DrawItemText(hdc, m_szRun, rcText, SM2Mix(SM2_CLR_RIGHT_TEXT, SM2_CLR_RIGHT_HOT_TEXT, alpha));
+                    }
                     else
                     {
-                        LPCWSTR psz = NULL;
+                        UINT nLabel = 0;
                         for (UINT j = 0; j < _countof(g_SM2RightDefs); j++)
                         {
                             if (g_SM2RightDefs[j].nCmd == row.nData)
                             {
-                                psz = g_SM2RightDefs[j].pszLabel;
+                                nLabel = g_SM2RightDefs[j].nLabel;
                                 break;
                             }
                         }
-                        if (psz)
-                            DrawItemText(hdc, psz, rcText, SM2Mix(SM2_CLR_RIGHT_TEXT, SM2_CLR_RIGHT_HOT_TEXT, alpha));
+                        if (nLabel)
+                            DrawItemText(hdc, SM2Str(nLabel), rcText, SM2Mix(SM2_CLR_RIGHT_TEXT, SM2_CLR_RIGHT_HOT_TEXT, alpha));
                     }
                     break;
                 }
@@ -1908,7 +2133,7 @@ public:
                     DeleteObject(hbr);
                     RECT rcText = rc;
                     SetTextColor(hdc, SM2_CLR_RIGHT_TEXT);
-                    DrawTextW(hdc, L"Shut down", -1, &rcText,
+                    DrawTextW(hdc, SM2Str(IDS_SM2_SHUTDOWN), -1, &rcText,
                               DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
                     break;
                 }
@@ -2096,6 +2321,7 @@ public:
         RefreshLiquidMaterial();
         RebuildData();
 
+        m_RightW = MeasureRightW();
         int w = MenuW(), h = MenuH();
         m_size.cx = w;
         m_size.cy = h;
@@ -2151,13 +2377,11 @@ public:
         ::ShowWindow(m_hwndEdit, SW_SHOW);
         LayoutRows();
 
-        m_AnimPhase = SM2A_OPEN;
-        m_AnimT0 = now;
+        m_AnimPhase = SM2A_NONE;
 
         SetLayeredWindowAttributes(m_hWnd, 0, 0, LWA_ALPHA);
-        SetWindowPos(HWND_TOPMOST, x + m_dxSlide, y + m_dySlide, w, h,
-                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        PositionUserPic(x + m_dxSlide, y + m_dySlide, 0);
+        SetWindowPos(HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        PositionUserPic(x, y, 255);
         if (m_UserPic.IsWindow())
             m_UserPic.SetWindowPos(HWND_TOPMOST, 0, 0, 0, 0,
                                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
@@ -2166,7 +2390,8 @@ public:
         ::SetFocus(m_hwndEdit);
 
         InvalidateRect(NULL, FALSE);
-        StartAnimTimer();
+        UpdateWindow();
+        SetLayeredWindowAttributes(m_hWnd, 0, 255, LWA_ALPHA);
         return S_OK;
     }
 
@@ -2345,8 +2570,18 @@ public:
                 SwitchView(SM2V_MAIN, 1);
                 break;
             case SM2R_RIGHT:
-                SM2ExecRightCmd(row.nData);
-                Hide();
+                if (row.nData == SM2C_RUN)
+                {
+                    Hide();
+                    FinishHide();
+                    if (SM2ShowRun())
+                        ::PostMessageW(m_hwndTray, WM_COMMAND, TRAYCMD_RUN_DIALOG, 0);
+                }
+                else
+                {
+                    SM2ExecRightCmd(row.nData);
+                    Hide();
+                }
                 break;
             case SM2R_SHUTDOWN:
                 Hide();
@@ -2496,8 +2731,8 @@ public:
         {
             WCHAR szError[512];
             if (!FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, HRESULT_CODE(hr), 0, szError, _countof(szError), NULL))
-                StringCchCopyW(szError, _countof(szError), L"The item could not be renamed.");
-            MessageBoxW(szError, L"Rename", MB_OK | MB_ICONERROR);
+                StringCchCopyW(szError, _countof(szError), SM2Str(IDS_SM2_RENAME_FAILED));
+            MessageBoxW(szError, SM2Str(IDS_SM2_RENAME), MB_OK | MB_ICONERROR);
         }
         return hr;
     }
@@ -2557,7 +2792,7 @@ public:
             if (GetMenuItemCount(hMenu) > 0)
                 AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(hMenu, MF_STRING, SM2_CONTEXT_REMOVE_RECENT,
-                        L"Remove from this list");
+                        SM2Str(IDS_SM2_REMOVE));
         }
 
         if (SUCCEEDED(hr) && GetMenuItemCount(hMenu) > 0)
@@ -2609,7 +2844,7 @@ public:
                     hr = SHOpenFolderAndSelectItems(pidl, 0, NULL, 0);
                 else
                     hr = ContextMenu->InvokeCommand((LPCMINVOKECOMMANDINFO)&Info);
-                if (bLaunch && SUCCEEDED(hr))
+                if (bLaunch && SUCCEEDED(hr) && GetAdvancedBool(L"Start_TrackProgs", TRUE))
                     SM2SetLastUsed(SM2_RECENT_LINK_KEY, ItemPath);
 
                 RebuildData();
@@ -2781,7 +3016,7 @@ public:
                         SetBkMode(hdc, TRANSPARENT);
                         SetTextColor(hdc, SM2_CLR_CUE);
                         HGDIOBJ hOld = SelectObject(hdc, pThis->m_hFontCue);
-                        DrawTextW(hdc, L"Search programs and files", -1, &rc,
+                        DrawTextW(hdc, SM2Str(IDS_SM2_SEARCH), -1, &rc,
                                   DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
                         SelectObject(hdc, hOld);
                         ::ReleaseDC(hWnd, hdc);
@@ -2839,12 +3074,14 @@ public:
         m_UserPic.Create(m_hWnd, CWindow::rcDefault, NULL);
 #endif
 
+        SetTimer(SM2_TIMER_WARM, 2000, NULL);
         return 0;
     }
 
     LRESULT OnDestroy(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL &bHandled)
     {
         KillTimer(SM2_TIMER_ANIM);
+        KillTimer(SM2_TIMER_WARM);
         CloseFlyout();
         if (m_hwndEdit)
         {
@@ -2865,6 +3102,8 @@ public:
         }
         m_Root.Clear();
         ClearRecentExecutables();
+        delete m_pCommand;
+        m_pCommand = NULL;
         return 0;
     }
 
@@ -2877,28 +3116,18 @@ public:
 
     LRESULT OnTimer(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL &bHandled)
     {
+        if (wParam == SM2_TIMER_WARM)
+        {
+            WarmStep();
+            return 0;
+        }
         if (wParam != SM2_TIMER_ANIM)
             return 0;
 
         ULONGLONG now = GetTickCount64();
         BOOL bActive = FALSE;
 
-        if (m_AnimPhase == SM2A_OPEN)
-        {
-            double t = (double)(now - m_AnimT0) / 170.0;
-            double e = SM2Ease(t);
-            BYTE alpha = (BYTE)(255.0 * e);
-            int x = m_ptFinal.x + (int)(m_dxSlide * (1.0 - e));
-            int y = m_ptFinal.y + (int)(m_dySlide * (1.0 - e));
-            SetLayeredWindowAttributes(m_hWnd, 0, alpha, LWA_ALPHA);
-            SetWindowPos(NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            PositionUserPic(x, y, alpha);
-            if (t >= 1.0)
-                m_AnimPhase = SM2A_NONE;
-            else
-                bActive = TRUE;
-        }
-        else if (m_AnimPhase == SM2A_CLOSE)
+        if (m_AnimPhase == SM2A_CLOSE)
         {
             double t = (double)(now - m_AnimT0) / 170.0;
             if (t > 1.0) t = 1.0;

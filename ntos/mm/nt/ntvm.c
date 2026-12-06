@@ -50,6 +50,54 @@ MmQuerySystemCommitCharge(
     return Committed;
 }
 
+VOID
+NTAPI
+MmQueryPageListCounts(
+    _Out_ PMM_PAGE_LIST_COUNTS Counts)
+{
+    Counts->Zeroed = (PFN_NUMBER)MiPfnListCount(&MiSystem.Pfn, MiPageZeroed);
+    Counts->Free = (PFN_NUMBER)MiPfnListCount(&MiSystem.Pfn, MiPageFree);
+    Counts->Standby = (PFN_NUMBER)MiPfnListCount(&MiSystem.Pfn, MiPageStandby);
+    Counts->Modified = (PFN_NUMBER)MiPfnListCount(&MiSystem.Pfn, MiPageModified);
+    Counts->Bad = (PFN_NUMBER)MiPfnListCount(&MiSystem.Pfn, MiPageBad);
+}
+
+NTSTATUS
+MiReferenceProcessHandleForQuery(
+    _In_ HANDLE ProcessHandle,
+    _In_ KPROCESSOR_MODE PreviousMode,
+    _Out_ PEPROCESS *Process)
+{
+    NTSTATUS Status;
+
+    PAGED_CODE();
+
+    Status = ObReferenceObjectByHandle(ProcessHandle, PROCESS_QUERY_LIMITED_INFORMATION, PsProcessType, PreviousMode,
+                                       (PVOID *)Process, NULL);
+    if (Status != STATUS_ACCESS_DENIED)
+        return Status;
+
+    return ObReferenceObjectByHandle(ProcessHandle, PROCESS_VM_OPERATION | PROCESS_VM_WRITE, PsProcessType,
+                                     PreviousMode, (PVOID *)Process, NULL);
+}
+
+NTSTATUS
+MiReferenceTargetProcessForQuery(
+    _In_ HANDLE ProcessHandle,
+    _Out_ PMI_PROCESS_REFERENCE Reference)
+{
+    NTSTATUS Status;
+
+    PAGED_CODE();
+
+    Status = MiReferenceTargetProcess(ProcessHandle, PROCESS_QUERY_LIMITED_INFORMATION, Reference);
+    if (Status != STATUS_ACCESS_DENIED)
+        return Status;
+
+    ASSERT(!Reference->Referenced);
+    return MiReferenceTargetProcess(ProcessHandle, PROCESS_VM_OPERATION | PROCESS_VM_WRITE, Reference);
+}
+
 NTSTATUS
 MiReferenceTargetProcess(
     _In_ HANDLE ProcessHandle,
@@ -126,12 +174,21 @@ MiSyncProcessCounters(
     MiProcessQueryCounters(Native, &Counters);
     Process->Vm.Instance.PageFaultCount = (ULONG)Counters.PageFaultCount;
     Process->Vm.Instance.WorkingSetSize = (SIZE_T)(Counters.WorkingSetSize >> PAGE_SHIFT);
+    Process->Vm.Instance.WorkingSetPrivateSize = (SIZE_T)(Counters.PrivateWorkingSetSize >> PAGE_SHIFT);
     Process->Vm.Instance.PeakWorkingSetSize = (SIZE_T)(Counters.PeakWorkingSetSize >> PAGE_SHIFT);
     Process->CommitCharge = (SIZE_T)(Counters.PagefileUsage >> PAGE_SHIFT);
     Process->NumberOfPrivatePages = (SIZE_T)MI_ATOMIC_READ64(&Native->Space.PrivatePages);
 
     if (Process->CommitCharge > Process->CommitChargePeak)
         Process->CommitChargePeak = Process->CommitCharge;
+}
+
+VOID
+NTAPI
+MmUpdateProcessCounters(
+    _Inout_ PEPROCESS Process)
+{
+    MiSyncProcessCounters(Process);
 }
 
 static
@@ -295,7 +352,7 @@ MiAllocateVirtualMemoryNt(
     PVOID BaseAddress;
     SIZE_T RegionSize;
     BOOLEAN DenyDynamicCode;
-    BOOLEAN Relieved = FALSE;
+    ULONG FragmentationPass = 0;
     NTSTATUS Status;
 
     PAGED_CODE();
@@ -488,16 +545,16 @@ MiAllocateVirtualMemoryNt(
         if (Base == 0)
             Type |= MI_MEM_RESERVE;
 
-        Status = MiAllocateVirtualMemoryBounded(MiSpaceOfProcess(Target.Process), &Base, &Size, Type, Protection,
+        Status = MiAllocateVirtualMemoryBounded(MiSpaceOfProcess(Target.Process), &Base, &Size, Type,
+                                                Protection | ((Protect & PAGE_TARGETS_INVALID) ? MI_PROT_CFG_NO_UPDATE : 0),
                                                 LowestAddress, Highest, Alignment, DenyDynamicCode);
         if (Status != STATUS_NO_MEMORY || !(Type & MI_MEM_COMMIT))
             break;
 
         if (Type & MI_MEM_LARGE_PAGES)
         {
-            if (Relieved || MiRelieveFragmentation(&MiSystem, &MiProcessManager) == 0)
+            if (!MiRelieveFragmentation(&MiSystem, &MiProcessManager, &FragmentationPass))
                 break;
-            Relieved = TRUE;
         }
         else if (!NT_SUCCESS(MiWaitForMemory(Status, &Attempts)))
         {
@@ -811,7 +868,8 @@ MiProtectVirtualMemoryNt(
 
     do
     {
-        Status = MiProtectVirtualMemoryEx(MiSpaceOfProcess(Process), &Base, &Size, Protection, &Old,
+        Status = MiProtectVirtualMemoryEx(MiSpaceOfProcess(Process), &Base, &Size,
+                                          Protection | ((NewAccessProtection & PAGE_TARGETS_NO_UPDATE) ? MI_PROT_CFG_NO_UPDATE : 0), &Old,
                                           DenyDynamicCode);
     } while (NT_SUCCESS(MiWaitForMemory(Status, &Attempts)) && Status == STATUS_NO_MEMORY);
 
@@ -1067,6 +1125,180 @@ MiQueryRegionInformation(
     return Status;
 }
 
+/* An address in an image view reports the view; any other allocated address reports zeros (measured on Windows 11) */
+static
+NTSTATUS
+MiQueryImageInformation(
+    _In_ HANDLE ProcessHandle,
+    _In_ PVOID BaseAddress,
+    _Out_ PVOID MemoryInformation,
+    _In_ SIZE_T MemoryInformationLength,
+    _Out_opt_ PSIZE_T ReturnLength)
+{
+    KPROCESSOR_MODE PreviousMode = ExGetPreviousMode();
+    MEMORY_IMAGE_INFORMATION Image;
+    MI_PROCESS_REFERENCE Target;
+    PMI_ADDRESS_SPACE Space;
+    PMI_VAD Vad;
+    ULONG64 Address = (ULONG_PTR)BaseAddress;
+    NTSTATUS Status;
+
+    C_ASSERT(sizeof(MEMORY_IMAGE_INFORMATION) == 3 * sizeof(PVOID));
+
+    if (MemoryInformationLength < sizeof(Image))
+        return STATUS_INFO_LENGTH_MISMATCH;
+
+    _SEH2_TRY
+    {
+        if (PreviousMode != KernelMode)
+        {
+            ProbeForWrite(MemoryInformation, sizeof(Image), sizeof(ULONG_PTR));
+            if (ReturnLength != NULL)
+                ProbeForWriteSize_t(ReturnLength);
+        }
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        _SEH2_YIELD(return _SEH2_GetExceptionCode());
+    }
+    _SEH2_END;
+
+    Status = MiReferenceTargetProcessForQuery(ProcessHandle, &Target);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    RtlZeroMemory(&Image, sizeof(Image));
+    Space = MiSpaceOfProcess(Target.Process);
+    if (Address < Space->LowestVa || Address > Space->HighestVa)
+        Status = STATUS_INVALID_PARAMETER;
+    else
+    {
+        MI_RW_ACQUIRE_SHARED(&Space->Lock);
+        Vad = MiVadLocate(Space, Address);
+        if (Vad == NULL)
+            Status = STATUS_INVALID_ADDRESS;
+        else if (Vad->Type == MiVadImage)
+        {
+            PMI_CONTROL_AREA Control = Vad->Segment->FileContext;
+            ULONG64 MappedPages = Vad->Node.EndingVpn - Vad->Node.StartingVpn + 1 - (Vad->CfgScp ? 1 : 0);
+            ULONG64 ImagePages = (ULONG64)ROUND_TO_PAGES(Control->ImageSize) >> PAGE_SHIFT;
+
+            Image.ImageBase = (PVOID)(ULONG_PTR)(Vad->Node.StartingVpn << PAGE_SHIFT);
+            Image.SizeOfImage = (SIZE_T)Control->ImageSize;
+            Image.ImagePartialMap = (MappedPages < ImagePages) ? 1 : 0;
+            Image.ImageNotExecutable = Vad->NoExecuteImage;
+            Image.ImageExtensionPresent = Vad->CfgScp;
+            /* TODO: ImageSigningLevel needs code integrity signing levels; it reports 0 */
+        }
+        MI_RW_RELEASE_SHARED(&Space->Lock);
+    }
+
+    MiReleaseTargetProcess(&Target);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    _SEH2_TRY
+    {
+        RtlCopyMemory(MemoryInformation, &Image, sizeof(Image));
+        if (ReturnLength != NULL)
+            *ReturnLength = sizeof(Image);
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Status = _SEH2_GetExceptionCode();
+    }
+    _SEH2_END;
+
+    return Status;
+}
+
+static
+NTSTATUS
+MiQueryImageExtensionInformation(
+    _In_ HANDLE ProcessHandle,
+    _In_ PVOID BaseAddress,
+    _Inout_ PMEMORY_IMAGE_EXTENSION_INFORMATION Information,
+    _In_ SIZE_T Length,
+    _Out_opt_ PSIZE_T ReturnLength)
+{
+    MEMORY_IMAGE_EXTENSION_INFORMATION Extension;
+    MI_PROCESS_REFERENCE Target;
+    PMI_ADDRESS_SPACE Space;
+    PMI_VAD Vad;
+    NTSTATUS Status;
+
+    if (BaseAddress == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (Length < sizeof(Extension))
+        return STATUS_INFO_LENGTH_MISMATCH;
+
+    _SEH2_TRY
+    {
+        if (ExGetPreviousMode() != KernelMode)
+        {
+            ProbeForWrite(Information, sizeof(Extension), TYPE_ALIGNMENT(MEMORY_IMAGE_EXTENSION_INFORMATION));
+            if (ReturnLength != NULL)
+                ProbeForWrite(ReturnLength, sizeof(*ReturnLength), 1);
+        }
+        Extension = *Information;
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        _SEH2_YIELD(return _SEH2_GetExceptionCode());
+    }
+    _SEH2_END;
+
+    Status = MiReferenceTargetProcessForQuery(ProcessHandle, &Target);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    if (Extension.Flags)
+    {
+        MiReleaseTargetProcess(&Target);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    Space = MiSpaceOfProcess(Target.Process);
+    MI_RW_ACQUIRE_SHARED(&Space->Lock);
+    Vad = MiVadLocate(Space, (ULONG64)(ULONG_PTR)BaseAddress);
+    if (Vad == NULL)
+        Status = STATUS_MEMORY_NOT_ALLOCATED;
+    else if (Vad->Type != MiVadImage)
+        Status = STATUS_INVALID_ADDRESS;
+    else if (Extension.ExtensionType == MemoryImageExtensionCfgEmulatedScp)
+        Status = STATUS_NOT_SUPPORTED;
+    else if (Extension.ExtensionType != MemoryImageExtensionCfgScp)
+        Status = STATUS_INVALID_PARAMETER;
+    else
+    {
+        Extension.ExtensionImageBaseRva = Vad->CfgScp ?
+            (PVOID)(ULONG_PTR)(((PMI_CONTROL_AREA)Vad->Segment->FileContext)->ImageSize) : NULL;
+        Extension.ExtensionSize = Vad->CfgScp ? PAGE_SIZE : 0;
+    }
+    MI_RW_RELEASE_SHARED(&Space->Lock);
+    MiReleaseTargetProcess(&Target);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    _SEH2_TRY
+    {
+        *Information = Extension;
+        if (ReturnLength != NULL)
+        {
+            SIZE_T Written = sizeof(Extension);
+            RtlCopyMemory((PUCHAR)ReturnLength, &Written, sizeof(Written));
+        }
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Status = _SEH2_GetExceptionCode();
+    }
+    _SEH2_END;
+    return Status;
+}
+
 #define MI_WS_EX_CHUNK            64
 #define MI_WS_EX_VALID            0x00000001
 #define MI_WS_EX_SHARE_SHIFT      1
@@ -1317,6 +1549,18 @@ NtQueryVirtualMemory(
                                         ReturnLength);
     }
 
+    if (MemoryInformationClass == MemoryImageInformation)
+    {
+        return MiQueryImageInformation(ProcessHandle, BaseAddress, MemoryInformation, MemoryInformationLength,
+                                       ReturnLength);
+    }
+
+    if (sizeof(PVOID) == sizeof(ULONG64) && MemoryInformationClass == MemoryImageExtensionInformation)
+    {
+        return MiQueryImageExtensionInformation(ProcessHandle, BaseAddress, MemoryInformation,
+                                                MemoryInformationLength, ReturnLength);
+    }
+
     if (MemoryInformationClass == MemoryWorkingSetExList)
     {
         return MiQueryWorkingSetExList(ProcessHandle, MemoryInformation, MemoryInformationLength,
@@ -1350,7 +1594,7 @@ NtQueryVirtualMemory(
     }
     _SEH2_END;
 
-    Status = MiReferenceTargetProcess(ProcessHandle, PROCESS_QUERY_INFORMATION, &Target);
+    Status = MiReferenceTargetProcessForQuery(ProcessHandle, &Target);
     if (!NT_SUCCESS(Status))
         return Status;
 
@@ -1797,7 +2041,7 @@ MiLockUnlockVirtualMemory(
     PVOID BaseAddress;
     SIZE_T RegionSize;
     NTSTATUS Status;
-    ULONG64 Va, Start, End, Pages, Locked;
+    ULONG64 Va, Start, End, Pages;
 
     PAGED_CODE();
 
@@ -1882,19 +2126,7 @@ MiLockUnlockVirtualMemory(
     }
     else
     {
-        MI_RW_ACQUIRE_SHARED(&Space->Lock);
-        Locked = MiLockRangePages(Space, Start, End);
-        MI_RW_RELEASE_SHARED(&Space->Lock);
-
-        if (Locked != Pages)
-        {
-            MiTrimRange(Space, Start, End);
-            Status = STATUS_NOT_LOCKED;
-        }
-
-        MI_RW_ACQUIRE_EXCLUSIVE(&Space->Lock);
-        MiLockRangeRemove(Space, Start, End);
-        MI_RW_RELEASE_EXCLUSIVE(&Space->Lock);
+        Status = MiUnlockVirtualRange(Space, Start, End);
     }
 
     MiReleaseTargetProcess(&Target);

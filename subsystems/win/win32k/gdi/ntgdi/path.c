@@ -353,25 +353,6 @@ PATH_ReserveEntries(
     return TRUE;
 }
 
-static BOOL
-PATH_bRoundToLong(FLOATOBJ *pf, PLONG pl)
-{
-    FLOATOBJ tmp, back;
-    LONG l;
-
-    tmp = *pf;
-    FLOATOBJ_SetLong(&back, 1);
-    FLOATOBJ_DivLong(&back, 2);
-    FLOATOBJ_Add(&tmp, &back);
-    if (!FLOATOBJ_bConvertToLong(&tmp, &l))
-        return FALSE;
-    FLOATOBJ_SetLong(&back, l);
-    if (FLOATOBJ_GreaterThan(&back, &tmp))
-        l--;
-    *pl = l;
-    return TRUE;
-}
-
 /* PATH_ScaleNormalizedPoint
  *
  * Scales a normalized point (x, y) with respect to the box whose corners are
@@ -398,7 +379,7 @@ PATH_ScaleNormalizedPoint(
     FLOATOBJ_Div(&tmp, (FLOATOBJ*)&gef2);
     FLOATOBJ_MulLong(&tmp, corners[1].x - corners[0].x);
     FLOATOBJ_AddLong(&tmp, corners[0].x);
-    if (!PATH_bRoundToLong(&tmp, &pPoint->x))
+    if (!FLOATOBJ_bRoundToLong(&tmp, &pPoint->x))
         return FALSE;
 
     /* pPoint->y = (double)corners[0].y + (double)(corners[1].y - corners[0].y) * 0.5 * (y + 1.0); */
@@ -407,7 +388,7 @@ PATH_ScaleNormalizedPoint(
     FLOATOBJ_Div(&tmp, (FLOATOBJ*)&gef2);
     FLOATOBJ_MulLong(&tmp, corners[1].y - corners[0].y);
     FLOATOBJ_AddLong(&tmp, corners[0].y);
-    if (!PATH_bRoundToLong(&tmp, &pPoint->y))
+    if (!FLOATOBJ_bRoundToLong(&tmp, &pPoint->y))
         return FALSE;
     return TRUE;
 }
@@ -2174,6 +2155,7 @@ PATH_WidenPathEx(DC *dc, PPATH pPath)
     DWORD obj_type;
     LPEXTLOGPEN elp;
     PDC_ATTR pdcattr = dc->pdcattr;
+    HPEN hPen = pdcattr->hpen;
 
     if (pPath->state != PATH_Closed)
     {
@@ -2182,8 +2164,8 @@ PATH_WidenPathEx(DC *dc, PPATH pPath)
         return NULL;
     }
 
-    size = GreGetObject(pdcattr->hpen, 0, NULL);
-    if (!size)
+    size = GreGetObject(hPen, 0, NULL);
+    if (size < (INT)sizeof(LOGPEN))
     {
         TRACE("PWP 2\n");
         EngSetLastError(ERROR_CAN_NOT_COMPLETE);
@@ -2198,9 +2180,14 @@ PATH_WidenPathEx(DC *dc, PPATH pPath)
         return NULL;
     }
 
-    GreGetObject(pdcattr->hpen, size, elp);
+    if (GreGetObject(hPen, size, elp) != size)
+    {
+        EngSetLastError(ERROR_CAN_NOT_COMPLETE);
+        ExFreePoolWithTag(elp, TAG_PATH);
+        return NULL;
+    }
 
-    obj_type = GDI_HANDLE_GET_TYPE(pdcattr->hpen);
+    obj_type = GDI_HANDLE_GET_TYPE(hPen);
     if (obj_type == GDI_OBJECT_TYPE_PEN)
     {
         penStyle = ((LOGPEN*)elp)->lopnStyle;

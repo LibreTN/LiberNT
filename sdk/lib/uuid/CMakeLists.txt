@@ -142,6 +142,7 @@ list(APPEND IDL_SOURCES
     transact.idl
 #    trkadm.idl
 #    trkcom.idl
+    uianimation.idl
     unknwn.idl
 #    upnp.idl
 #    upnphost.idl
@@ -199,6 +200,7 @@ if(MSVC)
 else()
     list(APPEND IDL_SOURCES
         wbemcli.idl
+        wbemprov.idl
         wuapi.idl)
 endif()
 

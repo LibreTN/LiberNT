@@ -37,6 +37,7 @@ typedef enum _BM_UI_ACTION
 {
     BmUiActionStart,
     BmUiActionAdvanced,
+    BmUiActionEditOptions,
     BmUiActionExit
 } BM_UI_ACTION;
 
@@ -73,7 +74,8 @@ FbConsPutChar(
 
 BOOLEAN
 BmUiWaitForKey(
-    _In_ LONG Seconds);
+    _In_ LONG Seconds,
+    _Out_ PBOOLEAN EditOptions);
 
 BOOLEAN
 BmUiInitialize(VOID);
@@ -89,8 +91,23 @@ BmUiChooseEntry(
     _Inout_ PULONG Selected,
     _In_ LONG Timeout);
 
+VOID
+BmUiEditKey(
+    _Inout_updates_z_(Capacity) PSTR Text,
+    _In_ ULONG Capacity,
+    _Inout_ PULONG Cursor,
+    _In_ ULONG Key,
+    _In_ BOOLEAN Extended);
+
+BOOLEAN
+BmUiEditOptions(
+    _In_ PCWSTR Title,
+    _Inout_updates_z_(Capacity) PSTR Options,
+    _In_ ULONG Capacity);
+
 BOOLEAN
 BmUiStartupSettings(
     _In_reads_(Count) PCSTR* Names,
+    _In_reads_(Count) PCSTR* Descriptions,
     _In_ ULONG Count,
     _Out_ PULONG Choice);

@@ -313,6 +313,7 @@ struct inf_file;
 extern const WCHAR *DIRID_get_string( int dirid );
 extern HINF PARSER_clone_inf( HINF hinf ) DECLSPEC_HIDDEN;
 extern const WCHAR *PARSER_get_inf_filename( HINF hinf ) DECLSPEC_HIDDEN;
+extern const WCHAR *PARSER_get_driver_store_dir( HINF hinf ) DECLSPEC_HIDDEN;
 extern WCHAR *PARSER_get_src_root( HINF hinf ) DECLSPEC_HIDDEN;
 extern WCHAR *PARSER_get_dest_dir( INFCONTEXT *context ) DECLSPEC_HIDDEN;
 
@@ -338,6 +339,10 @@ GetErrorCodeFromCrCode(const IN CONFIGRET cr);
 BOOL
 SETUPAPI_IsTargetOSVersionCompatible(
     IN PCWSTR TargetOSVersion);
+
+VOID
+SETUPAPI_AddPackageRootDevices(
+    IN PCWSTR InfPath);
 
 BOOL
 CreateDeviceInfo(
@@ -370,6 +375,11 @@ ReferenceInfFile(struct InfFileDetails* infFile);
 
 VOID
 DereferenceInfFile(struct InfFileDetails* infFile);
+
+struct DriverInfoElement;
+BOOL
+SETUPAPI_PublishSelectedDriver(
+    IN struct DriverInfoElement *SelectedDriver);
 
 BOOL
 DestroyDriverInfoElement(struct DriverInfoElement* driverInfo);
@@ -421,6 +431,20 @@ SETUPAPI_RecordDriverDatabasePackage(
     IN PCWSTR InfName,
     IN PCWSTR OemPath OPTIONAL);
 
+BOOL
+SETUPAPI_GetInfCatalogFile(
+    IN HINF hInf,
+    OUT PWSTR CatalogFileName OPTIONAL,
+    IN DWORD CatalogFileNameSize);
+
+BOOL
+SETUPAPI_IsSystemInfDirectory(
+    IN PCWSTR Directory);
+
+DWORD
+SETUPAPI_GetCatalogSignerScore(
+    IN PCWSTR CatalogPath);
+
 VOID
 SETUPAPI_DeleteDriverDatabasePackage(
     IN PCWSTR PublishedName);
@@ -430,6 +454,12 @@ SETUPAPI_InstallFilters(
     IN HINF hInf,
     IN PCWSTR FiltersSection,
     IN HKEY InstanceKey);
+
+BOOL
+SETUPAPI_InstallWdfSection(
+    IN HINF hInf,
+    IN PCWSTR WdfSection,
+    IN HKEY MachineKey);
 
 /* install.c */
 
@@ -507,7 +537,9 @@ typedef BOOL (*FIND_CALLBACK)(LPCWSTR SectionName, PVOID Context);
 BOOL EnumerateSectionsStartingWith(HINF hInf, LPCWSTR pStr, FIND_CALLBACK Callback, PVOID Context);
 BOOL SETUPAPI_GetRawStringField(PINFCONTEXT context, DWORD index, PWSTR buffer, DWORD size);
 
-BOOL SETUPAPI_RecordRelativeRegistry(HINF hinf, PCWSTR section, HKEY key_root);
+BOOL SETUPAPI_RecordRelativeRegistry(HINF hinf, PCWSTR section, HKEY key_root, HKEY property_root);
+
+BOOL SETUP_InstallClassProperties(HINF InfHandle, PCWSTR SectionName);
 
 BOOL SETUPAPI_InstallFromInfSectionWithIncludes(HWND owner, HINF hinf, PCWSTR section, UINT flags,
                                                 HKEY key_root, PCWSTR src_root, UINT copy_flags,
@@ -515,5 +547,17 @@ BOOL SETUPAPI_InstallFromInfSectionWithIncludes(HWND owner, HINF hinf, PCWSTR se
                                                 HDEVINFO devinfo, PSP_DEVINFO_DATA devinfo_data);
 
 BOOL SETUPAPI_InstallHardwareSection(HINF hinf, PCWSTR section, HKEY hardware_key, HKEY device_key);
+
+struct DeviceExtension
+{
+    GUID ExtensionId;
+    WCHAR InfPath[MAX_PATH];
+    WCHAR Section[LINE_LEN];
+    FILETIME DriverDate;
+    DWORDLONG DriverVersion;
+};
+
+BOOL SETUPAPI_FindDeviceExtensions(PCWSTR HardwareIds, PCWSTR CompatibleIds,
+                                   struct DeviceExtension **Extensions, DWORD *Count);
 
 #endif /* __SETUPAPI_PRIVATE_H */

@@ -8,9 +8,9 @@
  */
 
 #include <win32k.h>
-#include <reactos/dwmframe.h>
-#include <reactos/usertouch.h>
-#include <reactos/wtssession.h>
+#include <libernt/dwmframe.h>
+#include <libernt/usertouch.h>
+#include <libernt/wtssession.h>
 
 DBG_DEFAULT_CHANNEL(UserMisc);
 
@@ -314,6 +314,12 @@ NtUserCallOneParam(
             /* Windows allows zero count, in which case it allocates context for 8 moves */
             if (count == 0) count = 8;
 
+            if ((ULONG_PTR)count > MAXULONG_PTR / sizeof(CVR))
+            {
+                Result = 0;
+                break;
+            }
+
             psmwp = (PSMWP)UserCreateObject(gHandleTable,
                                             NULL,
                                             NULL,
@@ -559,7 +565,7 @@ NtUserCallOneParam(
             break;
 
         case ONEPARAM_ROUTINE_DWMPRESENTED:
-            Result = (DWORD_PTR)IntCompositionDwmPresented();
+            Result = (DWORD_PTR)IntCompositionDwmPresented(Param);
             break;
 
         case ONEPARAM_ROUTINE_GETINPUTEVENT:
@@ -747,6 +753,16 @@ NtUserCallTwoParam(
 
         case ROS_WTS_NOTIFY:
             Ret = IntNotifySessionChange((ULONG)Param1, (ULONG)Param2);
+            break;
+
+        case ROS_CONSOLE_ATTACH:
+        case ROS_CONSOLE_DETACH:
+            if (!UserIsLogonProcess(PsGetCurrentProcessId()) || Param1 != PsGetCurrentProcessSessionId())
+            {
+                Ret = ERROR_ACCESS_DENIED;
+                break;
+            }
+            Ret = Routine == ROS_CONSOLE_ATTACH ? UserAttachConsole() : UserDetachConsole();
             break;
 
         case ROS_TOUCH_REGISTER:
@@ -1536,7 +1552,8 @@ NtUserCallHwndParam(
 
             if (Index >= 0)
             {
-                if ((ULONG)Index > Window->cbwndExtra || Window->cbwndExtra - (ULONG)Index < Size)
+                if ((ULONG)Index < FNID_PRIVATE_EXTRA_SIZE(Window->fnid) ||
+                    (ULONG)Index > Window->cbwndExtra || Window->cbwndExtra - (ULONG)Index < Size)
                 {
                     EngSetLastError(ERROR_INVALID_INDEX);
                     goto GetWindowLongExit;
@@ -1561,7 +1578,9 @@ NtUserCallHwndParam(
                     Ret = (LONG_PTR)IntGetWindowProc(Window, Ansi);
                     break;
                 case GWLP_HWNDPARENT:
-                    RelatedWindow = (Window->style & WS_CHILD) ? Window->spwndParent : Window->spwndOwner;
+                    RelatedWindow = Window->spwndParent;
+                    if (!RelatedWindow || UserHMGetHandle(RelatedWindow) == IntGetDesktopWindow())
+                        RelatedWindow = Window->spwndOwner;
                     Ret = RelatedWindow ? (LONG_PTR)UserHMGetHandle(RelatedWindow) : 0;
                     break;
                 default:

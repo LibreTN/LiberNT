@@ -6,7 +6,11 @@ BEGIN
 TREE [asema:][polku] [/F] [/A]\n\n\
 \t/F   Näyttää kunkin kansion tiedostojen nimet.\n\
 \t/A   Käyttää ASCII-merkkejä laajennettujen merkkien sijaan.\n"
-    IDS_NO_SUBDIRECTORIES "Alikansioita ei ole"
-    IDS_FOLDER_PATH "Kansioiden PATH-luettelo\n"
-    IDS_VOL_SERIAL "Taltion sarjanumero on %x:%x\n"
+    IDS_FOLDER_LISTING "Kansiopolkujen luettelo\n"
+    IDS_FOLDER_LISTING_VOLUME "Taltion %1 kansiopolkujen luettelo\n"
+    IDS_VOLUME_SERIAL "Taltion sarjanumero on %1!08X! %2!04X!:%3!04X!\n"
+    IDS_NO_SUBFOLDERS "Alikansioita ei ole\n\n"
+    IDS_INVALID_PATH "Virheellinen polku - %1\n"
+    IDS_INVALID_SWITCH "Virheellinen valitsin - %1\n"
+    IDS_TOO_MANY_PARAMETERS "Liian monta parametria - %1\n"
 END

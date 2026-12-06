@@ -111,6 +111,7 @@ typedef struct _MSAFD_CONNECT_CONTEXT
     SOCKET lpSocket;
     IO_STATUS_BLOCK IoStatusBlock;
     HANDLE Event;
+    BOOLEAN Disconnect;
 } MSAFD_CONNECT_CONTEXT, *PMSAFD_CONNECT_CONTEXT;
 
 
@@ -437,6 +438,16 @@ WSPRecvMsg(
     IN SOCKET Handle,
     IN OUT LPWSAMSG lpMsg,
     OUT LPDWORD lpdwNumberOfBytesRecvd,
+    IN LPWSAOVERLAPPED lpOverlapped,
+    IN LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine);
+
+INT
+PASCAL
+WSPSendMsg(
+    IN SOCKET Handle,
+    IN LPWSAMSG lpMsg,
+    IN DWORD dwFlags,
+    OUT LPDWORD lpNumberOfBytesSent,
     IN LPWSAOVERLAPPED lpOverlapped,
     IN LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine);
 

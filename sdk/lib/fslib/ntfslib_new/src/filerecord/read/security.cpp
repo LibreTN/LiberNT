@@ -160,7 +160,7 @@ ValidateAcl(_In_ const UCHAR* Descriptor,
     return AceOffset <= AclSize;
 }
 
-static BOOLEAN
+BOOLEAN
 ValidateSecurityDescriptor(_In_ const UCHAR* Descriptor,
                            _In_ ULONG DescriptorLength)
 {
@@ -715,6 +715,7 @@ FindSecurityIdInNode(
 
     if (HeaderBytes < sizeof(*Header) ||
         Header->IndexOffset < sizeof(*Header) ||
+        (Header->IndexOffset & 7) != 0 ||
         Header->IndexOffset > Header->TotalIndexSize ||
         Header->TotalIndexSize > HeaderBytes ||
         (Header->Flags & ~NTFS_INDEX_HEADER_LARGE) != 0)
@@ -877,7 +878,7 @@ FindSecurityDescriptorLocation(
         IndexRecordSize < sizeof(IndexBuffer) ||
         IndexRecordSize % DiskVolume->BytesPerSector != 0 ||
         IndexRoot->ClusPerIndexRec !=
-            (UCHAR)DiskVolume->ClustersPerIndexRecord)
+            IndexRootClustersPerIndexRecord(DiskVolume))
     {
         return STATUS_FILE_CORRUPT_ERROR;
     }
@@ -1182,6 +1183,26 @@ Volume::ReadCachedSecurityDescriptor(
     return Found;
 }
 
+ULONGLONG
+FileRecord::SecurityAttributeStamp()
+{
+    PAttribute Attribute = GetAttribute(TypeSecurityDescriptor, NULL);
+    ULONGLONG Stamp = 14695981039346656037ULL;
+    const UCHAR* Bytes;
+    ULONG Length;
+
+    if (!Attribute || Attribute->Length == 0)
+        return 0;
+    Bytes = reinterpret_cast<const UCHAR*>(Attribute);
+    Length = Attribute->Length;
+    for (ULONG Index = 0; Index < Length; Index++)
+    {
+        Stamp ^= Bytes[Index];
+        Stamp *= 1099511628211ULL;
+    }
+    return Stamp ? Stamp : 1;
+}
+
 BOOLEAN
 Volume::ReadCachedRecordDescriptor(
     _In_ ULONG RecordNumber,
@@ -1220,7 +1241,8 @@ void
 Volume::CacheRecordDescriptor(
     _In_ ULONG RecordNumber,
     _In_reads_bytes_(Length) const UCHAR* Descriptor,
-    _In_ ULONG Length)
+    _In_ ULONG Length,
+    _In_ ULONGLONG Stamp)
 {
     PUCHAR Copy = new(PagedPool, TAG_SECURITY) UCHAR[Length];
     PUCHAR Old;
@@ -1241,6 +1263,7 @@ Volume::CacheRecordDescriptor(
     RecordCacheNumber[Slot] = RecordNumber;
     RecordCacheLength[Slot] = Length;
     RecordCacheData[Slot] = Copy;
+    RecordCacheStamp[Slot] = Stamp;
     NtfsReleaseMutex(&SecurityCacheMutex);
     delete[] Old;
 }
@@ -1267,10 +1290,35 @@ Volume::InvalidateRecordDescriptor(
 }
 
 void
+Volume::ReviseRecordDescriptor(
+    _In_ ULONG RecordNumber,
+    _In_ ULONGLONG Stamp)
+{
+    PUCHAR Old = NULL;
+
+    NtfsAcquireMutex(&SecurityCacheMutex);
+    for (ULONG Index = 0; Index < NTFS_SECURITY_CACHE_ENTRIES; Index++)
+    {
+        if (!RecordCacheData[Index] || RecordCacheNumber[Index] != RecordNumber)
+            continue;
+        if (Stamp != 0 && RecordCacheStamp[Index] == Stamp)
+            break;
+        Old = RecordCacheData[Index];
+        RecordCacheData[Index] = NULL;
+        RecordCacheLength[Index] = 0;
+        RecordCacheStamp[Index] = 0;
+        break;
+    }
+    NtfsReleaseMutex(&SecurityCacheMutex);
+    delete[] Old;
+}
+
+void
 Volume::CacheSecurityDescriptor(
     _In_ ULONG SecurityId,
     _In_reads_bytes_(Length) const UCHAR* Descriptor,
-    _In_ ULONG Length)
+    _In_ ULONG Length,
+    _In_ ULONG Hash)
 {
     PUCHAR Copy = new(PagedPool, TAG_SECURITY) UCHAR[Length];
     PUCHAR Old;
@@ -1289,10 +1337,46 @@ Volume::CacheSecurityDescriptor(
         Slot = SecurityCacheNext++ % NTFS_SECURITY_CACHE_ENTRIES;
     Old = SecurityCacheData[Slot];
     SecurityCacheId[Slot] = SecurityId;
+    SecurityCacheHash[Slot] = Hash;
     SecurityCacheLength[Slot] = Length;
     SecurityCacheData[Slot] = Copy;
     NtfsReleaseMutex(&SecurityCacheMutex);
     delete[] Old;
+}
+
+/*
+ * $Secure never gives a security id a different descriptor, so a descriptor
+ * already seen under an id answers for that descriptor again without walking
+ * the index.
+ */
+BOOLEAN
+Volume::FindCachedSecurityId(
+    _In_reads_bytes_(Length) const UCHAR* Descriptor,
+    _In_ ULONG Length,
+    _In_ ULONG Hash,
+    _Out_ PULONG SecurityId)
+{
+    BOOLEAN Found = FALSE;
+
+    *SecurityId = 0;
+    NtfsAcquireMutex(&SecurityCacheMutex);
+    for (ULONG Index = 0; Index < NTFS_SECURITY_CACHE_ENTRIES; Index++)
+    {
+        if (!SecurityCacheData[Index] ||
+            SecurityCacheId[Index] == 0 ||
+            SecurityCacheHash[Index] != Hash ||
+            SecurityCacheLength[Index] != Length)
+        {
+            continue;
+        }
+        if (RtlCompareMemory(SecurityCacheData[Index], Descriptor, Length) != Length)
+            continue;
+        *SecurityId = SecurityCacheId[Index];
+        Found = TRUE;
+        break;
+    }
+    NtfsReleaseMutex(&SecurityCacheMutex);
+    return Found;
 }
 
 NTSTATUS
@@ -1400,7 +1484,10 @@ Volume::ReadSecurityDescriptorById(
             Target);
     }
     if (NT_SUCCESS(Status))
-        CacheSecurityDescriptor(SecurityId, Target, Required);
+    {
+        CacheSecurityDescriptor(SecurityId, Target, Required,
+                                SecurityDescriptorHash(Target, Required));
+    }
     if (Target != Buffer)
     {
         delete[] Target;
@@ -1458,7 +1545,7 @@ LoadSecureIndex(
         Index->RecordSize < sizeof(IndexBuffer) ||
         Index->RecordSize % DiskVolume->BytesPerSector != 0 ||
         Root->ClusPerIndexRec !=
-            (UCHAR)DiskVolume->ClustersPerIndexRecord)
+            IndexRootClustersPerIndexRecord(DiskVolume))
     {
         return STATUS_FILE_CORRUPT_ERROR;
     }
@@ -1621,6 +1708,7 @@ FindSecurityByHashInNode(
     if (Depth > 32 ||
         HeaderBytes < sizeof(*Header) ||
         Header->IndexOffset < sizeof(*Header) ||
+        (Header->IndexOffset & 7) != 0 ||
         Header->IndexOffset > Header->TotalIndexSize ||
         Header->TotalIndexSize > HeaderBytes)
     {
@@ -1766,6 +1854,7 @@ FindLastSecurityLocation(
         if (Depth > 32 ||
             HeaderBytes < sizeof(*Header) ||
             Header->IndexOffset < sizeof(*Header) ||
+            (Header->IndexOffset & 7) != 0 ||
             Header->IndexOffset > Header->TotalIndexSize ||
             Header->TotalIndexSize > HeaderBytes)
         {
@@ -1939,6 +2028,8 @@ Volume::AssignSecurityId(
     }
 
     Hash = SecurityDescriptorHash(Descriptor, DescriptorLength);
+    if (FindCachedSecurityId(Descriptor, DescriptorLength, Hash, SecurityId))
+        return STATUS_SUCCESS;
     RecordLength = NTFS_SECURITY_DESCRIPTOR_HEADER_SIZE + DescriptorLength;
 
     Status = MFT->GetFileRecord(_Secure, &SecureFile);
@@ -2096,6 +2187,8 @@ Volume::AssignSecurityId(
         *SecurityId = Location.SecurityId;
 
 Done:
+    if (NT_SUCCESS(Status) && *SecurityId != 0)
+        CacheSecurityDescriptor(*SecurityId, Descriptor, DescriptorLength, Hash);
     delete[] reinterpret_cast<PUCHAR>(SdhEntry);
     delete[] reinterpret_cast<PUCHAR>(SiiEntry);
     delete[] Record;
@@ -2110,9 +2203,8 @@ FileRecord::ReadSecurityDescriptor(
     _Inout_ PULONG BufferLength)
 {
     PAttribute SecurityAttribute;
-    PAttribute StandardAttribute;
-    PUCHAR StandardData;
     ULONG SecurityId;
+    NTSTATUS Status;
 
     if (!BufferLength)
         return STATUS_INVALID_PARAMETER;
@@ -2138,10 +2230,33 @@ FileRecord::ReadSecurityDescriptor(
             Buffer,
             BufferLength);
         if (NT_SUCCESS(DirectStatus) && Buffer)
-            DiskVolume->CacheRecordDescriptor(RecordNumber, Buffer, *BufferLength);
+        {
+            DiskVolume->CacheRecordDescriptor(RecordNumber,
+                                              Buffer,
+                                              *BufferLength,
+                                              SecurityAttributeStamp());
+        }
         return DirectStatus;
     }
 
+    Status = GetSecurityId(&SecurityId);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    return DiskVolume->ReadSecurityDescriptorById(
+        SecurityId,
+        Buffer,
+        BufferLength);
+}
+
+NTSTATUS
+FileRecord::GetSecurityId(
+    _Out_ PULONG SecurityId)
+{
+    PAttribute StandardAttribute;
+    PUCHAR StandardData;
+
+    *SecurityId = 0;
     StandardAttribute = GetAttribute(
         TypeStandardInformation,
         NULL);
@@ -2168,14 +2283,44 @@ FileRecord::ReadSecurityDescriptor(
 
     StandardData = reinterpret_cast<PUCHAR>(
         GetResidentDataPointer(StandardAttribute));
-    SecurityId = ReadUnalignedU32(
+    *SecurityId = ReadUnalignedU32(
         StandardData +
         FIELD_OFFSET(StandardInformationEx, SecurityId));
-    if (SecurityId == 0)
-        return STATUS_NOT_FOUND;
+    return *SecurityId ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+}
 
-    return DiskVolume->ReadSecurityDescriptorById(
-        SecurityId,
-        Buffer,
-        BufferLength);
+NTSTATUS
+FileRecord::ReadCachedSecurityDescriptor(
+    _In_opt_ PUCHAR Buffer,
+    _Inout_ PULONG BufferLength)
+{
+    ULONG SecurityId;
+    NTSTATUS Status;
+
+    if (!BufferLength)
+        return STATUS_INVALID_PARAMETER;
+
+    if (GetAttribute(TypeSecurityDescriptor, NULL))
+    {
+        if (DiskVolume->ReadCachedRecordDescriptor(RecordNumber,
+                                                   Buffer,
+                                                   BufferLength,
+                                                   &Status))
+        {
+            return Status;
+        }
+        return STATUS_RETRY;
+    }
+
+    Status = GetSecurityId(&SecurityId);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (DiskVolume->ReadCachedSecurityDescriptor(SecurityId,
+                                                 Buffer,
+                                                 BufferLength,
+                                                 &Status))
+    {
+        return Status;
+    }
+    return STATUS_RETRY;
 }

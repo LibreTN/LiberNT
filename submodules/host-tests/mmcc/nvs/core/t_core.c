@@ -483,12 +483,17 @@ TestPfn(void)
 
     {
         ULONG Writing = MiPfnTakeModified(Db);
+        KIRQL OldIrql;
 
         CHECK(Writing != MI_FRAME_INVALID && (Db->Pfn[Writing].Flags & MI_PFN_FLAG_IN_FLIGHT));
         CHECK(MiPfnReactivate(Db, Writing, Db->Pfn[Writing].PteAddress));
+        OldIrql = MiPfnLock(Db, Writing);
+        Db->Pfn[Writing].OriginalPte = MiSoftWithProtection(Db->Pfn[Writing].OriginalPte, MI_PROT_READONLY);
+        MiPfnUnlock(Db, Writing, OldIrql);
         MiPfnWriteComplete(Db, Writing, MiSoftMake(MiSoftPageFile, MI_PROT_READWRITE, 99), TRUE);
         CHECK(Db->Pfn[Writing].State == MiPageActive);
         CHECK(MiSoftKind(Db->Pfn[Writing].OriginalPte) == MiSoftPageFile);
+        CHECK(MiSoftProtection(Db->Pfn[Writing].OriginalPte) == MI_PROT_READONLY);
         MiPfnShareDecrement(Db, Writing, FALSE);
         CHECK(Db->Pfn[Writing].State == MiPageStandby);
 
@@ -570,7 +575,8 @@ TestPageTable(void)
         CHECK(MachineAccessMemory(&World.Machine, 0, Addresses[i] + 5, &Value, 1, MachineWrite, TRUE) == STATUS_SUCCESS);
         CHECK(MachineAccessMemory(&World.Machine, 0, Addresses[i] + 5, &Read, 1, MachineRead, TRUE) == STATUS_SUCCESS);
         CHECK(Read == Value && MachineFrame(&World.Machine, Frames[i])[5] == Value);
-        CHECK(MachineTouch(&World.Machine, 0, Addresses[i], MachineExecute, TRUE) == STATUS_ACCESS_VIOLATION);
+        CHECK(MachineTouch(&World.Machine, 0, Addresses[i], MachineExecute, TRUE) ==
+              (System->Arch->HasExecuteNever ? STATUS_ACCESS_VIOLATION : STATUS_SUCCESS));
 
         /* Debugger reads during bootstrap have only the architecture and the
          * loader's root frame, before an MI_ADDRESS_SPACE has been adopted. */

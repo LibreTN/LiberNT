@@ -94,19 +94,39 @@ ApicRequestGlobalInterruptLevel(
     Flags = __readeflags();
     _disable();
 
-    do
+    if (HalpX2ApicMode)
     {
-        IcrStatus.Long0 = ApicRead(APIC_ICR0);
-    } while (IcrStatus.DeliveryStatus);
-
-    /* Write the low dword last to send the interrupt */
-    ApicWrite(APIC_ICR1, Icr.Long1);
-    ApicWrite(APIC_ICR0, Icr.Long0);
-
-    do
+        /* One register, written whole, and no delivery status to wait on. */
+        Icr.Long1 = (ULONG)DestinationProcessor;
+        __writemsr(MSR_X2APIC_ICR, Icr.LongLong);
+    }
+    else
     {
-        IcrStatus.Long0 = ApicRead(APIC_ICR0);
-    } while (IcrStatus.DeliveryStatus);
+        do
+        {
+            IcrStatus.Long0 = ApicRead(APIC_ICR0);
+        } while (IcrStatus.DeliveryStatus);
+
+        /* A shorthand names the destinations itself, so the destination
+         * register is not read and writing it only costs a local APIC
+         * access. */
+        if (DestinationShortHand == APIC_DSH_Destination)
+            ApicWrite(APIC_ICR1, Icr.Long1);
+
+        /* Write the low dword last to send the interrupt */
+        ApicWrite(APIC_ICR0, Icr.Long0);
+
+        /* An interrupt is left to the local APIC to deliver: the next sender
+         * waits for the delivery status above. Startup and init hand-offs are
+         * sequenced by the caller, so those are waited for here. */
+        if (MessageType != APIC_MT_Fixed)
+        {
+            do
+            {
+                IcrStatus.Long0 = ApicRead(APIC_ICR0);
+            } while (IcrStatus.DeliveryStatus);
+        }
+    }
 
     /* Finally, restore the original interrupt state */
     if (Flags & EFLAGS_INTERRUPT_MASK)
@@ -155,10 +175,14 @@ ApicStartApplicationProcessor(
 
     KeStallExecutionProcessor(10000);
 
-    ApicRequestGlobalInterruptLevel(LapicId, 0,
-        APIC_MT_INIT, APIC_TGM_Level, APIC_DSH_Destination, 0);
+    /* Extended mode has no level de-assert; the assert above is the reset. */
+    if (!HalpX2ApicMode)
+    {
+        ApicRequestGlobalInterruptLevel(LapicId, 0,
+            APIC_MT_INIT, APIC_TGM_Level, APIC_DSH_Destination, 0);
 
-    KeStallExecutionProcessor(200);
+        KeStallExecutionProcessor(200);
+    }
 
     ApicRequestGlobalInterrupt(LapicId, StartupVector,
         APIC_MT_Startup, APIC_TGM_Edge, APIC_DSH_Destination);
@@ -186,6 +210,35 @@ HalpBroadcastIpiSpecifyVector(
     APIC_DSH DestinationShortHand = IncludeSelf ?
         APIC_DSH_AllIncludingSelf : APIC_DSH_AllExcludingSelf;
 
+    /* Extended mode names each processor: the command register carries a
+     * whole identifier there, which is what the mode is for. */
+    if (HalpX2ApicMode)
+    {
+        ULONG Self = KeGetCurrentPrcb()->Number;
+        KAFFINITY Remaining;
+        ULONG Word, Bit;
+
+        for (Word = 0; Word < KE_MAXIMUM_GROUPS; Word++)
+        {
+            Remaining = HalpActiveProcessors[Word];
+            if (!IncludeSelf && (Word == Self / HALP_SET_WORD_BITS))
+                Remaining &= ~AFFINITY_MASK(Self % HALP_SET_WORD_BITS);
+
+            while (BitScanForwardAffinity(&Bit, Remaining))
+            {
+                Remaining &= ~AFFINITY_MASK(Bit);
+
+                ApicRequestGlobalInterrupt(HalpProcessorIdentity[Word * HALP_SET_WORD_BITS + Bit].LapicId,
+                                           Vector,
+                                           APIC_MT_Fixed,
+                                           APIC_TGM_Edge,
+                                           APIC_DSH_Destination);
+            }
+        }
+
+        return;
+    }
+
     /* Request the interrupt targeted at all processors */
     ApicRequestGlobalInterrupt(0, // Ignored
                                Vector,
@@ -205,31 +258,41 @@ HalpBroadcastIpiSpecifyVector(
 VOID
 NTAPI
 HalpRequestIpiSpecifyVector(
+    _In_ ULONG Word,
     _In_ KAFFINITY TargetSet,
     _In_ UCHAR Vector)
 {
-    KAFFINITY ActiveProcessors = HalpActiveProcessors;
+    ULONG Self = KeGetCurrentPrcb()->Number;
+    KAFFINITY ActiveProcessors, SelfMember;
     KAFFINITY RemainingSet, SetMember;
     ULONG ProcessorIndex;
     ULONG LApicId;
 
+    ASSERT(Word < KE_MAXIMUM_GROUPS);
+    ActiveProcessors = HalpActiveProcessors[Word];
+    SelfMember = (Word == Self / HALP_SET_WORD_BITS) ? AFFINITY_MASK(Self % HALP_SET_WORD_BITS) : 0;
+
     /* Sanitize the target set */
     TargetSet &= ActiveProcessors;
 
-    /* Check if all processors are requested */
-    if (TargetSet == ActiveProcessors)
+    /* A shorthand names every processor there is, so it stands for this set only while one word holds them all */
+    if (!HalpProcessorsPastFirstWord)
     {
-        /* Send an IPI to all processors, including this processor */
-        HalpBroadcastIpiSpecifyVector(Vector, TRUE);
-        return;
-    }
+        /* Check if all processors are requested */
+        if (TargetSet == ActiveProcessors)
+        {
+            /* Send an IPI to all processors, including this processor */
+            HalpBroadcastIpiSpecifyVector(Vector, TRUE);
+            return;
+        }
 
-    /* Check if all processors except the current one are requested */
-    if (TargetSet == (ActiveProcessors & ~KeGetCurrentPrcb()->SetMember))
-    {
-        /* Send an IPI to all processors, excluding this processor */
-        HalpBroadcastIpiSpecifyVector(Vector, FALSE);
-        return;
+        /* Check if all processors except the current one are requested */
+        if (TargetSet == (ActiveProcessors & ~SelfMember))
+        {
+            /* Send an IPI to all processors, excluding this processor */
+            HalpBroadcastIpiSpecifyVector(Vector, FALSE);
+            return;
+        }
     }
 
     /* Loop while we have more processors */
@@ -237,9 +300,9 @@ HalpRequestIpiSpecifyVector(
     while (RemainingSet != 0)
     {
         NT_VERIFY(BitScanForwardAffinity(&ProcessorIndex, RemainingSet) != 0);
-        ASSERT(ProcessorIndex < KeNumberProcessors);
         SetMember = AFFINITY_MASK(ProcessorIndex);
         RemainingSet &= ~SetMember;
+        ProcessorIndex += Word * HALP_SET_WORD_BITS;
 
         /* Send the interrupt to the target processor */
         LApicId = HalpProcessorIdentity[ProcessorIndex].LapicId;
@@ -259,10 +322,11 @@ HalpRequestIpiSpecifyVector(
 VOID
 NTAPI
 HalpRequestIpi(
+    _In_ ULONG Word,
     _In_ KAFFINITY TargetSet)
 {
     /* Request the IPI vector */
-    HalpRequestIpiSpecifyVector(TargetSet, APIC_IPI_VECTOR);
+    HalpRequestIpiSpecifyVector(Word, TargetSet, APIC_IPI_VECTOR);
 }
 
 #ifdef _M_AMD64
@@ -276,6 +340,7 @@ HalpRequestIpi(
 VOID
 NTAPI
 HalpSendSoftwareInterrupt(
+    _In_ ULONG Word,
     _In_ KAFFINITY TargetSet,
     _In_ KIRQL Irql)
 {
@@ -297,7 +362,7 @@ HalpSendSoftwareInterrupt(
     }
 
     /* Request the IPI with the specified vector */
-    HalpRequestIpiSpecifyVector(TargetSet, Vector);
+    HalpRequestIpiSpecifyVector(Word, TargetSet, Vector);
 }
 
 /*!
@@ -308,23 +373,25 @@ HalpSendSoftwareInterrupt(
 VOID
 NTAPI
 HalpSendNMI(
+    _In_ ULONG Word,
     _In_ KAFFINITY TargetSet)
 {
+    ULONG Self = KeGetCurrentPrcb()->Number;
     KAFFINITY RemainingSet, SetMember;
     ULONG ProcessorIndex;
     ULONG LApicId;
 
     /* Make sure we do not send an NMI to ourselves */
-    ASSERT((TargetSet & KeGetCurrentPrcb()->SetMember) == 0);
+    ASSERT((Word != Self / HALP_SET_WORD_BITS) || ((TargetSet & AFFINITY_MASK(Self % HALP_SET_WORD_BITS)) == 0));
 
     /* Loop while we have more processors */
     RemainingSet = TargetSet;
     while (RemainingSet != 0)
     {
         NT_VERIFY(BitScanForwardAffinity(&ProcessorIndex, RemainingSet) != 0);
-        ASSERT(ProcessorIndex < KeNumberProcessors);
         SetMember = AFFINITY_MASK(ProcessorIndex);
         RemainingSet &= ~SetMember;
+        ProcessorIndex += Word * HALP_SET_WORD_BITS;
 
         /* Send and NMI to the target processor */
         LApicId = HalpProcessorIdentity[ProcessorIndex].LapicId;

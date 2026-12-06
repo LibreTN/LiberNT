@@ -34,13 +34,6 @@ typedef struct _SCMGR_HANDLE
 } SCMGR_HANDLE;
 
 
-typedef struct _MANAGER_HANDLE
-{
-    SCMGR_HANDLE Handle;
-    WCHAR DatabaseName[1];
-} MANAGER_HANDLE, *PMANAGER_HANDLE;
-
-
 typedef struct _NOTIFY_HANDLE
 {
     SCMGR_HANDLE Handle;
@@ -49,6 +42,15 @@ typedef struct _NOTIFY_HANDLE
     DWORD dwNotifyMask;
     PSC_RPC_NOTIFY_PARAMS_LIST pParamsList;
 } NOTIFY_HANDLE, *PNOTIFY_HANDLE;
+
+
+typedef struct _MANAGER_HANDLE
+{
+    SCMGR_HANDLE Handle;
+    LIST_ENTRY ManagerListEntry;
+    PNOTIFY_HANDLE pNotify;
+    WCHAR DatabaseName[1];
+} MANAGER_HANDLE, *PMANAGER_HANDLE;
 
 
 typedef struct _SERVICE_HANDLE
@@ -116,6 +118,7 @@ ScmServiceMapping = {SERVICE_READ,
 DWORD g_dwServiceBits = 0;
 
 static CRITICAL_SECTION ScmNotifyLock;
+static LIST_ENTRY ScmManagerHandleList = { &ScmManagerHandleList, &ScmManagerHandleList };
 CRITICAL_SECTION ScmStatusChangeLock;
 CONDITION_VARIABLE ScmStatusChanged;
 
@@ -187,6 +190,10 @@ ScmCreateManagerHandle(LPWSTR lpDatabaseName,
     Ptr->Handle.Tag = MANAGER_TAG;
 
     wcscpy(Ptr->DatabaseName, lpDatabaseName);
+
+    EnterCriticalSection(&ScmNotifyLock);
+    InsertTailList(&ScmManagerHandleList, &Ptr->ManagerListEntry);
+    LeaveCriticalSection(&ScmNotifyLock);
 
     *Handle = (SC_HANDLE)Ptr;
 
@@ -265,6 +272,8 @@ ScmReleaseNotify(PNOTIFY_HANDLE pNotify)
     CloseHandle(pNotify->hEvent);
     if (pNotify->pParamsList != NULL)
     {
+        if (pNotify->pParamsList->NotifyParamsArray[0].pStatusChangeParam2->pszServiceNames != NULL)
+            HeapFree(GetProcessHeap(), 0, pNotify->pParamsList->NotifyParamsArray[0].pStatusChangeParam2->pszServiceNames);
         HeapFree(GetProcessHeap(), 0, pNotify->pParamsList->NotifyParamsArray[0].pStatusChangeParam2);
         HeapFree(GetProcessHeap(), 0, pNotify->pParamsList);
     }
@@ -341,6 +350,74 @@ ScmNotifyServiceStatus(PSERVICE lpService)
         {
             hSvc->bStatusNotified = FALSE;
         }
+    }
+
+    LeaveCriticalSection(&ScmNotifyLock);
+}
+
+
+static VOID
+ScmNotifyServiceDatabase(LPCWSTR lpServiceName,
+                         DWORD dwEvent)
+{
+    PSC_RPC_NOTIFY_PARAMS_LIST pList;
+    PSERVICE_NOTIFY_STATUS_CHANGE_PARAMS_2 pParams;
+    PMANAGER_HANDLE hManager;
+    PNOTIFY_HANDLE pNotify;
+    PLIST_ENTRY Entry;
+    SIZE_T cchName;
+
+    ASSERT(dwEvent == SERVICE_NOTIFY_CREATED || dwEvent == SERVICE_NOTIFY_DELETED);
+    cchName = wcslen(lpServiceName);
+
+    EnterCriticalSection(&ScmNotifyLock);
+
+    for (Entry = ScmManagerHandleList.Flink;
+         Entry != &ScmManagerHandleList;
+         Entry = Entry->Flink)
+    {
+        hManager = CONTAINING_RECORD(Entry, MANAGER_HANDLE, ManagerListEntry);
+        pNotify = hManager->pNotify;
+        if (pNotify == NULL || !(pNotify->dwNotifyMask & dwEvent))
+            continue;
+
+        ASSERT(pNotify->pParamsList == NULL);
+        pList = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(SC_RPC_NOTIFY_PARAMS_LIST));
+        pParams = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(SERVICE_NOTIFY_STATUS_CHANGE_PARAMS_2));
+        if (pParams != NULL)
+            pParams->pszServiceNames = HeapAlloc(GetProcessHeap(), 0, (cchName + 2) * sizeof(WCHAR));
+        if (pList == NULL || pParams == NULL || pParams->pszServiceNames == NULL)
+        {
+            if (pParams != NULL && pParams->pszServiceNames != NULL)
+                HeapFree(GetProcessHeap(), 0, pParams->pszServiceNames);
+            if (pParams != NULL)
+                HeapFree(GetProcessHeap(), 0, pParams);
+            if (pList != NULL)
+                HeapFree(GetProcessHeap(), 0, pList);
+        }
+        else
+        {
+            if (dwEvent == SERVICE_NOTIFY_CREATED)
+            {
+                pParams->pszServiceNames[0] = L'/';
+                wcscpy(&pParams->pszServiceNames[1], lpServiceName);
+            }
+            else
+            {
+                wcscpy(pParams->pszServiceNames, lpServiceName);
+            }
+            pParams->dwNotifyMask = pNotify->dwNotifyMask;
+            pParams->dwNotificationStatus = ERROR_SUCCESS;
+            pParams->dwNotificationTriggered = dwEvent;
+            pList->cElements = 1;
+            pList->NotifyParamsArray[0].dwInfoLevel = 2;
+            pList->NotifyParamsArray[0].pStatusChangeParam2 = pParams;
+            pNotify->pParamsList = pList;
+        }
+
+        SetEvent(pNotify->hEvent);
+        ScmReleaseNotify(pNotify);
+        hManager->pNotify = NULL;
     }
 
     LeaveCriticalSection(&ScmNotifyLock);
@@ -1102,6 +1179,16 @@ RCloseServiceHandle(
     {
         DPRINT("Found manager handle\n");
 
+        EnterCriticalSection(&ScmNotifyLock);
+        RemoveEntryList(&hManager->ManagerListEntry);
+        if (hManager->pNotify != NULL)
+        {
+            SetEvent(hManager->pNotify->hEvent);
+            ScmReleaseNotify(hManager->pNotify);
+            hManager->pNotify = NULL;
+        }
+        LeaveCriticalSection(&ScmNotifyLock);
+
         /* Make sure we don't access stale memory if someone tries to use this handle again. */
         hManager->Handle.Tag = INVALID_TAG;
 
@@ -1453,6 +1540,8 @@ RDeleteService(
     lpService->bDeleted = TRUE;
 
     dwError = ScmMarkServiceForDelete(lpService);
+    if (dwError == ERROR_SUCCESS)
+        ScmNotifyServiceDatabase(lpService->lpServiceName, SERVICE_NOTIFY_DELETED);
 
 Done:
     /* Unlock the service database */
@@ -2923,6 +3012,7 @@ done:
         DPRINT("hService %p\n", hServiceHandle);
         ScmLinkServiceHandle(hServiceHandle);
         *lpServiceHandle = (SC_RPC_HANDLE)hServiceHandle;
+        ScmNotifyServiceDatabase(lpService->lpServiceName, SERVICE_NOTIFY_CREATED);
 
         if (lpdwTagId != NULL)
             *lpdwTagId = lpService->dwTag;
@@ -3327,28 +3417,32 @@ RQueryServiceConfigW(
                         &lpDependencies,
                         &dwDependenciesLength);
 
-    dwRequiredSize = sizeof(QUERY_SERVICE_CONFIGW);
+    dwRequiredSize = ALIGN_UP_BY(sizeof(QUERY_SERVICE_CONFIGW), sizeof(PVOID));
 
     if (lpImagePath != NULL)
         dwRequiredSize += (DWORD)((wcslen(lpImagePath) + 1) * sizeof(WCHAR));
     else
         dwRequiredSize += 2 * sizeof(WCHAR);
 
+    dwRequiredSize = ALIGN_UP_BY(dwRequiredSize, sizeof(PVOID));
     if ((lpService->lpGroup != NULL) && (lpService->lpGroup->lpGroupName != NULL))
         dwRequiredSize += (DWORD)((wcslen(lpService->lpGroup->lpGroupName) + 1) * sizeof(WCHAR));
     else
         dwRequiredSize += 2 * sizeof(WCHAR);
 
+    dwRequiredSize = ALIGN_UP_BY(dwRequiredSize, sizeof(PVOID));
     if (lpDependencies != NULL)
         dwRequiredSize += dwDependenciesLength * sizeof(WCHAR);
     else
         dwRequiredSize += 2 * sizeof(WCHAR);
 
+    dwRequiredSize = ALIGN_UP_BY(dwRequiredSize, sizeof(PVOID));
     if (lpServiceStartName != NULL)
         dwRequiredSize += (DWORD)((wcslen(lpServiceStartName) + 1) * sizeof(WCHAR));
     else
         dwRequiredSize += 2 * sizeof(WCHAR);
 
+    dwRequiredSize = ALIGN_UP_BY(dwRequiredSize, sizeof(PVOID));
     if (lpService->lpDisplayName != NULL)
         dwRequiredSize += (DWORD)((wcslen(lpService->lpDisplayName) + 1) * sizeof(WCHAR));
     else
@@ -3365,7 +3459,8 @@ RQueryServiceConfigW(
         lpServiceConfig->dwErrorControl = lpService->dwErrorControl;
         lpServiceConfig->dwTagId = lpService->dwTag;
 
-        lpStr = (LPWSTR)(lpServiceConfig + 1);
+        ASSERT(((ULONG_PTR)lpServiceConfig & (sizeof(PVOID) - 1)) == 0);
+        lpStr = (LPWSTR)ALIGN_UP_POINTER_BY(lpServiceConfig + 1, sizeof(PVOID));
 
         /* Append the image path */
         if (lpImagePath != NULL)
@@ -3378,7 +3473,7 @@ RQueryServiceConfigW(
         }
 
         lpServiceConfig->lpBinaryPathName = (LPWSTR)((ULONG_PTR)lpStr - (ULONG_PTR)lpServiceConfig);
-        lpStr += (wcslen(lpStr) + 1);
+        lpStr = (LPWSTR)ALIGN_UP_POINTER_BY(lpStr + wcslen(lpStr) + 1, sizeof(PVOID));
 
         /* Append the group name */
         if ((lpService->lpGroup != NULL) && (lpService->lpGroup->lpGroupName != NULL))
@@ -3391,7 +3486,7 @@ RQueryServiceConfigW(
         }
 
         lpServiceConfig->lpLoadOrderGroup = (LPWSTR)((ULONG_PTR)lpStr - (ULONG_PTR)lpServiceConfig);
-        lpStr += (wcslen(lpStr) + 1);
+        lpStr = (LPWSTR)ALIGN_UP_POINTER_BY(lpStr + wcslen(lpStr) + 1, sizeof(PVOID));
 
         /* Append Dependencies */
         if (lpDependencies != NULL)
@@ -3402,14 +3497,16 @@ RQueryServiceConfigW(
         }
         else
         {
-            *lpStr = 0;
+            lpStr[0] = 0;
+            lpStr[1] = 0;
         }
 
         lpServiceConfig->lpDependencies = (LPWSTR)((ULONG_PTR)lpStr - (ULONG_PTR)lpServiceConfig);
         if (lpDependencies != NULL)
             lpStr += dwDependenciesLength;
         else
-            lpStr += (wcslen(lpStr) + 1);
+            lpStr += 2;
+        lpStr = (LPWSTR)ALIGN_UP_POINTER_BY(lpStr, sizeof(PVOID));
 
         /* Append the service start name */
         if (lpServiceStartName != NULL)
@@ -3422,7 +3519,7 @@ RQueryServiceConfigW(
         }
 
         lpServiceConfig->lpServiceStartName = (LPWSTR)((ULONG_PTR)lpStr - (ULONG_PTR)lpServiceConfig);
-        lpStr += (wcslen(lpStr) + 1);
+        lpStr = (LPWSTR)ALIGN_UP_POINTER_BY(lpStr + wcslen(lpStr) + 1, sizeof(PVOID));
 
         /* Append the display name */
         if (lpService->lpDisplayName != NULL)
@@ -3552,6 +3649,7 @@ RStartServiceW(
         return ERROR_SERVICE_MARKED_FOR_DELETE;
 
     /* Start the service */
+    lpService->dwStartReason = SERVICE_START_REASON_DEMAND;
     dwError = ScmStartService(lpService, argc, (PCWSTR*)argv);
 
     return dwError;
@@ -4484,14 +4582,15 @@ RQueryServiceConfigA(
         }
         else
         {
-            *lpStr = 0;
+            lpStr[0] = 0;
+            lpStr[1] = 0;
         }
 
         lpServiceConfig->lpDependencies = (LPSTR)((ULONG_PTR)lpStr - (ULONG_PTR)lpServiceConfig);
         if (lpDependencies)
             lpStr += dwDependenciesLength;
         else
-            lpStr += (strlen(lpStr) + 1);
+            lpStr += 2;
 
         if (lpServiceStartName)
         {
@@ -4673,6 +4772,7 @@ RStartServiceA(
     }
 
     /* Start the service */
+    lpService->dwStartReason = SERVICE_START_REASON_DEMAND;
     dwError = ScmStartService(lpService, argc, (PCWSTR*)pVector);
 
 done:
@@ -6738,14 +6838,152 @@ Done:
 }
 
 
+typedef struct _SCM_SESSION_EVENT
+{
+    DWORD dwControl;
+    DWORD dwEventType;
+    DWORD dwEventSize;
+    BYTE Data[ANYSIZE_ARRAY];
+} SCM_SESSION_EVENT, *PSCM_SESSION_EVENT;
+
+static DWORD
+ScmSendServiceEvent(
+    _In_ PSERVICE pService,
+    _In_ DWORD dwControl,
+    _In_ DWORD dwEventType,
+    _In_ DWORD dwEventSize,
+    _In_reads_bytes_opt_(dwEventSize) LPBYTE pEventData);
+
+static BOOL
+ScmAcceptsSessionChange(
+    _In_ PSERVICE pService)
+{
+    return pService->lpImage != NULL &&
+           pService->Status.dwCurrentState == SERVICE_RUNNING &&
+           !(pService->Status.dwServiceType & SERVICE_DRIVER) &&
+           (pService->Status.dwControlsAccepted & SERVICE_ACCEPT_SESSIONCHANGE);
+}
+
+static DWORD WINAPI
+ScmSessionEventThread(
+    _In_ PVOID Context)
+{
+    PSCM_SESSION_EVENT Event = Context;
+    PLIST_ENTRY Entry;
+    PWSTR *Names;
+    DWORD Count = 0, Index;
+
+    ScmLockDatabaseShared();
+    for (Entry = ServiceListHead.Flink; Entry != &ServiceListHead; Entry = Entry->Flink)
+    {
+        if (ScmAcceptsSessionChange(CONTAINING_RECORD(Entry, SERVICE, ServiceListEntry)))
+            Count++;
+    }
+    Names = Count != 0 ? HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, Count * sizeof(PWSTR)) : NULL;
+    Index = 0;
+    for (Entry = ServiceListHead.Flink; Names != NULL && Entry != &ServiceListHead && Index < Count; Entry = Entry->Flink)
+    {
+        PSERVICE pService = CONTAINING_RECORD(Entry, SERVICE, ServiceListEntry);
+        SIZE_T Bytes;
+
+        if (!ScmAcceptsSessionChange(pService))
+            continue;
+        Bytes = (wcslen(pService->lpServiceName) + 1) * sizeof(WCHAR);
+        Names[Index] = HeapAlloc(GetProcessHeap(), 0, Bytes);
+        if (Names[Index] != NULL)
+            RtlCopyMemory(Names[Index], pService->lpServiceName, Bytes);
+        Index++;
+    }
+    ScmUnlockDatabase();
+
+    /* A start holds the control pipe lock until the service reports its status, which needs the database lock. */
+    for (Index = 0; Names != NULL && Index < Count; Index++)
+    {
+        PSERVICE pService;
+        BOOL Send;
+
+        if (Names[Index] == NULL)
+            continue;
+        ScmLockDatabaseShared();
+        pService = ScmGetServiceEntryByName(Names[Index]);
+        Send = pService != NULL && ScmAcceptsSessionChange(pService);
+        ScmUnlockDatabase();
+        if (Send)
+            ScmSendServiceEvent(pService, Event->dwControl, Event->dwEventType, Event->dwEventSize, Event->Data);
+        HeapFree(GetProcessHeap(), 0, Names[Index]);
+    }
+    if (Names != NULL)
+        HeapFree(GetProcessHeap(), 0, Names);
+    HeapFree(GetProcessHeap(), 0, Event);
+    return 0;
+}
+
+static BOOL
+ScmIsCallerLocalSystem(VOID)
+{
+    BOOL IsMember = FALSE;
+    HANDLE Token;
+    PSID SystemSid = NULL;
+    SID_IDENTIFIER_AUTHORITY NtAuthority = {SECURITY_NT_AUTHORITY};
+
+    if (RpcImpersonateClient(NULL) != RPC_S_OK)
+        return FALSE;
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &Token))
+    {
+        RpcRevertToSelf();
+        return FALSE;
+    }
+    RpcRevertToSelf();
+    if (AllocateAndInitializeSid(&NtAuthority, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &SystemSid))
+    {
+        if (!CheckTokenMembership(Token, SystemSid, &IsMember))
+            IsMember = FALSE;
+        FreeSid(SystemSid);
+    }
+    CloseHandle(Token);
+    return IsMember;
+}
+
 /* Function 43 */
 DWORD
 WINAPI
 RSendTSMessage(
-    handle_t BindingHandle)  /* FIXME */
+    SVCCTL_HANDLEW lpMachineName,
+    DWORD dwControl,
+    DWORD dwEventType,
+    DWORD dwEventSize,
+    LPBYTE pEventData)
 {
-    UNIMPLEMENTED;
-    return ERROR_CALL_NOT_IMPLEMENTED;
+    PSCM_SESSION_EVENT Event;
+    HANDLE Thread;
+
+    DPRINT("RSendTSMessage(%S %lu %lu %lu %p)\n", lpMachineName, dwControl, dwEventType, dwEventSize, pEventData);
+
+    if (lpMachineName != NULL && *lpMachineName != UNICODE_NULL)
+        return ERROR_INVALID_PARAMETER;
+    if (dwControl != SERVICE_CONTROL_SESSIONCHANGE)
+        return ERROR_INVALID_SERVICE_CONTROL;
+    if (!ScmIsCallerLocalSystem())
+        return ERROR_ACCESS_DENIED;
+
+    Event = HeapAlloc(GetProcessHeap(), 0, FIELD_OFFSET(SCM_SESSION_EVENT, Data[dwEventSize]));
+    if (Event == NULL)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    Event->dwControl = dwControl;
+    Event->dwEventType = dwEventType;
+    Event->dwEventSize = dwEventSize;
+    if (dwEventSize != 0)
+        RtlCopyMemory(Event->Data, pEventData, dwEventSize);
+
+    /* Session notifications are asynchronous: a slow service must not hold up the session. */
+    Thread = CreateThread(NULL, 0, ScmSessionEventThread, Event, 0, NULL);
+    if (Thread == NULL)
+    {
+        HeapFree(GetProcessHeap(), 0, Event);
+        return GetLastError();
+    }
+    CloseHandle(Thread);
+    return ERROR_SUCCESS;
 }
 
 
@@ -6856,6 +7094,7 @@ RNotifyServiceStatusChange(
     PBOOL pfCreateRemoteQueue,
     LPSC_NOTIFY_RPC_HANDLE phNotify)
 {
+    PMANAGER_HANDLE hManager;
     PSERVICE_HANDLE hSvc;
     PSERVICE lpService;
     PNOTIFY_HANDLE pNotify;
@@ -6866,10 +7105,49 @@ RNotifyServiceStatusChange(
     if (ScmShutdown)
         return ERROR_SHUTDOWN_IN_PROGRESS;
 
-    if (ScmGetServiceManagerFromHandle(hService) != NULL)
+    hManager = ScmGetServiceManagerFromHandle(hService);
+    if (hManager != NULL)
     {
-        UNIMPLEMENTED;
-        return ERROR_CALL_NOT_IMPLEMENTED;
+        if (!RtlAreAllAccessesGranted(hManager->Handle.DesiredAccess,
+                                      SC_MANAGER_ENUMERATE_SERVICE))
+            return ERROR_ACCESS_DENIED;
+
+        if (NotifyParams.dwInfoLevel != 2 || NotifyParams.pStatusChangeParam2 == NULL)
+            return ERROR_INVALID_LEVEL;
+
+        dwMask = NotifyParams.pStatusChangeParam2->dwNotifyMask;
+        if (dwMask == 0 || (dwMask & ~(SERVICE_NOTIFY_CREATED | SERVICE_NOTIFY_DELETED)))
+            return ERROR_INVALID_PARAMETER;
+
+        pNotify = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(NOTIFY_HANDLE));
+        if (pNotify == NULL)
+            return ERROR_NOT_ENOUGH_MEMORY;
+
+        pNotify->hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (pNotify->hEvent == NULL)
+        {
+            HeapFree(GetProcessHeap(), 0, pNotify);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+
+        pNotify->Handle.Tag = NOTIFY_TAG;
+        pNotify->RefCount = 1;
+        pNotify->dwNotifyMask = dwMask;
+
+        EnterCriticalSection(&ScmNotifyLock);
+        if (hManager->pNotify != NULL)
+        {
+            LeaveCriticalSection(&ScmNotifyLock);
+            ScmReleaseNotify(pNotify);
+            return ERROR_ALREADY_REGISTERED;
+        }
+        InterlockedIncrement(&pNotify->RefCount);
+        hManager->pNotify = pNotify;
+        LeaveCriticalSection(&ScmNotifyLock);
+
+        *pfCreateRemoteQueue = FALSE;
+        *phNotify = (SC_NOTIFY_RPC_HANDLE)pNotify;
+        return ERROR_SUCCESS;
     }
 
     hSvc = ScmGetServiceFromHandle(hService);
@@ -7167,12 +7445,8 @@ RI_ScSendPnPMessage(
     _In_ DWORD dwEventSize,
     _In_ LPBYTE pEventData)
 {
-    PSCM_CONTROL_PACKET ControlPacket;
-    DWORD PacketSize;
     PSERVICE pService;
-    ULONG_PTR Ptr;
     DWORD dwControlsAccepted, dwCurrentState;
-    DWORD dwError = ERROR_SUCCESS;
 
     DPRINT("RI_ScSendPnPMessage(%lu %lx %lu %lu %p)\n",
            hServiceStatus, dwControl, dwEventType, dwEventSize, pEventData);
@@ -7222,6 +7496,23 @@ RI_ScSendPnPMessage(
         default:
             return ERROR_INVALID_SERVICE_CONTROL;
     }
+
+    return ScmSendServiceEvent(pService, dwControl, dwEventType, dwEventSize, pEventData);
+}
+
+
+static DWORD
+ScmSendServiceEvent(
+    _In_ PSERVICE pService,
+    _In_ DWORD dwControl,
+    _In_ DWORD dwEventType,
+    _In_ DWORD dwEventSize,
+    _In_reads_bytes_opt_(dwEventSize) LPBYTE pEventData)
+{
+    PSCM_CONTROL_PACKET ControlPacket;
+    DWORD PacketSize;
+    ULONG_PTR Ptr;
+    DWORD dwError;
 
     /* Calculate the total size of the control packet:
      * initial structure, event type, event data and service name */

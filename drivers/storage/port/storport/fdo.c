@@ -79,6 +79,32 @@ PortFdoConnectMessageInterrupts(
 
     if (Parameters.Version == CONNECT_MESSAGE_BASED)
     {
+        PIO_INTERRUPT_MESSAGE_INFO Info = DeviceExtension->MessageInfo;
+        PULONG Order;
+        ULONG Index;
+        ULONG Slot;
+
+        ASSERT(Info != NULL && Info->MessageCount != 0);
+        ASSERT(DeviceExtension->MessageLockOrder == NULL);
+        Order = ExAllocatePoolWithTag(NonPagedPoolNx, Info->MessageCount * sizeof(ULONG), TAG_MESSAGE_ORDER);
+        if (Order == NULL)
+        {
+            IO_DISCONNECT_INTERRUPT_PARAMETERS Disconnect;
+
+            RtlZeroMemory(&Disconnect, sizeof(Disconnect));
+            Disconnect.Version = CONNECT_MESSAGE_BASED;
+            Disconnect.ConnectionContext.InterruptMessageTable = Info;
+            IoDisconnectInterruptEx(&Disconnect);
+            DeviceExtension->MessageInfo = NULL;
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        for (Index = 0; Index < Info->MessageCount; Index++)
+        {
+            for (Slot = Index; Slot != 0 && Info->MessageInfo[Order[Slot - 1]].Irql > Info->MessageInfo[Index].Irql; Slot--)
+                Order[Slot] = Order[Slot - 1];
+            Order[Slot] = Index;
+        }
+        DeviceExtension->MessageLockOrder = Order;
         DeviceExtension->InterruptIrql = DeviceExtension->MessageInfo->UnifiedIrql;
         DPRINT1("Storport: %lu message interrupts connected\n", DeviceExtension->MessageInfo->MessageCount);
     }
@@ -920,6 +946,7 @@ PortFdoScanBus(
         {
             DPRINT("  Scanning target %ld:%ld\n", Bus, Target);
 
+            /* TODO: probe a known target again and stop reporting it once it is gone (a surprise-removed disk stays) */
             if (PortFdoHasTarget(DeviceExtension, Bus, Target))
                 continue;
 
@@ -1099,6 +1126,9 @@ PortFdoDisconnectInterrupt(
         Parameters.ConnectionContext.InterruptMessageTable = DeviceExtension->MessageInfo;
         IoDisconnectInterruptEx(&Parameters);
         DeviceExtension->MessageInfo = NULL;
+        if (DeviceExtension->MessageLockOrder != NULL)
+            ExFreePoolWithTag(DeviceExtension->MessageLockOrder, TAG_MESSAGE_ORDER);
+        DeviceExtension->MessageLockOrder = NULL;
     }
     else if (DeviceExtension->Interrupt != NULL)
     {
@@ -1149,6 +1179,8 @@ PortFdoReleaseHardware(
     PMAPPED_ADDRESS Mapping;
 
     KeCancelTimer(&DeviceExtension->MiniportTimer);
+    /* The cancel does not wait for a timer DPC already running on another processor */
+    KeFlushQueuedDpcs();
 
     while ((Mapping = DeviceExtension->MappedAddressList) != NULL)
     {
@@ -1304,6 +1336,27 @@ PortFdoCountRequestLocked(
 
 
 static
+ULONGLONG
+PortFdoRequestHeldUntilLocked(
+    _In_ PFDO_DEVICE_EXTENSION DeviceExtension,
+    _In_ PIRP Irp)
+{
+    PPDO_DEVICE_EXTENSION PdoExtension = PortFdoRequestUnit(Irp);
+    PPORT_LU_ENTRY LuEntry;
+    ULONGLONG Until = (ULONGLONG)ReadAcquire64(&DeviceExtension->PausedUntil);
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+    if (PdoExtension == NULL)
+        return Until;
+    Until = max(Until, PdoExtension->BusyUntil);
+    LuEntry = ReadPointerAcquire((PVOID volatile *)&PdoExtension->LuEntry);
+    if (LuEntry != NULL)
+        Until = max(Until, (ULONGLONG)ReadAcquire64(&LuEntry->PausedUntil));
+    return Until;
+}
+
+
+static
 BOOLEAN
 PortFdoRequestBlockedLocked(
     _In_ PFDO_DEVICE_EXTENSION DeviceExtension,
@@ -1312,11 +1365,14 @@ PortFdoRequestBlockedLocked(
     PSCSI_REQUEST_BLOCK Srb = IoGetCurrentIrpStackLocation(Irp)->Parameters.Scsi.Srb;
     PPDO_DEVICE_EXTENSION PdoExtension = PortFdoRequestUnit(Irp);
 
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
     if (DeviceExtension->HoldRequests || DeviceExtension->BusyCompletions > 0)
+        return TRUE;
+    if (PortFdoRequestHeldUntilLocked(DeviceExtension, Irp) > KeQueryInterruptTime())
         return TRUE;
     if ((PdoExtension != NULL) &&
         ((PdoExtension->BusyCompletions > 0) ||
-         ((PdoExtension->BusyUntil != 0) && (KeQueryInterruptTime() < PdoExtension->BusyUntil)) ||
          ((PdoExtension->UntaggedRequests > 0) && PortFdoRequestUntagged(Irp))))
     {
         return TRUE;
@@ -1341,6 +1397,7 @@ PortFdoStartRequest(
 {
     KIRQL OldIrql;
     BOOLEAN Started = TRUE;
+    BOOLEAN Timed = FALSE;
 
     KeAcquireSpinLock(&DeviceExtension->RequestHoldLock, &OldIrql);
     if (!PortRequest && PortFdoRequestBlockedLocked(DeviceExtension, Irp))
@@ -1348,12 +1405,15 @@ PortFdoStartRequest(
         IoMarkIrpPending(Irp);
         InsertTailList(&DeviceExtension->HeldRequests, &Irp->Tail.Overlay.ListEntry);
         Started = FALSE;
+        Timed = PortFdoRequestHeldUntilLocked(DeviceExtension, Irp) > KeQueryInterruptTime();
     }
     else
     {
         PortFdoCountRequestLocked(DeviceExtension, Irp, 1);
     }
     KeReleaseSpinLock(&DeviceExtension->RequestHoldLock, OldIrql);
+    if (Timed)
+        KeInsertQueueDpc(&DeviceExtension->RequestRestartDpc, NULL, NULL);
     return Started;
 }
 
@@ -1396,6 +1456,8 @@ PortFdoBusChangeDpc(
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
 
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
     IoInvalidateDeviceRelations(DeviceExtension->PhysicalDevice, BusRelations);
 }
 
@@ -1420,6 +1482,8 @@ PortFdoRestartRequestsDpc(
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
 
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
     for (;;)
     {
         Irp = NULL;
@@ -1434,10 +1498,10 @@ PortFdoRestartRequestsDpc(
 
             if (PortFdoRequestBlockedLocked(DeviceExtension, Held))
             {
-                PPDO_DEVICE_EXTENSION Unit = PortFdoRequestUnit(Held);
+                ULONGLONG Until = PortFdoRequestHeldUntilLocked(DeviceExtension, Held);
 
-                if ((Unit != NULL) && (Unit->BusyUntil > Now) && ((RetryAt == 0) || (Unit->BusyUntil < RetryAt)))
-                    RetryAt = Unit->BusyUntil;
+                if ((Until > Now) && ((RetryAt == 0) || (Until < RetryAt)))
+                    RetryAt = Until;
                 continue;
             }
             RemoveEntryList(Entry);
@@ -1448,7 +1512,7 @@ PortFdoRestartRequestsDpc(
         KeReleaseSpinLockFromDpcLevel(&DeviceExtension->RequestHoldLock);
         if (Irp == NULL)
         {
-            /* A unit still busy is looked at again once its busy time is over: nothing else would restart it */
+            /* A unit still busy or paused is looked at again once that time is over: nothing else would restart it */
             if (RetryAt != 0)
             {
                 DueTime.QuadPart = -(LONGLONG)(RetryAt - Now);
@@ -1760,6 +1824,8 @@ PortFdoBusyRetryDpc(
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
 
+
+    ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
     KeInsertQueueDpc(&DeviceExtension->RequestRestartDpc, NULL, NULL);
 }
 
@@ -1939,6 +2005,7 @@ PortFdoResetBus(
     KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
     ExAcquireSpinLockExclusiveAtDpcLevel(&DeviceExtension->ChannelLock);
     PortAcquireSpinLock(DeviceExtension, StartIoLock, NULL, &LockHandle);
+    /* FIXME: a half-duplex miniport's HwResetBus must also run under the interrupt lock */
     Result = DeviceExtension->Miniport.InitData->HwResetBus(
         &DeviceExtension->Miniport.MiniportExtension->HwDeviceExtension, DeviceExtension->ResetPathId);
     PortReleaseSpinLock(DeviceExtension, &LockHandle);
@@ -2361,6 +2428,7 @@ PortFdoRemoveDevice(
     _In_ PIRP Irp)
 {
     PDEVICE_OBJECT LowerDevice = DeviceExtension->LowerDevice;
+    PVOID RegistryBuffer;
     NTSTATUS Status;
 
     PortFdoHoldRequests(DeviceExtension, DeviceExtension->PnpState != dsSurpriseRemoved);
@@ -2370,6 +2438,9 @@ PortFdoRemoveDevice(
     DeviceExtension->PnpState = dsRemoved;
     PortFdoReleaseRequests(DeviceExtension, STATUS_NO_SUCH_DEVICE);
     PortFdoReleaseAdapter(DeviceExtension);
+    RegistryBuffer = InterlockedExchangePointer(&DeviceExtension->RegistryBuffer, NULL);
+    if (RegistryBuffer != NULL)
+        ExFreePoolWithTag(RegistryBuffer, TAG_REGISTRY_BUFFER);
 
     Irp->IoStatus.Status = STATUS_SUCCESS;
     IoSkipCurrentIrpStackLocation(Irp);
@@ -2385,6 +2456,7 @@ PortFdoRemoveDevice(
     ASSERT(ExQueryDepthSList(&DeviceExtension->CompleteRequestsPending) == 0);
     ExFreePoolWithTag(DeviceExtension->CompleteRequestsPool, TAG_RESET_REQUEST);
     IoFreeWorkItem(DeviceExtension->ResetWorkItem);
+    PortFreeLuEntries(DeviceExtension);
     IoDeleteDevice(DeviceExtension->Device);
     return Status;
 }

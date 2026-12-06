@@ -9,6 +9,27 @@
  */
 
 #include "afd.h"
+#include <tdiinfo.h>
+
+NTSTATUS
+AfdApplyDatagramReceiveWindow(PAFD_FCB FCB)
+{
+    static const UNICODE_STRING Udp = RTL_CONSTANT_STRING(L"\\Device\\Udp");
+    static const UNICODE_STRING Udp6 = RTL_CONSTANT_STRING(L"\\Device\\Udp6");
+    NTSTATUS Status;
+
+    if (!FCB->AddressFile.Object ||
+        (!RtlEqualUnicodeString(&FCB->TdiDeviceName, &Udp, TRUE) &&
+         !RtlEqualUnicodeString(&FCB->TdiDeviceName, &Udp6, TRUE)))
+        return STATUS_SUCCESS;
+    Status = TdiSetInformationEx(FCB->AddressFile.Object, CL_TL_ENTITY, 0, INFO_CLASS_PROTOCOL,
+                                 INFO_TYPE_ADDRESS_OBJECT, AO_OPTION_UDP_RECEIVE_WINDOW,
+                                 &FCB->Recv.Size, sizeof(FCB->Recv.Size));
+    if (Status == STATUS_INVALID_PARAMETER || Status == STATUS_INVALID_DEVICE_REQUEST ||
+        Status == STATUS_NOT_IMPLEMENTED || Status == STATUS_NOT_SUPPORTED)
+        return STATUS_SUCCESS;
+    return Status;
+}
 
 BOOLEAN
 AfdTryApplyPendingReceiveWindow(PAFD_FCB FCB)
@@ -170,6 +191,8 @@ AfdSetInfo( PDEVICE_OBJECT DeviceObject, PIRP Irp,
                         if (InfoReq->Information.Ulong > 0 && InfoReq->Information.Ulong < 0xFFFF)
                             FCB->ReportedReceiveWindowSize = InfoReq->Information.Ulong;
                         Status = AfdRearmDatagram(FCB);
+                        if (NT_SUCCESS(Status))
+                            Status = AfdApplyDatagramReceiveWindow(FCB);
                         if (!NT_SUCCESS(Status))
                         {
                             FCB->Recv.Size = PreviousSize;
@@ -412,8 +435,7 @@ AfdGetPeerName( PDEVICE_OBJECT DeviceObject, PIRP Irp,
 
     if (IrpSp->Parameters.DeviceIoControl.OutputBufferLength >= TaLengthOfTransportAddress(FCB->RemoteAddress))
     {
-        RtlCopyMemory(Irp->UserBuffer, FCB->RemoteAddress, TaLengthOfTransportAddress(FCB->RemoteAddress));
-        Status = STATUS_SUCCESS;
+        Status = AfdCopyToUserBuffer(Irp, FCB->RemoteAddress, TaLengthOfTransportAddress(FCB->RemoteAddress));
     }
     else
     {
@@ -422,4 +444,61 @@ AfdGetPeerName( PDEVICE_OBJECT DeviceObject, PIRP Irp,
     }
 
     return UnlockAndMaybeComplete( FCB, Status, Irp, 0 );
+}
+
+NTSTATUS
+AfdApplyQosMarking(PAFD_FCB FCB)
+{
+    ULONG Dscp = FCB->QosDscp;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    ASSERT(FCB->Mutex.OwnerThread == KeGetCurrentThread());
+    ASSERT(Dscp == QOS_MARK_UNMARKED || Dscp <= QOS_MARK_DSCP_LAST);
+
+    if (FCB->AddressFile.Object)
+    {
+        Status = TdiSetInformationEx(FCB->AddressFile.Object, CL_TL_ENTITY, 0, INFO_CLASS_PROTOCOL,
+                                     INFO_TYPE_ADDRESS_OBJECT, AO_OPTION_QOS_DSCP, &Dscp, sizeof(Dscp));
+    }
+    if (NT_SUCCESS(Status) && FCB->Connection.Object)
+    {
+        Status = TdiSetInformationEx(FCB->Connection.Object, CO_TL_ENTITY, 0, INFO_CLASS_PROTOCOL,
+                                     INFO_TYPE_CONNECTION, TCP_SOCKET_QOS_DSCP, &Dscp, sizeof(Dscp));
+    }
+    return Status;
+}
+
+NTSTATUS NTAPI
+AfdSetQosDscp(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp)
+{
+    PAFD_FCB FCB = IrpSp->FileObject->FsContext;
+    NTSTATUS Status;
+    ULONG Dscp;
+
+    UNREFERENCED_PARAMETER(DeviceObject);
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    ASSERT(Irp->RequestorMode == KernelMode);
+    ASSERT(IrpSp->MajorFunction == IRP_MJ_INTERNAL_DEVICE_CONTROL);
+
+    if (!FCB || IrpSp->Parameters.DeviceIoControl.InputBufferLength != sizeof(ULONG))
+    {
+        Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_INVALID_PARAMETER;
+    }
+    Dscp = *(PULONG)Irp->AssociatedIrp.SystemBuffer;
+    if (Dscp != QOS_MARK_UNMARKED && Dscp > QOS_MARK_DSCP_LAST)
+    {
+        Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (!SocketAcquireStateLock(FCB))
+        return LostSocket(Irp);
+
+    FCB->QosDscp = Dscp;
+    Status = AfdApplyQosMarking(FCB);
+    return UnlockAndMaybeComplete(FCB, Status, Irp, 0);
 }

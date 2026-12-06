@@ -32,7 +32,6 @@ typedef struct _CM_CALLBACK_ENTRY
     PVOID Context;
     PVOID Driver;
     EX_RUNDOWN_REF Rundown;
-    PUNICODE_STRING LastName;
     BOOLEAN Legacy;
 } CM_CALLBACK_ENTRY, *PCM_CALLBACK_ENTRY;
 
@@ -62,6 +61,7 @@ typedef struct _CM_CALLBACK_OBJECT_CONTEXT
     struct _CM_KEY_BODY *KeyBody;
     ULONGLONG Cookie;
     PVOID Context;
+    PUNICODE_STRING Name;
 } CM_CALLBACK_OBJECT_CONTEXT, *PCM_CALLBACK_OBJECT_CONTEXT;
 
 extern LIST_ENTRY CmpContextListHead;
@@ -95,19 +95,18 @@ VOID NTAPI InitializeKCBKeyBodyList(_Inout_ PCM_KEY_CONTROL_BLOCK Kcb);
 
 /* cmdelayclose.c */
 extern LIST_ENTRY CmpDelayedCloseListHead;
-extern ULONG CmpDelayedCloseElements;
 extern ULONG CmpDelayCloseIntervalInSeconds;
 extern KTIMER CmpDelayCloseTimer;
 extern KDPC CmpDelayCloseDpc;
 extern WORK_QUEUE_ITEM CmpDelayCloseWorkItem;
-extern BOOLEAN CmpDelayCloseWorkItemActive;
+extern LONG CmpDelayCloseWorkItemActive;
 extern LIST_ENTRY CmpDelayDerefKCBListHead;
 extern KGUARDED_MUTEX CmpDelayDerefKCBLock;
 extern ULONG CmpDelayDerefKCBIntervalInSeconds;
 extern KTIMER CmpDelayDerefKCBTimer;
 extern KDPC CmpDelayDerefKCBDpc;
 extern WORK_QUEUE_ITEM CmpDelayDerefKCBWorkItem;
-extern BOOLEAN CmpDelayDerefKCBWorkItemActive;
+extern LONG CmpDelayDerefKCBWorkItemActive;
 
 VOID NTAPI CmpDelayCloseWorker(_In_ PVOID Parameter);
 VOID NTAPI CmpDelayDerefKCBWorker(_In_ PVOID Parameter);
@@ -299,6 +298,7 @@ CmpAssignSecurityToKcb(
 
 /* cmhivemgr.c */
 NTSTATUS NTAPI CmpFlushHiveToDisk(_In_ PCMHIVE Hive, _In_ BOOLEAN Force);
+NTSTATUS NTAPI CmpLazyFlushHive(_In_ PCMHIVE Hive);
 HCELL_INDEX NTAPI CmpHiveSecurityAnchor(_In_ PHHIVE Hive);
 
 /* cmhiveload.c */
@@ -322,7 +322,7 @@ NTSTATUS NTAPI CmpReplaceHiveFile(_In_ PCMHIVE Hive,
 CODE_SEG("INIT") VOID NTAPI CmpLoadHiveThread(_In_ PVOID StartContext);
 
 /* cmflusher.c */
-extern BOOLEAN CmpLazyFlushPending;
+extern LONG CmpLazyFlushPending;
 extern ULONG CmpLazyFlushCount;
 extern KTIMER CmpLazyFlushTimer;
 extern KDPC CmpLazyFlushDpc;

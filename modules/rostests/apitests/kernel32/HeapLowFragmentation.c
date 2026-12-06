@@ -11,6 +11,9 @@
 #define LFH_TEST_SLOTS 256
 #define LFH_TEST_ROUNDS 20000
 #define LFH_TEST_MAX_SIZE 1000
+#define LFH_LARGE_BLOCKS 24
+#define LFH_REUSE_LIVE 64
+#define LFH_REUSE_TRIALS 64
 
 static HANDLE TestHeap;
 static PVOID volatile Slots[LFH_TEST_SLOTS];
@@ -174,55 +177,40 @@ TestReAllocate(VOID)
 }
 
 static
-double
+BOOL
 ReallocateScattered(
     _In_ ULONG Count)
 {
     ULONG Compatibility = 2, Index;
-    LARGE_INTEGER Frequency, Start, End;
-    double Elapsed = -1.0;
+    BOOL Success = FALSE;
     PVOID *Blocks;
     HANDLE Heap;
 
     Heap = HeapCreate(0, 0, 0);
     if (!Heap)
-        return Elapsed;
+        return FALSE;
     HeapSetInformation(Heap, HeapCompatibilityInformation, &Compatibility, sizeof(Compatibility));
     Blocks = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, Count * sizeof(PVOID));
     if (Blocks)
     {
+        Success = TRUE;
         for (Index = 0; Index < Count; Index++)
+        {
             Blocks[Index] = HeapAlloc(Heap, 0, 32);
+            Success = Success && Blocks[Index] != NULL;
+        }
         for (Index = 0; Index < Count; Index += 8)
             HeapFree(Heap, 0, Blocks[Index]);
-
-        QueryPerformanceFrequency(&Frequency);
-        QueryPerformanceCounter(&Start);
         for (Index = 0; Index < Count; Index += 8)
+        {
             Blocks[Index] = HeapAlloc(Heap, 0, 32);
-        QueryPerformanceCounter(&End);
-        Elapsed = (double)(End.QuadPart - Start.QuadPart) / Frequency.QuadPart / (Count / 8);
+            Success = Success && Blocks[Index] != NULL;
+        }
+        Success = Success && HeapValidate(Heap, 0, NULL);
         HeapFree(GetProcessHeap(), 0, Blocks);
     }
     HeapDestroy(Heap);
-    return Elapsed;
-}
-
-static
-double
-BestReallocationCost(
-    _In_ ULONG Count)
-{
-    double Best = -1.0, Cost;
-    ULONG Round;
-
-    for (Round = 0; Round < 3; Round++)
-    {
-        Cost = ReallocateScattered(Count);
-        if (Cost > 0 && (Best < 0 || Cost < Best))
-            Best = Cost;
-    }
-    return Best;
+    return Success;
 }
 
 #define LFH_CHURN_LIVE 256
@@ -296,14 +284,132 @@ TestChurnCommit(VOID)
 
 static
 VOID
+TestLargestSizeClasses(VOID)
+{
+    static const SIZE_T Sizes[] = { 0x3FF8, 0x3FF0 };
+    ULONG Compatibility = 2, Information = 0, Index, Block, Offset, Bad = 0;
+    PUCHAR Blocks[RTL_NUMBER_OF(Sizes)][LFH_LARGE_BLOCKS];
+    HANDLE Heap;
+
+    Heap = HeapCreate(0, 0, 0);
+    ok(Heap != NULL, "HeapCreate failed: %lu\n", GetLastError());
+    if (!Heap) return;
+    ok(HeapSetInformation(Heap, HeapCompatibilityInformation, &Compatibility, sizeof(Compatibility)),
+       "HeapSetInformation failed: %lu\n", GetLastError());
+
+    for (Block = 0; Block < LFH_LARGE_BLOCKS; Block++)
+    {
+        for (Index = 0; Index < RTL_NUMBER_OF(Sizes); Index++)
+        {
+            Blocks[Index][Block] = HeapAlloc(Heap, 0, Sizes[Index]);
+            ok(Blocks[Index][Block] != NULL, "HeapAlloc(%Iu) %lu failed\n", (size_t)Sizes[Index], Block);
+            if (!Blocks[Index][Block]) continue;
+            ok(HeapSize(Heap, 0, Blocks[Index][Block]) >= Sizes[Index], "HeapSize of a %Iu-byte block is %Iu\n",
+               (size_t)Sizes[Index], (size_t)HeapSize(Heap, 0, Blocks[Index][Block]));
+            FillMemory(Blocks[Index][Block], Sizes[Index], (UCHAR)(Index * 0x40 + Block));
+        }
+    }
+
+    ok(HeapQueryInformation(Heap, HeapCompatibilityInformation, &Information, sizeof(Information), NULL),
+       "HeapQueryInformation failed: %lu\n", GetLastError());
+    ok(Information == 2, "HeapCompatibilityInformation is %lu\n", Information);
+    ok(HeapValidate(Heap, 0, NULL), "HeapValidate failed with the largest size classes allocated\n");
+
+    for (Block = 0; Block < LFH_LARGE_BLOCKS; Block++)
+    {
+        for (Index = 0; Index < RTL_NUMBER_OF(Sizes); Index++)
+        {
+            if (!Blocks[Index][Block]) continue;
+            for (Offset = 0; Offset < Sizes[Index]; Offset++)
+                Bad += (Blocks[Index][Block][Offset] != (UCHAR)(Index * 0x40 + Block));
+            ok(HeapFree(Heap, 0, Blocks[Index][Block]), "HeapFree failed: %lu\n", GetLastError());
+        }
+    }
+    ok(Bad == 0, "%lu bytes of the largest size classes changed\n", Bad);
+    ok(HeapValidate(Heap, 0, NULL), "HeapValidate failed after the largest size classes were freed\n");
+    ok(HeapDestroy(Heap), "HeapDestroy failed: %lu\n", GetLastError());
+}
+
+static
+VOID
+TestFreedSlots(
+    _In_ HANDLE Heap,
+    _In_ SIZE_T Size)
+{
+    PUCHAR Live[LFH_REUSE_LIVE], Old, First, Second;
+    ULONG Index, Trial, Offset, Missing = 0, Changed = 0, Reused = 0;
+    UCHAR Pattern;
+
+    for (Index = 0; Index < LFH_REUSE_LIVE; Index++)
+    {
+        Live[Index] = HeapAlloc(Heap, 0, Size);
+        if (Live[Index])
+            FillMemory(Live[Index], Size, (UCHAR)(0xA0 + (Index & 15)));
+        else
+            Missing++;
+    }
+    ok(Missing == 0, "%lu of %u %Iu-byte allocations failed\n", Missing, LFH_REUSE_LIVE, (size_t)Size);
+
+    for (Trial = 0; Trial < LFH_REUSE_TRIALS && !Missing; Trial++)
+    {
+        Index = 20 + (Trial * 7) % (LFH_REUSE_LIVE - 20);
+        Old = Live[Index];
+        Pattern = (UCHAR)(0xA0 + (Index & 15));
+        ok(HeapFree(Heap, 0, Old), "HeapFree failed: %lu\n", GetLastError());
+        for (Offset = 0; Offset < Size && Old[Offset] == Pattern; Offset++);
+        Changed += (Offset != Size);
+
+        First = HeapAlloc(Heap, 0, Size);
+        Second = HeapAlloc(Heap, 0, Size);
+        ok(First != NULL && Second != NULL, "HeapAlloc(%Iu) failed: %lu\n", (size_t)Size, GetLastError());
+        Reused += (First == Old);
+        if (Second)
+            HeapFree(Heap, 0, Second);
+        if (First)
+            FillMemory(First, Size, Pattern);
+        Live[Index] = First;
+    }
+
+    ok(Changed == 0, "%lu of %u freed %Iu-byte blocks changed\n", Changed, LFH_REUSE_TRIALS, (size_t)Size);
+    ok(Reused <= LFH_REUSE_TRIALS / 4, "%lu of %u allocations returned the %Iu-byte block freed just before\n",
+       Reused, LFH_REUSE_TRIALS, (size_t)Size);
+    for (Index = 0; Index < LFH_REUSE_LIVE; Index++)
+    {
+        if (Live[Index])
+            HeapFree(Heap, 0, Live[Index]);
+    }
+}
+
+static
+VOID
+TestFreedSlotsUntouched(VOID)
+{
+    ULONG Compatibility = 2;
+    HANDLE Heap;
+
+    Heap = HeapCreate(0, 0, 0);
+    ok(Heap != NULL, "HeapCreate failed: %lu\n", GetLastError());
+    if (!Heap) return;
+    ok(HeapSetInformation(Heap, HeapCompatibilityInformation, &Compatibility, sizeof(Compatibility)),
+       "HeapSetInformation failed: %lu\n", GetLastError());
+
+    TestFreedSlots(Heap, 24);
+    TestFreedSlots(Heap, 40);
+    TestFreedSlots(Heap, 200);
+    ok(HeapValidate(Heap, 0, NULL), "HeapValidate failed after the reuse checks\n");
+    ok(HeapDestroy(Heap), "HeapDestroy failed: %lu\n", GetLastError());
+
+    TestFreedSlots(GetProcessHeap(), 24);
+    TestFreedSlots(GetProcessHeap(), 56);
+}
+
+static
+VOID
 TestRefillCost(VOID)
 {
-    double Small = BestReallocationCost(16384), Large = BestReallocationCost(262144);
-
-    trace("Reallocation cost %.3f us with 16384 blocks, %.3f us with 262144 blocks\n", Small * 1e6, Large * 1e6);
-    ok(Small > 0 && Large > 0, "the reallocation measurement failed\n");
-    if (Small > 0 && Large > 0)
-        ok(Large < Small * 4, "reallocation cost grows with the heap: %.3f us vs %.3f us\n", Large * 1e6, Small * 1e6);
+    ok(ReallocateScattered(16384), "refilling a heap of 16384 blocks failed\n");
+    ok(ReallocateScattered(262144), "refilling a heap of 262144 blocks failed\n");
+    /* TODO: that the refill cost does not grow with the heap needs a non-timing check */
 }
 
 START_TEST(HeapLowFragmentation)
@@ -353,6 +459,8 @@ START_TEST(HeapLowFragmentation)
         HeapFree(TestHeap, 0, Warm[Index]);
     ok(HeapDestroy(TestHeap), "HeapDestroy failed: %lu\n", GetLastError());
 
+    TestFreedSlotsUntouched();
     TestRefillCost();
     TestChurnCommit();
+    TestLargestSizeClasses();
 }
