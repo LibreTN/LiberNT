@@ -350,3 +350,8 @@ BEGIN
   IDS_HINT_SYS_MAXIMIZE " Suurentaa ikkunan koko näytön kokoiseksi."
   IDS_HINT_SYS_CLOSE    " Sulkee ikkunan."
 END
+
+STRINGTABLE
+BEGIN
+    IDS_DEV_PHANTOM_RESOLUTION "Korjaa ongelma kytkemällä tämä laite uudelleen tietokoneeseen."
+END

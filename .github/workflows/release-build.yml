@@ -61,7 +61,7 @@ on:
         type: string
         default: ''
       ref:
-        description: 'Upstream LiberNT/LiberNT branch, tag or commit (empty = master); "all" only'
+        description: 'Upstream LiberNT/LiberNT branch, tag or commit (empty = the upstream default branch); "all" only'
         required: false
         type: string
         default: ''
@@ -70,6 +70,11 @@ on:
         required: false
         type: string
         default: ''
+
+    secrets:
+      release_token:
+        description: Optional repository-scoped token with Contents write access
+        required: false
 
 permissions:
   contents: write
@@ -96,7 +101,7 @@ jobs:
       - name: Plan the release and make its source
         id: plan
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.release_token || github.token }}
           MODE: ${{ inputs.mode }}
           TAG: ${{ inputs.tag }}
           REF: ${{ inputs.ref }}
@@ -121,19 +126,23 @@ jobs:
             fi
             gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "LiberNT-$TAG-source.env" --dir . ||
               { echo "::error::$TAG has no LiberNT-$TAG-source.env, so its source cannot be made again."; exit 1; }
-            # shellcheck disable=SC1090
-            . "./LiberNT-$TAG-source.env"
-            REF="$UPSTREAM_COMMIT"; PATCHES_REF="$PATCHES_COMMIT"
-          else
-            REF="${REF:-master}"
+            manifest="./LiberNT-$TAG-source.env"
+            REF="$(sed -n 's/^UPSTREAM_COMMIT=//p' "$manifest")"
+            PATCHES_REF="$(sed -n 's/^PATCHES_COMMIT=//p' "$manifest")"
+            if [[ ! "$REF" =~ ^[0-9a-f]{40}$ || ! "$PATCHES_REF" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::$TAG has invalid source commit IDs."
+              exit 1
+            fi
           fi
 
           git clone --quiet "https://github.com/$PATCHES_REPO.git" patches
+          # Use the maintained helper with the pinned patch contents.
+          git -C patches show HEAD:releases/apply-patches.sh > apply-patches.sh
           [ -z "$PATCHES_REF" ] || git -C patches checkout --quiet "$PATCHES_REF"
           PATCHES_COMMIT="$(git -C patches rev-parse HEAD)"
 
-          UPSTREAM_URL="https://github.com/$UPSTREAM_REPO.git" PATCHES_ENV=patches.env \
-            bash patches/releases/apply-patches.sh patches LiberNT "$REF"
+          env -u GH_TOKEN UPSTREAM_URL="https://github.com/$UPSTREAM_REPO.git" PATCHES_ENV=patches.env \
+            bash apply-patches.sh patches LiberNT "$REF"
           UPSTREAM_COMMIT="$(sed -n 's/^UPSTREAM_COMMIT=//p' patches.env)"
           UPSTREAM_SHORT="${UPSTREAM_COMMIT::11}"
           LIBERNT_VERSION="$(sed -n 's/^LIBERNT_VERSION=//p' patches.env)"
@@ -146,8 +155,9 @@ jobs:
             "$UPSTREAM_REPO" "$UPSTREAM_COMMIT" "$PATCHES_REPO" "$PATCHES_COMMIT" "$(git -C LiberNT rev-parse HEAD)" > "dist/LiberNT-$TAG-source.env"
 
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            PRE=""; [ -n "$BUILD_TYPE" ] && PRE="--prerelease"
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" $PRE --title "LiberNT $TAG" --notes "$(cat <<NOTES
+            pre=()
+            if [ -n "$BUILD_TYPE" ]; then pre+=(--prerelease); fi
+            cat > release-notes.md <<NOTES
           LiberNT with the Finnish translation, built by the Release All workflow of wekan/LiberNT from upstream [$UPSTREAM_REPO@${UPSTREAM_SHORT}](https://github.com/$UPSTREAM_REPO/commit/$UPSTREAM_COMMIT) and [$PATCHES_REPO@${PATCHES_COMMIT::11}](https://github.com/$PATCHES_REPO/commit/$PATCHES_COMMIT).
 
           | File | What it is |
@@ -159,23 +169,51 @@ jobs:
 
           Every file has a .sha256 beside it.
           NOTES
-          )"
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              ${pre[@]+"${pre[@]}"} --title "LiberNT $TAG" --notes-file release-notes.md
           fi
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | sort > existing.txt
           has() { grep -qxF "$1" existing.txt; }
 
-          # The source zips: made when "all", or when the release lacks one.
-          SOURCE_FILES="LiberNT-$TAG-source-with-history.zip LiberNT-$TAG-source-without-history.zip"
+          # Preserve the exact bytes of existing assets, especially the
+          # history zip: its Git pack and index can differ between clones.
+          history="LiberNT-$TAG-source-with-history.zip"
+          snapshot="LiberNT-$TAG-source-without-history.zip"
+          source_env="LiberNT-$TAG-source.env"
           need_source=""
-          for f in $SOURCE_FILES; do has "$f" && has "$f.sha256" || need_source=1; done
-          has "LiberNT-$TAG-source.env" || need_source=1
+          for f in "$history" "$snapshot" "$source_env"; do
+            has "$f" && has "$f.sha256" || need_source=1
+          done
           if [ "$MODE" = "all" ] || [ -n "$need_source" ]; then
-            python3 -I patches/releases/source-zips.py LiberNT dist "$TAG"
-            for z in dist/*.zip; do
-              size="$(stat -c %s "$z")"
-              [ "$size" -lt $((2 * 1024 * 1024 * 1024)) ] || { echo "::error::$z is $size bytes, over GitHub's 2 GiB asset limit."; exit 1; }
-            done
-            ( cd dist && sha256sum "LiberNT-$TAG-source.env" > "LiberNT-$TAG-source.env.sha256" )
+            if [ "$MODE" = "all" ] || ! has "$history" || ! has "$snapshot"; then
+              env -u GH_TOKEN python3 -I patches/releases/source-zips.py LiberNT dist "$TAG"
+              for z in dist/*.zip; do
+                size="$(stat -c %s "$z")"
+                [ "$size" -lt $((2 * 1024 * 1024 * 1024)) ] || { echo "::error::$z is $size bytes, over GitHub's 2 GiB asset limit."; exit 1; }
+              done
+            fi
+            if [ "$MODE" = "missing" ]; then
+              cp "$manifest" "dist/$source_env"
+              for f in "$history" "$snapshot" "$source_env"; do
+                if [ "$f" = "$history" ] && has "$f" && has "$f.sha256"; then
+                  continue
+                fi
+                if [ "$f" != "$source_env" ] && has "$f"; then
+                  gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern "$f" --clobber
+                fi
+                if has "$f.sha256"; then
+                  gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern "$f.sha256" --clobber
+                  ( cd dist && sha256sum -c "$f.sha256" ) || {
+                    echo "::error::$f does not match the checksum already on the release."
+                    exit 1
+                  }
+                else
+                  ( cd dist && sha256sum "$f" > "$f.sha256" )
+                fi
+              done
+            else
+              ( cd dist && sha256sum "$source_env" > "$source_env.sha256" )
+            fi
             upload=()
             for f in dist/*; do
               if [ "$MODE" = "all" ] || ! has "$(basename "$f")"; then upload+=( "$f" ); fi
@@ -188,11 +226,11 @@ jobs:
           else
             # The release has its source: the images are built from that same zip.
             gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
-              --pattern "LiberNT-$TAG-source-without-history.zip" --pattern "LiberNT-$TAG-source-without-history.zip.sha256"
-            ( cd dist && sha256sum -c "LiberNT-$TAG-source-without-history.zip.sha256" )
+              --pattern "$snapshot" --pattern "$snapshot.sha256"
+            ( cd dist && sha256sum -c "$snapshot.sha256" )
           fi
           mkdir -p artifact
-          mv "dist/LiberNT-$TAG-source-without-history.zip" artifact/source.zip
+          mv "dist/$snapshot" artifact/source.zip
 
           # A platform is complete when every image zip AND its .sha256 is on
           # the release: an image whose checksum upload failed is half-published.
@@ -222,8 +260,12 @@ jobs:
             echo ""
             echo "Upstream \`$UPSTREAM_COMMIT\`, LiberNT-patches \`$PATCHES_COMMIT\`."
             echo ""
-            if [ "$COUNT" -eq 0 ]; then echo "Every platform is complete."
-            else echo "Building: $(jq -r '[.include[].id] | join(", ")' <<<"$MATRIX")"; fi
+            if [ "$COUNT" -eq 0 ]; then
+              echo "Every platform is complete."
+            else
+              platforms="$(jq -r '[.include[].id] | join(", ")' <<<"$MATRIX")"
+              echo "Building: $platforms"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Hand the source to the builds
@@ -342,7 +384,7 @@ jobs:
 
     - name: Upload to the release
       env:
-        GH_TOKEN: ${{ github.token }}
+        GH_TOKEN: ${{ secrets.release_token || github.token }}
         MODE: ${{ inputs.mode }}
       run: |
         set -euo pipefail
@@ -356,9 +398,26 @@ jobs:
         # missing: only files the release does not have, so a platform rebuilt
         # for one absent file does not replace the bytes of the others.
         gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | sort > existing.txt
+        has() { grep -qxF "$1" existing.txt; }
         new=()
-        for f in "${files[@]}"; do
-          grep -qxF "$(basename "$f")" existing.txt || new+=( "$f" )
+        for z in dist/*.zip; do
+          name="$(basename "$z")"
+          if has "$name"; then
+            if ! has "$name.sha256"; then
+              gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern "$name" --clobber
+              ( cd dist && sha256sum "$name" > "$name.sha256" )
+              new+=( "$z.sha256" )
+            fi
+          elif has "$name.sha256"; then
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern "$name.sha256" --clobber
+            ( cd dist && sha256sum -c "$name.sha256" ) || {
+              echo "::error::$name does not match the checksum already on the release."
+              exit 1
+            }
+            new+=( "$z" )
+          else
+            new+=( "$z" "$z.sha256" )
+          fi
         done
         if [ "${#new[@]}" -eq 0 ]; then
           echo "::notice::$TAG already had every file of ${{ matrix.id }}."
@@ -379,7 +438,7 @@ jobs:
 
       - name: Copy what this repository's releases lack
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.release_token || github.token }}
         run: |
           set -euo pipefail
           # Upstream's releases, oldest first, so they are listed here in the

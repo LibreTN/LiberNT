@@ -94,3 +94,17 @@ BEGIN
     IDS_CREATE_SYMBOLIC_LINK_PRIVILEGE "Luo symbolisia linkkejä"
     IDS_DELEGATE_SESSION_USER_IMPERSONATE_PRIVILEGE "Hanki toisen saman istunnon käyttäjän esiintymistunnus"
 END
+
+STRINGTABLE
+BEGIN
+    IDS_MANDATORY_LABEL_AUTHORITY "Pakollinen tunniste"
+    IDS_UNTRUSTED_MANDATORY_LEVEL "Ei-luotettu pakollinen taso"
+    IDS_LOW_MANDATORY_LEVEL "Matala pakollinen taso"
+    IDS_MEDIUM_MANDATORY_LEVEL "Keskitasoinen pakollinen taso"
+    IDS_MEDIUM_PLUS_MANDATORY_LEVEL "Korotettu keskitasoinen pakollinen taso"
+    IDS_HIGH_MANDATORY_LEVEL "Korkea pakollinen taso"
+    IDS_SYSTEM_MANDATORY_LEVEL "Järjestelmän pakollinen taso"
+    IDS_PROTECTED_PROCESS_MANDATORY_LEVEL "Suojatun prosessin pakollinen taso"
+    IDS_TRUSTED_CREDMAN_ACCESS_PRIVILEGE "Käytä tunnistetietojen hallintaa luotettuna kutsujana"
+    IDS_RELABEL_PRIVILEGE "Muuta objektin tunnistetta"
+END

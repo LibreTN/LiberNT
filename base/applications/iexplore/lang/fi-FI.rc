@@ -1,0 +1,42 @@
+/*
+ * PROJECT:     LiberNT Web Browser
+ * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
+ * PURPOSE:     Finnish resources
+ * COPYRIGHT:   Copyright 2026 Ahmed ARIF <arif.ing@outlook.com>
+ */
+
+LANGUAGE LANG_FINNISH, SUBLANG_DEFAULT
+
+STRINGTABLE
+BEGIN
+    IDS_APP_TITLE "Verkkoselain"
+    IDS_TITLE_FORMAT "%s – Verkkoselain"
+    IDS_BACK "Edellinen"
+    IDS_FORWARD "Seuraava"
+    IDS_RELOAD "Lataa uudelleen"
+    IDS_LOADING "Avataan %s…"
+    IDS_DONE "Valmis"
+    IDS_LOAD_FAILED "Sivua ei voitu avata."
+    IDS_CERTIFICATE "Sivuston suojausvarmenne ei kelpaa, joten sivua ei avattu."
+    IDS_UNSUPPORTED "Tätä osoitetta ei tueta."
+    IDS_START_FAILED "Verkkoselainta ei voitu käynnistää."
+    IDS_SAVED "Tallennettu %s"
+    IDS_SAVE_FAILED "Tiedostoa ei voitu tallentaa."
+    IDS_ALL_FILES "Kaikki tiedostot"
+    IDS_STOP "Pysäytä"
+    IDS_MENU "Valikko"
+    IDS_STOPPED "Pysäytetty"
+    IDS_RECEIVED "Vastaanotettu %s"
+    IDS_RECEIVED_OF "Vastaanotettu %s / %s"
+    IDS_SECURE "Suojattu yhteys"
+    IDS_NOT_SECURE "Suojaamaton yhteys"
+    IDS_NEW_WINDOW "&Uusi ikkuna\tCtrl+N"
+    IDS_SAVE_PAGE "&Tallenna sivu nimellä…\tCtrl+S"
+    IDS_VIEW_SOURCE "Näytä sivun &lähdekoodi\tCtrl+U"
+    IDS_COPY_ADDRESS "&Kopioi osoite"
+    IDS_ABOUT "Tietoja &verkkoselaimesta"
+    IDS_ABOUT_TEXT "Verkkoselain\n\nNäyttää verkkosivuja LiberNT:n verkkonäkymässä. HTML ja CSS: litehtml, JavaScript: QuickJS."
+    IDS_WEB_PAGES "Verkkosivut"
+    IDS_SUBMIT "Lähetä"
+    IDS_NO_SCRIPTS "Tämä selainversio ei suorita sivun komentosarjoja, joten osa sivusta voi puuttua."
+END

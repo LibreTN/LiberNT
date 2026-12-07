@@ -15,3 +15,8 @@ BEGIN
     IDS_RECOVERING "Palautetaan tietojasi kohteesta %s..."
     IDS_CANCELLING "Perutaan kohteen %s palautusta..."
 END
+
+STRINGTABLE
+BEGIN
+    IDS_STOPPED_WORKING "%s lakkasi toimimasta.\n\nOngelma esti ohjelmaa toimimasta oikein. Windows sulkee ohjelman.\n\nTallennetaanko kaatumisvedos virheenkorjausta varten kohteeseen %s?"
+END

@@ -15,7 +15,7 @@ END
 
 IDD_LIST DIALOG 0, 0, 320, 300
 STYLE WS_CAPTION | WS_CHILD | WS_DISABLED
-CAPTION "Joysticks"
+CAPTION "Peliohjaimet"
 FONT 8, "Ms Shell Dlg"
 {
     PUSHBUTTON      "&Poista käytöstä", IDC_BUTTON_DI_DISABLE, 200, 20, 60, 15
@@ -62,28 +62,28 @@ FONT 8, "Ms Shell Dlg"
 #ifndef __REACTOS__
     LTEXT           "Paikassa #0 ei havaittu käyttäjää. Varmista, että " \
                     "peliohjain on kytketty eikä sitä ole ohitettu " \
-                    "DInputille Joysticks-välilehdellä.",
+                    "DInputille Peliohjaimet-välilehdellä.",
                     IDC_XI_NO_USER_0,         15, 10, 291, 60
     LTEXT           "Paikassa #1 ei havaittu käyttäjää. Varmista, että " \
                     "peliohjain on kytketty eikä sitä ole ohitettu " \
-                    "DInputille Joysticks-välilehdellä.",
+                    "DInputille Peliohjaimet-välilehdellä.",
                     IDC_XI_NO_USER_1,         15,  80, 291, 60
     LTEXT           "Paikassa #2 ei havaittu käyttäjää. Varmista, että " \
                     "peliohjain on kytketty eikä sitä ole ohitettu " \
-                    "DInputille Joysticks-välilehdellä.",
+                    "DInputille Peliohjaimet-välilehdellä.",
                     IDC_XI_NO_USER_2,         15, 150, 291, 60
     LTEXT           "Paikassa #3 ei havaittu käyttäjää. Varmista, että " \
                     "peliohjain on kytketty eikä sitä ole ohitettu " \
-                    "DInputille Joysticks-välilehdellä.",
+                    "DInputille Peliohjaimet-välilehdellä.",
                     IDC_XI_NO_USER_3,         15, 220, 291, 60
 #else
-    LTEXT           "Paikassa #0 ei havaittu käyttäjää. Varmista, että peliohjain on kytketty eikä sitä ole ohitettu DInputille Joysticks-välilehdellä.",
+    LTEXT           "Paikassa #0 ei havaittu käyttäjää. Varmista, että peliohjain on kytketty eikä sitä ole ohitettu DInputille Peliohjaimet-välilehdellä.",
                     IDC_XI_NO_USER_0,         15, 10, 291, 60
-    LTEXT           "Paikassa #1 ei havaittu käyttäjää. Varmista, että peliohjain on kytketty eikä sitä ole ohitettu DInputille Joysticks-välilehdellä.",
+    LTEXT           "Paikassa #1 ei havaittu käyttäjää. Varmista, että peliohjain on kytketty eikä sitä ole ohitettu DInputille Peliohjaimet-välilehdellä.",
                     IDC_XI_NO_USER_1,         15,  80, 291, 60
-    LTEXT           "Paikassa #2 ei havaittu käyttäjää. Varmista, että peliohjain on kytketty eikä sitä ole ohitettu DInputille Joysticks-välilehdellä.",
+    LTEXT           "Paikassa #2 ei havaittu käyttäjää. Varmista, että peliohjain on kytketty eikä sitä ole ohitettu DInputille Peliohjaimet-välilehdellä.",
                     IDC_XI_NO_USER_2,         15, 150, 291, 60
-    LTEXT           "Paikassa #3 ei havaittu käyttäjää. Varmista, että peliohjain on kytketty eikä sitä ole ohitettu DInputille Joysticks-välilehdellä.",
+    LTEXT           "Paikassa #3 ei havaittu käyttäjää. Varmista, että peliohjain on kytketty eikä sitä ole ohitettu DInputille Peliohjaimet-välilehdellä.",
                     IDC_XI_NO_USER_3,         15, 220, 291, 60
 #endif
 

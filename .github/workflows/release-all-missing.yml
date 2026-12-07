@@ -9,8 +9,8 @@ name: Release All Missing
 # Upstream's releases are mirrored as well. The steps are in release-build.yml.
 #
 # Usage:
-#   gh workflow run release-all-missing.yml -R wekan/LiberNT --ref master             # the newest Release All release
-#   gh workflow run release-all-missing.yml -R wekan/LiberNT --ref master -f tag=v0.4.17-dev-wekan-20261113-d02ef2e0db2
+#   gh workflow run release-all-missing.yml -R wekan/LiberNT             # the newest Release All release
+#   gh workflow run release-all-missing.yml -R wekan/LiberNT -f tag=v0.4.17-dev-wekan-20261113-d02ef2e0db2
 
 on:
   workflow_dispatch:
@@ -24,12 +24,14 @@ permissions:
   contents: write
 
 concurrency:
-  group: libernt-release-${{ inputs.tag || 'newest' }}
+  group: libernt-release
   cancel-in-progress: false
 
 jobs:
   release:
     uses: ./.github/workflows/release-build.yml
+    secrets:
+      release_token: ${{ secrets.LIBERNT_RELEASE_TOKEN }}
     with:
       mode: missing
       tag: ${{ inputs.tag }}

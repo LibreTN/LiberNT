@@ -90,7 +90,7 @@ BEGIN
     IDS_INSTALL_CANCELLING "Pysäytetään nykyisen vaiheen jälkeen..."
     IDS_PROGRESS_QUERY "Haetaan pakettia Microsoft Update -luettelosta"
     IDS_PROGRESS_DOWNLOAD "Ladataan %1 (%2 kt)"
-    IDS_PROGRESS_UNPACK "Puretaan %1"
+    IDS_PROGRESS_UNPACK "Puretaan pakettia"
     IDS_PROGRESS_VERIFY "Tarkistetaan paketin allekirjoitusta"
     IDS_PROGRESS_CHECK "Tarkistetaan, sopiiko ohjain tähän laitteeseen"
     IDS_PROGRESS_INSTALL "Asennetaan ohjainta laitteelle %1"
@@ -175,4 +175,20 @@ BEGIN
     IDS_SCAN_FOUND "Uudempi ohjain löytyi %1 laitteelle."
     IDS_SCAN_NONE "Microsoft Update -luettelossa ei ole tälle tietokoneelle mitään uutta asennettavaa."
     IDS_RESULT_UNSIGNED "allekirjoitusta ei vahvistettu"
+END
+
+STRINGTABLE
+BEGIN
+    IDS_ABOUT_MENU "Tietoja LiberNT-ajuriasentimesta (&T)…"
+    IDS_ABOUT_TEXT "LiberNT-ajuriasennin\nCopyright (C) 2026 Ahmed ARIF\nLisensoitu GNU General Public License -lisenssin version 3 tai uudemman mukaisesti.\n\nAjurit ladataan Microsoft Corporationin Windows Update -palvelusta ja Microsoft Update -luettelosta.\nWindows Update, Microsoft Update -luettelo: Copyright (c) Microsoft Corporation. Kaikki oikeudet pidätetään.\nJokainen ajuripaketti kuuluu julkaisijalleen, ja siihen sovelletaan julkaisijan lisenssiehtoja."
+    IDS_STATUS_NO_DRIVER_NEEDED "Toimii, ajuria ei tarvita"
+    IDS_PROGRESS_QUERY_UPDATE "Haetaan pakettia Windows Updatesta"
+    IDS_SCAN_THROTTLED "Haku jatkuu %1. Microsoft Update -luettelo rajoittaa tältä tietokoneelta tehtäviä hakuja."
+    IDS_CATALOG_LINK "<a>Oikeudelliset huomautukset</a>"
+    IDS_CATALOG_NOTICE "Ajurit ladataan Microsoft Corporationin Windows Update -palvelusta ja Microsoft Update -luettelosta.\nWindows Update, Microsoft Update -luettelo: Copyright (c) Microsoft Corporation. Kaikki oikeudet pidätetään.\nMicrosoft ja Windows ovat Microsoft-konsernin tavaramerkkejä. LiberNT ei ole sidoksissa Microsoft Corporationiin.\n\nJokainen ajuripaketti kuuluu julkaisijalleen, ja siihen sovelletaan julkaisijan omia lisenssiehtoja."
+    IDS_PROGRESS_DOWNLOADING "Ladataan %1"
+    IDS_SPEED_KB "%1 kt/s"
+    IDS_SPEED_MB "%1 Mt/s"
+    IDS_ERROR_PROTECTED "Paketti korvaisi suojatun järjestelmätiedoston."
+    IDS_ERROR_DRIVERLESS_FUNCTION "Ajuri jätti osan laitteen toiminnoista ilman ajuria, joten edellinen ajuri palautettiin."
 END

@@ -56,3 +56,8 @@ BEGIN
     IDS_LOGONUI_EMERGENCY_TEXT "Käynnistä uudelleen heti valitsemalla OK. Kaikki tallentamattomat tiedot menetetään. Käytä tätä vain viimeisenä keinona."
     IDS_LOGONUI_SIGN_IN "Kirjaudu sisään"
 END
+
+STRINGTABLE
+BEGIN
+    IDS_LOGONUI_DATE_FORMAT "dddd d. MMMM"
+END

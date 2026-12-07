@@ -1056,4 +1056,10 @@ BEGIN
     IDS_FILE_EXPLORER "Resurssienhallinta"
     IDS_SEARCHBAND_COMMAND "Haku"
     IDS_FOLDERSHORTCUT_TYPE "Kansion pikakuvake"
+    IDS_DISCIMAGEFILE "Optisen levyn näköistiedosto"
+    IDS_MOUNT_VERB "Liitä"
+    IDS_MOUNT_ERROR_TITLE "Tiedostoa ei voitu liittää"
+    IDS_MOUNT_ERROR_TEXT "Tiedoston liittämisessä ilmeni ongelma."
+    IDS_VHDFILE "Levykuvatiedosto"
+    IDS_MOUNT_NO_VOLUME_TEXT "Levykuva liitettiin, mutta siinä ei ole taltiota, jolla olisi asemakirjain. Alusta levy tai määritä sen taltioille asemakirjaimet Levynhallinnassa."
 END

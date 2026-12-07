@@ -220,3 +220,29 @@ BEGIN
     IDS_TRAYCLOCK_NEWNOTIFICATIONS "%u uutta ilmoitusta"
     IDS_TRAYQUICKSETTINGS_TOOLTIP "Pika-asetukset"
 END
+
+STRINGTABLE
+BEGIN
+    IDS_SM2_SHUTDOWN "Sammuta"
+    IDS_SM2_RESTART "Käynnistä uudelleen"
+    IDS_SM2_LOGOFF "Kirjaudu ulos"
+    IDS_SM2_LOCK "Lukitse"
+    IDS_SM2_SLEEP "Lepotila"
+    IDS_SM2_HIBERNATE "Horrostila"
+    IDS_SM2_ERROR "Toimintoa ei voitu suorittaa loppuun (virhe %lu)."
+    IDS_SM2_DOCUMENTS "Tiedostot"
+    IDS_SM2_PICTURES "Kuvat"
+    IDS_SM2_MUSIC "Musiikki"
+    IDS_SM2_GAMES "Pelit"
+    IDS_SM2_COMPUTER "Tietokone"
+    IDS_SM2_SETTINGS "Asetukset"
+    IDS_SM2_DEVICES "Laitteet"
+    IDS_SM2_ASSIST "Verkkoavustus"
+    IDS_SM2_ALLPROGRAMS "Kaikki ohjelmat"
+    IDS_SM2_BACK "Takaisin"
+    IDS_SM2_NOMATCH "Hakua vastaavia kohteita ei löytynyt."
+    IDS_SM2_RENAME "Nimeä uudelleen"
+    IDS_SM2_RENAME_FAILED "Kohteen nimeä ei voitu muuttaa."
+    IDS_SM2_REMOVE "Poista tästä luettelosta"
+    IDS_SM2_SEARCH "Hae ohjelmia ja tiedostoja"
+END

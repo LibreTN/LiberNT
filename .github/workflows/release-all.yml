@@ -10,9 +10,9 @@ name: Release All
 # well. The steps are in release-build.yml.
 #
 # Usage:
-#   gh workflow run release-all.yml -R wekan/LiberNT --ref master                     # upstream master, LiberNT-patches main
-#   gh workflow run release-all.yml -R wekan/LiberNT --ref master -f ref=<upstream branch, tag or commit>
-#   gh workflow run release-all.yml -R wekan/LiberNT --ref master -f tag=v0.4.17-dev-wekan-20261113-d02ef2e0db2
+#   gh workflow run release-all.yml -R wekan/LiberNT                     # upstream master, LiberNT-patches main
+#   gh workflow run release-all.yml -R wekan/LiberNT -f ref=<upstream branch, tag or commit>
+#   gh workflow run release-all.yml -R wekan/LiberNT -f tag=v0.4.17-dev-wekan-20261113-d02ef2e0db2
 #
 # To fill in only what a release is missing, use release-all-missing.yml.
 
@@ -20,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: 'Upstream LiberNT/LiberNT branch, tag or commit (empty = master)'
+        description: 'Upstream LiberNT/LiberNT branch, tag or commit (empty = the upstream default branch)'
         required: false
         type: string
       patches_ref:
@@ -36,12 +36,14 @@ permissions:
   contents: write
 
 concurrency:
-  group: libernt-release-${{ inputs.tag || inputs.ref || github.sha }}
+  group: libernt-release
   cancel-in-progress: false
 
 jobs:
   release:
     uses: ./.github/workflows/release-build.yml
+    secrets:
+      release_token: ${{ secrets.LIBERNT_RELEASE_TOKEN }}
     with:
       mode: all
       tag: ${{ inputs.tag }}

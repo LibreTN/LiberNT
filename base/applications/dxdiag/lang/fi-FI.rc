@@ -253,3 +253,11 @@ BEGIN
     IDS_DMUSIC_PORT "Oletusportti"
     IDS_DDDISABLE_MSG "Tämä poistaa käytöstä kaiken DirectDraw'n laitteistokiihdytyksen kaikista näyttölaitteista.\nHaluatko jatkaa?\n"
 END
+
+STRINGTABLE
+BEGIN
+    IDS_D3DTEST_BENCHMARK "%s: %lu,%lu kuvaa sekunnissa (%u kuvaa %lu ms:ssa)"
+    IDS_D3DTEST_FAILED "%s: testi epäonnistui kohdassa %S (0x%08lX)"
+    IDS_DDTEST_WINDOWED "DirectDraw ikkunassa"
+    IDS_DDTEST_FULLSCREEN "DirectDraw koko näytössä"
+END

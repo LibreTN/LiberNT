@@ -215,7 +215,7 @@ Parametrit:\n\n\
     IDS_DUMP_IP_FOOTER    "# Liittymän IP-määritysten loppu\n"
 
     IDS_ERROR_INVALID_INTERFACE  "\nMääritetty liittymä %1!s! ei kelpaa.\n"
-    IDS_ERROR_BAD_VALUE "\n%1!s! ei ole hyväksyttävä arvo kohteelle %1!s!.\n"
+    IDS_ERROR_BAD_VALUE "\n%1!s! ei ole hyväksyttävä arvo kohteelle %2!s!.\n"
     IDS_ERROR_ALREADY_DHCP "\nDHCP on jo käytössä tässä liittymässä.\n"
     IDS_ERROR_GET_PROPERTIES "\nVirhe haettaessa liittymän %1!s! määrityksiä.\n"
 

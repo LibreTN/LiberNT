@@ -460,7 +460,7 @@ END
 
 STRINGTABLE
 BEGIN
-    IDS_UPDATE_CHECKTITLE "LiberNT Update"
+    IDS_UPDATE_CHECKTITLE "LiberNT-päivitykset"
     IDS_UPDATE_CHECKSUBTITLE "LiberNT etsii uudempaa versiota."
     IDS_UPDATE_CHECKING "Etsitään päivityksiä..."
     IDS_UPDATE_UPTODATE "LiberNT on ajan tasalla (koontiversio %lu)."

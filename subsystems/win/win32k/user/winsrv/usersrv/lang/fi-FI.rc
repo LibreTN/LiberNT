@@ -39,3 +39,21 @@ BEGIN
     IDS_OK_TERMINATE_PROGRAM    "Lopeta ohjelma valitsemalla OK."
     IDS_CANCEL_DEBUG_PROGRAM    "Voit korjata ohjelman virheitä valitsemalla PERUUTA."
 END
+
+STRINGTABLE
+BEGIN
+    IDS_BLOCK_RESTART_TITLE_ONE "Suljetaan 1 sovellus ja käynnistetään uudelleen"
+    IDS_BLOCK_RESTART_TITLE "Suljetaan %u sovellusta ja käynnistetään uudelleen"
+    IDS_BLOCK_RESTART_REASON "Tämä sovellus estää uudelleenkäynnistyksen."
+    IDS_BLOCK_RESTART_FORCE "Käynnistä silti uudelleen"
+    IDS_BLOCK_SHUTDOWN_TITLE_ONE "Suljetaan 1 sovellus ja sammutetaan tietokone"
+    IDS_BLOCK_SHUTDOWN_TITLE "Suljetaan %u sovellusta ja sammutetaan tietokone"
+    IDS_BLOCK_SHUTDOWN_REASON "Tämä sovellus estää sammuttamisen."
+    IDS_BLOCK_SHUTDOWN_FORCE "Sammuta silti"
+    IDS_BLOCK_SIGNOUT_TITLE_ONE "Suljetaan 1 sovellus ja kirjaudutaan ulos"
+    IDS_BLOCK_SIGNOUT_TITLE "Suljetaan %u sovellusta ja kirjaudutaan ulos"
+    IDS_BLOCK_SIGNOUT_REASON "Tämä sovellus estää uloskirjautumisen."
+    IDS_BLOCK_SIGNOUT_FORCE "Kirjaudu silti ulos"
+    IDS_BLOCK_HINT "Palaa tallentamaan työsi valitsemalla Peruuta."
+    IDS_BLOCK_CANCEL "Peruuta"
+END

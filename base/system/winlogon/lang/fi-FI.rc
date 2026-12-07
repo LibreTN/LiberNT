@@ -59,3 +59,14 @@ STRINGTABLE
 BEGIN
     IDS_FAILEDACTIVATEUSERSHELL "Winlogon ei voinut aktivoida käyttäjän komentotulkkia!"
 END
+
+STRINGTABLE
+BEGIN
+    IDS_CONSOLE_CONTENTION "Muita käyttäjiä on kirjautuneena sisään. Jos jatkat, heidän yhteytensä katkaistaan. Haluatko kirjautua sisään?"
+    IDS_CONSOLE_CONTENTION_TITLE "Kirjaudu sisään"
+    IDS_CONSOLE_CONTENTION_WAIT "Odotetaan käyttäjän %s vastausta."
+    IDS_REMOTE_CONTENTION_ASK "Sallitaanko käyttäjän %s muodostaa yhteys tähän tietokoneeseen?\n\nKatkaise istuntosi yhteys heti valitsemalla OK tai säilytä yhteys valitsemalla Peruuta.\n\nJos et tee mitään, istuntosi yhteys katkaistaan 30 sekunnin kuluttua."
+    IDS_REMOTE_CONTENTION_TITLE "Etätyöpöytäyhteys"
+    IDS_CONTENTION_REFUSED "%s hylkäsi yhteyden katkaisupyynnön."
+    IDS_SESSION_BUSY "Et voi kirjautua sisään, koska olet jo kirjautunut toiseen istuntoon, joka on estetty.\nIstunnon esti: Paikallinen istunnonhallinta\nEston kesto minuutteina: %s\n\nHaluatko kirjautua ulos kyseisestä istunnosta, jotta voit jatkaa?"
+END

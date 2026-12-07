@@ -1,0 +1,26 @@
+/*
+ * PROJECT:     LiberNT qwinsta
+ * LICENSE:     See COPYING in the top-level directory
+ * PURPOSE:     Finnish resources
+ * COPYRIGHT:   Copyright 2026 mikuta0407 <mikuta0407@mikuta0407.net>
+ */
+
+LANGUAGE LANG_FINNISH, SUBLANG_DEFAULT
+
+STRINGTABLE
+BEGIN
+    IDS_USAGE "Näyttää etätyöpöytäpalveluiden istunnot.\n\nQUERY SESSION [istuntonimi | käyttäjänimi | istuntotunnus]\n              [/SERVER:palvelin] [/MODE] [/FLOW] [/CONNECT] [/COUNTER] [/VM]\n\n  istuntonimi       Istunnon nimi.\n  käyttäjänimi      Käyttäjän nimi.\n  istuntotunnus     Istunnon tunnus.\n  /SERVER:palvelin  Kyselyn kohdepalvelin (oletuksena nykyinen).\n  /MODE             Näyttää linja-asetukset.\n  /FLOW             Näyttää vuonohjausasetukset.\n  /CONNECT          Näyttää yhteysasetukset.\n  /COUNTER          Näyttää etätyöpöytäpalveluiden laskurit.\n  /VM               Näyttää virtuaalikoneiden istunnot.\n\n"
+    IDS_INVALID "Virheelliset parametrit\n"
+    IDS_HEADER " ISTUNNON NIMI             KÄYTTÄJÄ                 ID  TILA    TYYPPI      LAITE \n"
+    IDS_NO_SESSION "Kohteelle %s ei löytynyt istuntoa\n"
+    IDS_ENUM_ERROR "Virhe %lu haettaessa istuntojen nimiä\n"
+    IDS_ERROR "Virhe [%lu]: "
+    IDS_HEADER_MODE " ISTUNNON NIMI             TILA    LAITE     TYYPPI           BAUD  PARIT.  DATA  STOP\n"
+    IDS_HEADER_FLOW " ISTUNNON NIMI             TILA    LAITE     TYYPPI         VUONOHJAUS\n"
+    IDS_HEADER_CONNECT " ISTUNNON NIMI             TILA    LAITE     TYYPPI         YHTEYS\n"
+    IDS_HEADER_FLOW_CONNECT " ISTUNNON NIMI             LAITE     VUONOHJAUS                 YHTEYS\n"
+    IDS_HEADER_VM "   #  ISTUNNON NIMI      KÄYTTÄJÄ         ISTUNTO-ID   TILA     ISÄNTÄ \n"
+    IDS_COUNTER_CREATED "Luodut istunnot yhteensä: %lu\n"
+    IDS_COUNTER_DISCONNECTED "Katkaistut istunnot yhteensä: %lu\n"
+    IDS_COUNTER_RECONNECTED "Uudelleen yhdistetyt istunnot yhteensä: %lu\n"
+END
